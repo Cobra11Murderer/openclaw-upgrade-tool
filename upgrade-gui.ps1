@@ -57,7 +57,7 @@ Log "Assemblies loaded"
 # --- Build the window -------------------------------------------------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
-$form.Size = New-Object System.Drawing.Size(560, 560)
+$form.Size = New-Object System.Drawing.Size(560, 596)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -128,15 +128,21 @@ $btnRunDoctor.Text = "Run Doctor"
 $btnRunDoctor.Enabled = $false
 $form.Controls.Add($btnRunDoctor)
 
+$btnViewLog = New-Object System.Windows.Forms.Button
+$btnViewLog.Location = New-Object System.Drawing.Point(15, 178)
+$btnViewLog.Size = New-Object System.Drawing.Size(160, 28)
+$btnViewLog.Text = "View Live Log"
+$form.Controls.Add($btnViewLog)
+
 $progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Location = New-Object System.Drawing.Point(15, 180)
+$progress.Location = New-Object System.Drawing.Point(15, 216)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
 $progress.Style = "Marquee"
 $progress.MarqueeAnimationSpeed = 0
 $form.Controls.Add($progress)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(15, 210)
+$txtLog.Location = New-Object System.Drawing.Point(15, 246)
 $txtLog.Size = New-Object System.Drawing.Size(520, 265)
 $txtLog.Multiline = $true
 $txtLog.ScrollBars = "Vertical"
@@ -147,7 +153,7 @@ $txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
 $form.Controls.Add($txtLog)
 
 $lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Location = New-Object System.Drawing.Point(15, 481)
+$lblStatus.Location = New-Object System.Drawing.Point(15, 517)
 $lblStatus.Size = New-Object System.Drawing.Size(520, 20)
 $lblStatus.Text = "Ready."
 $form.Controls.Add($lblStatus)
@@ -155,6 +161,81 @@ $form.Controls.Add($lblStatus)
 function Append-Log([string]$text) {
     $txtLog.AppendText("$text`r`n")
 }
+
+# Opens a separate, independent window that live-tails this month's watchdog log -- the same
+# file this whole session's manual diagnosis kept reading by hand (Get-Content -Tail). Reads
+# with FileShare.ReadWrite so it never fights the watchdog task's own writer for the file.
+function Show-LiveLogViewer {
+    $logForm = New-Object System.Windows.Forms.Form
+    $logForm.Text = "OpenClaw Watchdog Log (live)"
+    $logForm.Size = New-Object System.Drawing.Size(760, 520)
+    $logForm.StartPosition = "CenterScreen"
+    $logForm.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $logStatus = New-Object System.Windows.Forms.Label
+    $logStatus.Dock = "Top"
+    $logStatus.Height = 24
+    $logStatus.Padding = New-Object System.Windows.Forms.Padding(8, 4, 0, 0)
+    $logStatus.Text = "Watching: ..."
+    $logForm.Controls.Add($logStatus)
+
+    $logBox = New-Object System.Windows.Forms.TextBox
+    $logBox.Multiline = $true
+    $logBox.ScrollBars = "Vertical"
+    $logBox.ReadOnly = $true
+    $logBox.Dock = "Fill"
+    $logBox.BackColor = [System.Drawing.Color]::Black
+    $logBox.ForeColor = [System.Drawing.Color]::LightGreen
+    $logBox.Font = New-Object System.Drawing.Font("Consolas", 9)
+    $logForm.Controls.Add($logBox)
+    $logStatus.BringToFront()
+
+    $logState = [PSCustomObject]@{ Path = $null; Position = [int64]0 }
+
+    $refresh = {
+        $path = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
+        if ($path -ne $logState.Path) {
+            $logState.Path = $path
+            $logState.Position = 0
+            $logBox.Clear()
+        }
+        if (-not (Test-Path $path)) {
+            $logStatus.Text = "Watching: $path (file doesn't exist yet)"
+            return
+        }
+        try {
+            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                if ($fs.Length -lt $logState.Position) { $logState.Position = 0; $logBox.Clear() }  # rotated/truncated
+                $fs.Seek($logState.Position, [System.IO.SeekOrigin]::Begin) | Out-Null
+                $reader = New-Object System.IO.StreamReader($fs)
+                $newText = $reader.ReadToEnd()
+                $logState.Position = $fs.Position
+                if ($newText) {
+                    $wasAtBottom = ($logBox.SelectionStart -ge $logBox.TextLength - 1)
+                    $logBox.AppendText($newText)
+                    if ($wasAtBottom -or $logBox.Text.Length -eq $newText.Length) {
+                        $logBox.SelectionStart = $logBox.TextLength
+                        $logBox.ScrollToCaret()
+                    }
+                }
+            } finally { $fs.Dispose() }
+            $logStatus.Text = "Watching: $path (auto-refreshes every 2s)"
+        } catch {
+            $logStatus.Text = "Watching: $path (read error: $($_.Exception.Message))"
+        }
+    }
+
+    $tailTimer = New-Object System.Windows.Forms.Timer
+    $tailTimer.Interval = 2000
+    $tailTimer.Add_Tick($refresh)
+    $logForm.Add_Shown({ & $refresh; $tailTimer.Start() })
+    $logForm.Add_FormClosed({ $tailTimer.Stop(); $tailTimer.Dispose() })
+
+    $logForm.Show() | Out-Null
+}
+
+$btnViewLog.Add_Click({ Show-LiveLogViewer })
 
 # Runs a command with CreateNoWindow so it never flashes its own console window.
 # Goes through powershell.exe -Command (not cmd.exe /c): on this machine both `npm` and

@@ -121,6 +121,13 @@ $btnUpdatePlugins.Text = "Update Plugins"
 $btnUpdatePlugins.Enabled = $false
 $form.Controls.Add($btnUpdatePlugins)
 
+$btnRunDoctor = New-Object System.Windows.Forms.Button
+$btnRunDoctor.Location = New-Object System.Drawing.Point(355, 140)
+$btnRunDoctor.Size = New-Object System.Drawing.Size(160, 32)
+$btnRunDoctor.Text = "Run Doctor"
+$btnRunDoctor.Enabled = $false
+$form.Controls.Add($btnRunDoctor)
+
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 180)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
@@ -254,6 +261,7 @@ $form.Add_Shown({
     }
     $btnUpgrade.Enabled = $true
     $btnUpdatePlugins.Enabled = $true
+    $btnRunDoctor.Enabled = $true
     Log "Shown handler completed"
 })
 
@@ -464,12 +472,44 @@ if ($r.Success -and $up) {
 }
 '@
 
+# --- Run Doctor script (runs in its own Runspace) ----------------------------------------------
+# No manual stop/start needed here, unlike upgrade/plugins above: `doctor --fix` manages its own
+# gateway stop and restart internally as part of entering/leaving maintenance mode (confirmed
+# live earlier this session -- its own output included "Stopped the managed Gateway for Doctor
+# repair" and "Restarted Scheduled Task ... Gateway restarted and verified after Doctor
+# maintenance"). It does still need to be run elevated, same as everything else in this GUI.
+$doctorScriptText = $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+
+Out "Running 'openclaw doctor --fix'..."
+$r = Invoke-OpenClawCommand "doctor --fix" 600
+$r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+
+if ($r.Success) {
+    Out "Doctor complete."
+    Out "__RESULT__:OK"
+} else {
+    Out "Doctor reported exit $($r.ExitCode) -- see log above."
+    Out "__RESULT__:FAIL"
+}
+'@
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 
-$btnUpgrade.Add_Click({
+function Disable-ActionButtons {
     $btnUpgrade.Enabled = $false
     $btnUpdatePlugins.Enabled = $false
+    $btnRunDoctor.Enabled = $false
+}
+function Enable-ActionButtons {
+    $btnUpgrade.Enabled = $true
+    $btnUpdatePlugins.Enabled = $true
+    $btnRunDoctor.Enabled = $true
+}
+
+$btnUpgrade.Add_Click({
+    Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Upgrading..."
@@ -479,8 +519,7 @@ $btnUpgrade.Add_Click({
 })
 
 $btnUpdatePlugins.Add_Click({
-    $btnUpgrade.Enabled = $false
-    $btnUpdatePlugins.Enabled = $false
+    Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Updating plugins..."
@@ -489,9 +528,24 @@ $btnUpdatePlugins.Add_Click({
     $timer.Start()
 })
 
+$btnRunDoctor.Add_Click({
+    Disable-ActionButtons
+    $txtLog.Clear()
+    $progress.MarqueeAnimationSpeed = 30
+    $lblStatus.Text = "Running doctor..."
+    $script:jobKind = "doctor"
+    $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @()
+    $timer.Start()
+})
+
 $timer.Add_Tick({
     if (-not $script:bgRun) { return }
-    $verb = if ($script:jobKind -eq "upgrade") { "Upgrade" } else { "Plugin update" }
+    $verb = switch ($script:jobKind) {
+        "upgrade" { "Upgrade" }
+        "plugins" { "Plugin update" }
+        "doctor"  { "Doctor" }
+        default   { "Job" }
+    }
     $out = $script:bgRun.Output
     while ($script:bgRun.NextIndex -lt $out.Count) {
         $line = "$($out[$script:bgRun.NextIndex])"
@@ -519,9 +573,8 @@ $timer.Add_Tick({
         $timer.Stop()
         $progress.MarqueeAnimationSpeed = 0
         $script:bgRun = $null
-        $btnUpgrade.Enabled = $true
-        $btnUpdatePlugins.Enabled = $true
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*") {
+        Enable-ActionButtons
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }

@@ -334,9 +334,18 @@ if (Test-Path $configPath) {
     Out "  -> $backupPath"
 }
 
-Out "Stopping scheduled task '$TaskName'..."
-try { Stop-ScheduledTask -TaskName $TaskName; Out "  stopped." }
-catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
+# Stop-ScheduledTask kills the process but doesn't go through OpenClaw's own graceful shutdown,
+# so its internal "state ownership" lease can stay marked held by the now-dead PID (confirmed
+# live: a later `plugins update` refused with "requires exclusive offline state ownership"
+# after a Stop-ScheduledTask-only stop). `gateway stop --force` is the real graceful stop.
+Out "Stopping the gateway (openclaw gateway stop --force)..."
+$stopR = Invoke-OpenClawCommand "gateway stop --force" 60
+$stopR.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+if (-not $stopR.Success) {
+    Out "  (gateway stop --force reported exit $($stopR.ExitCode) -- falling back to Stop-ScheduledTask)"
+    try { Stop-ScheduledTask -TaskName $TaskName; Out "  stopped." }
+    catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
+}
 
 Out "Waiting for port 18789 to go quiet..."
 $deadline = (Get-Date).AddSeconds(30)
@@ -404,9 +413,17 @@ function Out($m) { Write-Output $m }
 
 # plugins update is offline-only: "requires exclusive offline state ownership" -- it refuses
 # outright while the gateway holds the state dir, so stop it first, same as a core upgrade.
-Out "Stopping scheduled task '$TaskName'..."
-try { Stop-ScheduledTask -TaskName $TaskName; Out "  stopped." }
-catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
+# Must be a graceful `gateway stop --force`, not just Stop-ScheduledTask: confirmed live that a
+# Stop-ScheduledTask-only stop still leaves plugins update refusing with the same ownership
+# error, because the task kill doesn't release OpenClaw's own internal lease cleanly.
+Out "Stopping the gateway (openclaw gateway stop --force)..."
+$stopR = Invoke-OpenClawCommand "gateway stop --force" 60
+$stopR.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+if (-not $stopR.Success) {
+    Out "  (gateway stop --force reported exit $($stopR.ExitCode) -- falling back to Stop-ScheduledTask)"
+    try { Stop-ScheduledTask -TaskName $TaskName; Out "  stopped." }
+    catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
+}
 
 Out "Waiting for port 18789 to go quiet..."
 $deadline = (Get-Date).AddSeconds(30)

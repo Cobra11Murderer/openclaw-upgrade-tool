@@ -134,6 +134,12 @@ $btnViewLog.Size = New-Object System.Drawing.Size(160, 28)
 $btnViewLog.Text = "View Live Log"
 $form.Controls.Add($btnViewLog)
 
+$btnViewCrashes = New-Object System.Windows.Forms.Button
+$btnViewCrashes.Location = New-Object System.Drawing.Point(185, 178)
+$btnViewCrashes.Size = New-Object System.Drawing.Size(160, 28)
+$btnViewCrashes.Text = "Recent Crashes"
+$form.Controls.Add($btnViewCrashes)
+
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 216)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
@@ -241,6 +247,106 @@ function Show-LiveLogViewer {
 }
 
 $btnViewLog.Add_Click({ Show-LiveLogViewer })
+
+# Lists ~\.openclaw\logs\stability\*.json crash bundles (newest first) and, on selection, shows
+# the error plus its slowest startup phases -- the exact two things manually dug out of these
+# files, by hand, for every gateway outage diagnosed this session and the many before it.
+function Show-CrashViewer {
+    $crashForm = New-Object System.Windows.Forms.Form
+    $crashForm.Text = "OpenClaw Recent Crashes"
+    $crashForm.Size = New-Object System.Drawing.Size(820, 520)
+    $crashForm.StartPosition = "CenterScreen"
+    $crashForm.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $split = New-Object System.Windows.Forms.SplitContainer
+    $split.Dock = "Fill"
+    $split.SplitterDistance = 280
+    $crashForm.Controls.Add($split)
+
+    $listBox = New-Object System.Windows.Forms.ListBox
+    $listBox.Dock = "Fill"
+    $listBox.Font = New-Object System.Drawing.Font("Consolas", 8.5)
+    $split.Panel1.Controls.Add($listBox)
+
+    $btnRefreshCrashes = New-Object System.Windows.Forms.Button
+    $btnRefreshCrashes.Dock = "Bottom"
+    $btnRefreshCrashes.Height = 28
+    $btnRefreshCrashes.Text = "Refresh"
+    $split.Panel1.Controls.Add($btnRefreshCrashes)
+
+    $detailBox = New-Object System.Windows.Forms.TextBox
+    $detailBox.Multiline = $true
+    $detailBox.ScrollBars = "Vertical"
+    $detailBox.ReadOnly = $true
+    $detailBox.Dock = "Fill"
+    $detailBox.BackColor = [System.Drawing.Color]::Black
+    $detailBox.ForeColor = [System.Drawing.Color]::LightGray
+    $detailBox.Font = New-Object System.Drawing.Font("Consolas", 9)
+    $split.Panel2.Controls.Add($detailBox)
+
+    $stabilityDir = "$env:USERPROFILE\.openclaw\logs\stability"
+    # Parallel list, indexed the same as $listBox.Items -- simpler and collision-proof vs.
+    # keying a hashtable by the display label, which isn't guaranteed unique to the minute.
+    $filePaths = New-Object 'System.Collections.Generic.List[string]'
+
+    $loadList = {
+        $listBox.Items.Clear()
+        $filePaths.Clear()
+        $detailBox.Text = ""
+        if (-not (Test-Path $stabilityDir)) {
+            $detailBox.Text = "No stability folder found at:`r`n$stabilityDir`r`n`r`nThat's a good sign -- it means no crash has ever been logged."
+            return
+        }
+        $files = Get-ChildItem $stabilityDir -Filter "*.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+        if (-not $files -or $files.Count -eq 0) {
+            $detailBox.Text = "No crash bundles found in:`r`n$stabilityDir`r`n`r`nThat's a good sign."
+            return
+        }
+        foreach ($f in $files) {
+            $reason = ($f.Name -replace '^openclaw-stability-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-', '') -replace '\.json$', ''
+            [void]$listBox.Items.Add("$($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))  $reason")
+            $filePaths.Add($f.FullName)
+        }
+        $detailBox.Text = "$($files.Count) crash bundle(s) found. Select one on the left for details."
+    }.GetNewClosure()
+
+    $showDetail = {
+        $idx = $listBox.SelectedIndex
+        if ($idx -lt 0 -or $idx -ge $filePaths.Count) { return }
+        $path = $filePaths[$idx]
+        try {
+            $json = Get-Content $path -Raw | ConvertFrom-Json
+            $lines = New-Object 'System.Collections.Generic.List[string]'
+            $lines.Add("File: $path")
+            $lines.Add("Reason: $($json.reason)")
+            $lines.Add("Generated: $($json.generatedAt)")
+            if ($json.error) {
+                $lines.Add("")
+                $lines.Add("Error: $($json.error.name): $($json.error.message)")
+            }
+            if ($json.snapshot -and $json.snapshot.events) {
+                $lines.Add("")
+                $lines.Add("Slowest startup phases (the usual place to look -- one phase taking")
+                $lines.Add("far longer than the rest is what actually caused the timeout):")
+                $sorted = $json.snapshot.events | Where-Object { $_.durationMs } | Sort-Object -Property durationMs -Descending | Select-Object -First 8
+                foreach ($e in $sorted) {
+                    $lines.Add(("  {0,9:N1}ms  {1}" -f $e.durationMs, $e.phase))
+                }
+            }
+            $detailBox.Text = ($lines -join "`r`n")
+        } catch {
+            $detailBox.Text = "Could not parse:`r`n$path`r`n`r`n$($_.Exception.Message)"
+        }
+    }.GetNewClosure()
+
+    $listBox.Add_SelectedIndexChanged($showDetail)
+    $btnRefreshCrashes.Add_Click($loadList)
+    $crashForm.Add_Shown({ $loadList.Invoke() }.GetNewClosure())
+
+    $crashForm.Show() | Out-Null
+}
+
+$btnViewCrashes.Add_Click({ Show-CrashViewer })
 
 # Runs a command with CreateNoWindow so it never flashes its own console window.
 # Goes through powershell.exe -Command (not cmd.exe /c): on this machine both `npm` and

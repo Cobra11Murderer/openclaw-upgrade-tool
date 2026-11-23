@@ -224,13 +224,18 @@ function Show-LiveLogViewer {
         } catch {
             $logStatus.Text = "Watching: $path (read error: $($_.Exception.Message))"
         }
-    }
+    }.GetNewClosure()
+    # GetNewClosure() above (and on both handlers below) is required: a plain `{...}` scriptblock
+    # used as a WinForms event handler does NOT keep access to this function's local variables
+    # once Show-LiveLogViewer has returned -- confirmed live, `$refresh` was $null by the time
+    # Shown actually fired, throwing "expression after '&' produced an object that was not
+    # valid". GetNewClosure() bakes the current local-variable bindings into the scriptblock.
 
     $tailTimer = New-Object System.Windows.Forms.Timer
     $tailTimer.Interval = 2000
     $tailTimer.Add_Tick($refresh)
-    $logForm.Add_Shown({ & $refresh; $tailTimer.Start() })
-    $logForm.Add_FormClosed({ $tailTimer.Stop(); $tailTimer.Dispose() })
+    $logForm.Add_Shown({ $refresh.Invoke(); $tailTimer.Start() }.GetNewClosure())
+    $logForm.Add_FormClosed({ $tailTimer.Stop(); $tailTimer.Dispose() }.GetNewClosure())
 
     $logForm.Show() | Out-Null
 }

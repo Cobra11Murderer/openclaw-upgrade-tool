@@ -306,8 +306,13 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
 '@
 
 # --- The actual upgrade script (runs in its own Runspace) ------------------------------------
-$upgradeScriptText = $invokeOpenClawCommandSrc + @'
+# param(...) must be the very first statement in the script for PowerShell to treat it as the
+# script's parameter block -- prepending the Invoke-OpenClawCommand function text before it (as
+# a prior version of this file did) makes PowerShell parse `param` as a literal command instead,
+# silently leaving every parameter unbound (confirmed live: ran with $TaskName empty).
+$upgradeScriptText = @'
 param($Version, $TaskName, $BackupDir)
+'@ + $invokeOpenClawCommandSrc + @'
 
 function Out($m) { Write-Output $m }
 
@@ -391,8 +396,9 @@ if ($up) {
 '@
 
 # --- Plugin update script (runs in its own Runspace) ------------------------------------------
-$pluginsScriptText = $invokeOpenClawCommandSrc + @'
+$pluginsScriptText = @'
 param($TaskName)
+'@ + $invokeOpenClawCommandSrc + @'
 
 function Out($m) { Write-Output $m }
 

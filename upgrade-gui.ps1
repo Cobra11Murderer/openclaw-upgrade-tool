@@ -392,17 +392,51 @@ if ($up) {
 
 # --- Plugin update script (runs in its own Runspace) ------------------------------------------
 $pluginsScriptText = $invokeOpenClawCommandSrc + @'
+param($TaskName)
+
 function Out($m) { Write-Output $m }
+
+# plugins update is offline-only: "requires exclusive offline state ownership" -- it refuses
+# outright while the gateway holds the state dir, so stop it first, same as a core upgrade.
+Out "Stopping scheduled task '$TaskName'..."
+try { Stop-ScheduledTask -TaskName $TaskName; Out "  stopped." }
+catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
+
+Out "Waiting for port 18789 to go quiet..."
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt $deadline) {
+    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if (-not $conn) { break }
+    Start-Sleep -Seconds 2
+}
+Start-Sleep -Seconds 5
+Out "  proceeding."
 
 Out "Updating all tracked plugins and hook packs..."
 $r = Invoke-OpenClawCommand "plugins update --all --accept-capabilities --acknowledge-install-policy-warning" 300
 $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 
-if ($r.Success) {
-    Out "Plugin update complete."
+Out "Starting scheduled task '$TaskName'..."
+Start-ScheduledTask -TaskName $TaskName
+Out "Polling port 18789..."
+$deadline = (Get-Date).AddSeconds(300)
+$pollStart = Get-Date
+$up = $false
+while ((Get-Date) -lt $deadline) {
+    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if ($conn) { $up = $true; break }
+    Start-Sleep -Seconds 5
+    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
+}
+
+if ($r.Success -and $up) {
+    Out "Plugin update complete, gateway back up."
     Out "__RESULT__:OK"
+} elseif ($r.Success) {
+    Out "Plugin update succeeded, but gateway did not come back up within 5 minutes -- see log."
+    Out "__RESULT__:TIMEOUT"
 } else {
-    Out "Plugin update reported exit $($r.ExitCode) -- see log above."
+    Out "Plugin update reported exit $($r.ExitCode) -- see log above. Gateway restart was still attempted."
     Out "__RESULT__:FAIL"
 }
 '@
@@ -428,7 +462,7 @@ $btnUpdatePlugins.Add_Click({
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Updating plugins..."
     $script:jobKind = "plugins"
-    $script:bgRun = Start-BackgroundScript -ScriptText $pluginsScriptText -ArgumentList @()
+    $script:bgRun = Start-BackgroundScript -ScriptText $pluginsScriptText -ArgumentList @($TaskName)
     $timer.Start()
 })
 

@@ -573,15 +573,32 @@ Out "Installed: $($newVersion.Trim())"
 # Catches schema/plugin-migration mismatches (e.g. agent DB schema v27 vs v38 after a
 # version jump) before they can crash the gateway on startup -- exactly what happened
 # the first time this tool was built, traced back to a skipped postinstall step.
-Out "Running 'openclaw doctor --fix' to settle any pending migrations..."
-$drFix = Invoke-OpenClawCommand "doctor --fix" 300
+# Timeout raised to 1200s and the task-state check added after a real incident: doctor --fix
+# disables the Scheduled Task to enter maintenance mode and doesn't always reliably re-enable
+# it afterward (confirmed live, both from doctor's own known bug and from a run of this tool
+# force-killing it at an earlier, too-short timeout) -- an unconditional Start-ScheduledTask
+# on a still-Disabled task just throws and leaves the gateway down with no clear reason why.
+Out "Running 'openclaw doctor --fix' to settle any pending migrations (this can take several minutes)..."
+$drFix = Invoke-OpenClawCommand "doctor --fix" 1200
 $drFix.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 if (-not $drFix.Success) {
     Out "  (doctor --fix reported exit $($drFix.ExitCode) -- see above; continuing to start the gateway anyway)"
 }
 
+Out "Checking the Scheduled Task wasn't left disabled..."
+try {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    if ($task.State -eq "Disabled") {
+        Out "  Task was left Disabled by doctor -- re-enabling."
+        Enable-ScheduledTask -TaskName $TaskName | Out-Null
+    }
+} catch {
+    Out "  Could not check/enable the task: $($_.Exception.Message)"
+}
+
 Out "Starting scheduled task '$TaskName'..."
-Start-ScheduledTask -TaskName $TaskName
+try { Start-ScheduledTask -TaskName $TaskName }
+catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
 Out "Polling port 18789 (cold starts on this machine have taken several minutes)..."
 
 $deadline = (Get-Date).AddSeconds(300)
@@ -665,23 +682,64 @@ if ($r.Success -and $up) {
 '@
 
 # --- Run Doctor script (runs in its own Runspace) ----------------------------------------------
-# No manual stop/start needed here, unlike upgrade/plugins above: `doctor --fix` manages its own
-# gateway stop and restart internally as part of entering/leaving maintenance mode (confirmed
-# live earlier this session -- its own output included "Stopped the managed Gateway for Doctor
-# repair" and "Restarted Scheduled Task ... Gateway restarted and verified after Doctor
-# maintenance"). It does still need to be run elevated, same as everything else in this GUI.
-$doctorScriptText = $invokeOpenClawCommandSrc + @'
+# `doctor --fix` disables the Gateway Scheduled Task to enter maintenance mode and is supposed
+# to re-enable it + restart the gateway when it's done -- but this handoff is unreliable in two
+# ways, BOTH confirmed live on this machine: (1) doctor can genuinely fail to re-enable the task
+# on its own even on a clean run (a known, already-documented upstream bug), and (2) if it ever
+# legitimately needs longer than our timeout and gets force-killed, it's interrupted mid-handoff
+# -- which is exactly what happened the first time this ran: the task was left Disabled, no
+# gateway process existed, and the GUI just reported "failed" with no recovery, stranding the
+# user. Timeout raised to 1200s (20 min, matching this install's own observed worst-case doctor/
+# update durations) AND the script now always checks/fixes the task + gateway state afterward,
+# regardless of whether doctor itself reported success -- never just trust the handoff happened.
+$doctorScriptText = @'
+param($TaskName)
+'@ + $invokeOpenClawCommandSrc + @'
+
 function Out($m) { Write-Output $m }
 
-Out "Running 'openclaw doctor --fix'..."
-$r = Invoke-OpenClawCommand "doctor --fix" 600
+Out "Running 'openclaw doctor --fix' (this can take several minutes)..."
+$r = Invoke-OpenClawCommand "doctor --fix" 1200
 $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 
-if ($r.Success) {
-    Out "Doctor complete."
+Out "Checking the Scheduled Task wasn't left disabled..."
+try {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    if ($task.State -eq "Disabled") {
+        Out "  Task was left Disabled by doctor -- re-enabling."
+        Enable-ScheduledTask -TaskName $TaskName | Out-Null
+    } else {
+        Out "  Task state: $($task.State) -- fine."
+    }
+} catch {
+    Out "  Could not check/enable the task: $($_.Exception.Message)"
+}
+
+$conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+if (-not $conn) {
+    Out "Gateway isn't listening -- starting it."
+    try { Start-ScheduledTask -TaskName $TaskName } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+}
+
+Out "Polling port 18789..."
+$deadline = (Get-Date).AddSeconds(300)
+$pollStart = Get-Date
+$up = $false
+while ((Get-Date) -lt $deadline) {
+    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if ($conn) { $up = $true; break }
+    Start-Sleep -Seconds 5
+    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
+}
+
+if ($r.Success -and $up) {
+    Out "Doctor complete, gateway confirmed up."
     Out "__RESULT__:OK"
+} elseif ($up) {
+    Out "Doctor reported exit $($r.ExitCode), but the task is enabled and the gateway is up -- recovered automatically."
+    Out "__RESULT__:TIMEOUT"
 } else {
-    Out "Doctor reported exit $($r.ExitCode) -- see log above."
+    Out "Gateway is STILL not listening on 18789 after doctor and a recovery attempt -- needs manual attention. See log above."
     Out "__RESULT__:FAIL"
 }
 '@
@@ -726,7 +784,7 @@ $btnRunDoctor.Add_Click({
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Running doctor..."
     $script:jobKind = "doctor"
-    $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @()
+    $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @($TaskName)
     $timer.Start()
 })
 

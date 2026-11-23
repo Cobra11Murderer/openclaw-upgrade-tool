@@ -1,0 +1,487 @@
+<#
+  OpenClaw Upgrade - GUI wrapper around the same logic as upgrade.ps1.
+  Double-click upgrade-gui.vbs to launch (hides the console, self-elevates via UAC).
+#>
+
+param(
+    [string]$Version  = "latest",
+    [string]$TaskName = "OpenClaw Gateway"
+)
+
+$logFile = "$PSScriptRoot\upgrade-gui.log"
+$backupDir = "$env:USERPROFILE\.openclaw\backups"
+function Log($m) {
+    "$(Get-Date -Format 'HH:mm:ss.fff')  $m" | Out-File -FilePath $logFile -Append -Encoding utf8
+}
+Log "---- launched. PID=$PID elevated-check starting ----"
+
+try {
+
+# --- Self-elevate if needed (UAC prompt), staying hidden except for the GUI window ---------
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Log "isAdmin=$isAdmin"
+if (-not $isAdmin) {
+    Log "Not elevated -- requesting UAC relaunch"
+    # No -WindowStyle here on purpose: Minimized/Hidden aren't reliably honored together with
+    # -Verb RunAs on this machine (Minimized showed a normal window; Hidden suppressed the
+    # WinForms window along with the console). Instead the elevated instance self-hides its
+    # own console window once it's actually running -- see the GetConsoleWindow/ShowWindow
+    # call right after the elevation check below.
+    Start-Process powershell -Verb RunAs -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"",
+        "-Version", "`"$Version`"", "-TaskName", "`"$TaskName`""
+    )
+    Log "Start-Process -Verb RunAs returned (relaunch requested); exiting non-elevated instance"
+    exit
+}
+
+Log "Elevated. Hiding this console window (self, already running -- not a startup-time hide)"
+try {
+    Add-Type -Name Win32Console -Namespace OpenClawUpgrade -MemberDefinition '
+        [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    '
+    $hwnd = [OpenClawUpgrade.Win32Console]::GetConsoleWindow()
+    [OpenClawUpgrade.Win32Console]::ShowWindow($hwnd, 0) | Out-Null  # SW_HIDE
+    Log "Console hidden"
+} catch {
+    Log "Could not hide console: $($_.Exception.Message)"
+}
+
+Log "Loading WinForms assemblies"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Log "Assemblies loaded"
+
+# --- Build the window -------------------------------------------------------------------
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "OpenClaw Upgrade"
+$form.Size = New-Object System.Drawing.Size(560, 560)
+$form.StartPosition = "CenterScreen"
+$form.FormBorderStyle = "FixedDialog"
+$form.MaximizeBox = $false
+$form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+$lblGateway = New-Object System.Windows.Forms.Label
+$lblGateway.Location = New-Object System.Drawing.Point(15, 15)
+$lblGateway.Size = New-Object System.Drawing.Size(450, 20)
+$lblGateway.Text = "Gateway: checking..."
+$lblGateway.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+$form.Controls.Add($lblGateway)
+
+$btnRefreshGateway = New-Object System.Windows.Forms.Button
+$btnRefreshGateway.Location = New-Object System.Drawing.Point(470, 11)
+$btnRefreshGateway.Size = New-Object System.Drawing.Size(65, 24)
+$btnRefreshGateway.Text = "Refresh"
+$form.Controls.Add($btnRefreshGateway)
+
+$lblWatchdog = New-Object System.Windows.Forms.Label
+$lblWatchdog.Location = New-Object System.Drawing.Point(15, 36)
+$lblWatchdog.Size = New-Object System.Drawing.Size(520, 20)
+$lblWatchdog.Text = "Last watchdog event: checking..."
+$lblWatchdog.ForeColor = [System.Drawing.Color]::DimGray
+$form.Controls.Add($lblWatchdog)
+
+$lblCurrent = New-Object System.Windows.Forms.Label
+$lblCurrent.Location = New-Object System.Drawing.Point(15, 64)
+$lblCurrent.Size = New-Object System.Drawing.Size(520, 20)
+$lblCurrent.Text = "Current version: checking..."
+$form.Controls.Add($lblCurrent)
+
+$lblLatest = New-Object System.Windows.Forms.Label
+$lblLatest.Location = New-Object System.Drawing.Point(15, 87)
+$lblLatest.Size = New-Object System.Drawing.Size(520, 20)
+$lblLatest.Text = "Latest on npm: checking..."
+$form.Controls.Add($lblLatest)
+
+$lblBackups = New-Object System.Windows.Forms.Label
+$lblBackups.Location = New-Object System.Drawing.Point(15, 110)
+$lblBackups.Size = New-Object System.Drawing.Size(360, 20)
+$lblBackups.Text = "Backups: checking..."
+$form.Controls.Add($lblBackups)
+
+$btnClearBackups = New-Object System.Windows.Forms.Button
+$btnClearBackups.Location = New-Object System.Drawing.Point(385, 106)
+$btnClearBackups.Size = New-Object System.Drawing.Size(150, 24)
+$btnClearBackups.Text = "Clear Backups"
+$form.Controls.Add($btnClearBackups)
+
+$btnUpgrade = New-Object System.Windows.Forms.Button
+$btnUpgrade.Location = New-Object System.Drawing.Point(15, 140)
+$btnUpgrade.Size = New-Object System.Drawing.Size(160, 32)
+$btnUpgrade.Text = "Upgrade Now"
+$btnUpgrade.Enabled = $false
+$form.Controls.Add($btnUpgrade)
+
+$btnUpdatePlugins = New-Object System.Windows.Forms.Button
+$btnUpdatePlugins.Location = New-Object System.Drawing.Point(185, 140)
+$btnUpdatePlugins.Size = New-Object System.Drawing.Size(160, 32)
+$btnUpdatePlugins.Text = "Update Plugins"
+$btnUpdatePlugins.Enabled = $false
+$form.Controls.Add($btnUpdatePlugins)
+
+$progress = New-Object System.Windows.Forms.ProgressBar
+$progress.Location = New-Object System.Drawing.Point(15, 180)
+$progress.Size = New-Object System.Drawing.Size(520, 22)
+$progress.Style = "Marquee"
+$progress.MarqueeAnimationSpeed = 0
+$form.Controls.Add($progress)
+
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Location = New-Object System.Drawing.Point(15, 210)
+$txtLog.Size = New-Object System.Drawing.Size(520, 265)
+$txtLog.Multiline = $true
+$txtLog.ScrollBars = "Vertical"
+$txtLog.ReadOnly = $true
+$txtLog.BackColor = [System.Drawing.Color]::Black
+$txtLog.ForeColor = [System.Drawing.Color]::LightGray
+$txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
+$form.Controls.Add($txtLog)
+
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Location = New-Object System.Drawing.Point(15, 481)
+$lblStatus.Size = New-Object System.Drawing.Size(520, 20)
+$lblStatus.Text = "Ready."
+$form.Controls.Add($lblStatus)
+
+function Append-Log([string]$text) {
+    $txtLog.AppendText("$text`r`n")
+}
+
+# Runs a command with CreateNoWindow so it never flashes its own console window.
+# Goes through powershell.exe -Command (not cmd.exe /c): on this machine both `npm` and
+# `openclaw` resolve to .ps1 scripts (npm.ps1 under C:\tools\node-26.12.1, openclaw.ps1 in
+# the npm global folder) which cmd.exe cannot execute at all -- it silently falls through to
+# a different, unrelated binary on PATH instead, which is why this returned npm's generic
+# usage text ("npm <command>") rather than the real version.
+function Invoke-Silent([string]$commandLine) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -NonInteractive -Command `"$commandLine`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit(15000) | Out-Null
+    return $out
+}
+
+# Native cmdlets only (Get-NetTCPConnection, Get-Content) -- no child process, so no console
+# flash risk and no need to route through Invoke-Silent.
+function Update-GatewayStatus {
+    $listening = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if ($listening) {
+        $lblGateway.Text = "Gateway: UP  (listening on 127.0.0.1:18789)"
+        $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
+    } else {
+        $lblGateway.Text = "Gateway: DOWN  (not listening on 18789)"
+        $lblGateway.ForeColor = [System.Drawing.Color]::DarkRed
+    }
+
+    $watchdogPath = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
+    if (Test-Path $watchdogPath) {
+        $last = Get-Content $watchdogPath -Tail 1 -ErrorAction SilentlyContinue
+        $lblWatchdog.Text = if ($last) { "Last watchdog event: $last" } else { "Last watchdog event: (log empty)" }
+    } else {
+        $lblWatchdog.Text = "Last watchdog event: (no watchdog log found)"
+    }
+}
+
+function Update-BackupStats {
+    if (Test-Path $backupDir) {
+        $files = Get-ChildItem $backupDir -File -Recurse -ErrorAction SilentlyContinue
+        if ($files.Count -gt 0) {
+            $sizeMb = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1)
+            $lblBackups.Text = "Backups: $($files.Count) file(s), $sizeMb MB"
+        } else {
+            $lblBackups.Text = "Backups: none yet"
+        }
+    } else {
+        $lblBackups.Text = "Backups: none yet"
+    }
+}
+
+$btnClearBackups.Add_Click({
+    if (-not (Test-Path $backupDir)) {
+        [System.Windows.Forms.MessageBox]::Show("No backups folder yet -- nothing to clear.", "Clear Backups", "OK", "Information") | Out-Null
+        return
+    }
+    $files = Get-ChildItem $backupDir -File -Recurse -ErrorAction SilentlyContinue
+    if ($files.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("Backup folder is already empty.", "Clear Backups", "OK", "Information") | Out-Null
+        return
+    }
+    $sizeMb = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1)
+    $confirm = [System.Windows.Forms.MessageBox]::Show(
+        "Delete all $($files.Count) backup file(s) ($sizeMb MB) in:`n$backupDir`n`nThis cannot be undone.",
+        "Clear Backups", "YesNo", "Warning")
+    if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
+        Get-ChildItem $backupDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Update-BackupStats
+        Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Cleared all backups in $backupDir"
+    }
+})
+
+$btnRefreshGateway.Add_Click({ Update-GatewayStatus })
+
+# Auto-refresh the gateway status every 10s so the window stays live without needing clicks.
+$statusTimer = New-Object System.Windows.Forms.Timer
+$statusTimer.Interval = 10000
+$statusTimer.Add_Tick({ Update-GatewayStatus })
+$statusTimer.Start()
+
+# --- Version check on load ---------------------------------------------------------------
+$form.Add_Shown({
+    Log "Shown event fired -- window should now be visible"
+    $form.Activate()
+    $form.BringToFront()
+    Update-GatewayStatus
+    Update-BackupStats
+    try {
+        $cur = Invoke-Silent "openclaw --version"
+        $lblCurrent.Text = "Current version: " + ($cur.Trim())
+    } catch {
+        $lblCurrent.Text = "Current version: (could not detect -- is openclaw on PATH?)"
+    }
+    try {
+        $latest = Invoke-Silent "npm view openclaw version"
+        $lblLatest.Text = "Latest on npm: " + ($latest.Trim())
+    } catch {
+        $lblLatest.Text = "Latest on npm: (could not check -- offline?)"
+    }
+    $btnUpgrade.Enabled = $true
+    $btnUpdatePlugins.Enabled = $true
+    Log "Shown handler completed"
+})
+
+# Background work runs in an in-process Runspace (PowerShell SDK), not Start-Job: confirmed
+# live that Start-Job's child process hangs the instant it tries to spawn cmd.exe itself (even
+# a harmless --dry-run never returned), something specific to that job/process boundary. A
+# Runspace stays in this already-elevated, already-console-hidden process and doesn't have
+# that problem -- same mechanism as Invoke-Silent above, just off the UI thread so the window
+# stays responsive and we can poll its output live.
+function Start-BackgroundScript([string]$ScriptText, [object[]]$ArgumentList) {
+    $ps = [powershell]::Create()
+    $ps.AddScript($ScriptText) | Out-Null
+    foreach ($a in $ArgumentList) { $ps.AddArgument($a) | Out-Null }
+    # BeginInvoke needs a typed, completed (empty) input collection here -- passing $null for
+    # input is ambiguous between its overloads and throws "Cannot find an overload".
+    $inputCollection = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
+    $inputCollection.Complete()
+    $outputCollection = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
+    $asyncResult = $ps.BeginInvoke($inputCollection, $outputCollection)
+    [PSCustomObject]@{ PS = $ps; Async = $asyncResult; Output = $outputCollection; NextIndex = 0 }
+}
+
+# `openclaw ...` has a known bug all session: it prints its real output fine, then a node
+# grandchild keeps stdout open so the process never exits on its own, hanging a plain
+# `& openclaw ...` call. This runs it with CreateNoWindow + a hard timeout+taskkill instead,
+# and the caller gets a real exit code. Embedded as literal text (single-quoted here-string)
+# in each script below so the Runspace -- a separate script, not a closure -- has its own copy.
+$invokeOpenClawCommandSrc = @'
+function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "cmd.exe"
+    $psi.Arguments = "/c openclaw $argsLine"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    $p.Start() | Out-Null
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($timeoutSec * 1000)) {
+        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -Wait -ErrorAction SilentlyContinue } catch {}
+        return [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after ${timeoutSec}s (process tree killed)"; ExitCode = -1 }
+    }
+    $out = $outTask.GetAwaiter().GetResult()
+    $err = $errTask.GetAwaiter().GetResult()
+    return [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = ($out + $err); ExitCode = $p.ExitCode }
+}
+'@
+
+# --- The actual upgrade script (runs in its own Runspace) ------------------------------------
+$upgradeScriptText = $invokeOpenClawCommandSrc + @'
+param($Version, $TaskName, $BackupDir)
+
+function Out($m) { Write-Output $m }
+
+Out "Creating a full backup (config, credentials, sessions, workspaces)..."
+New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+$r = Invoke-OpenClawCommand "backup create --output `"$BackupDir`" --verify" 600
+$r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+if (-not $r.Success) {
+    Out "WARNING: backup create did not report success (exit $($r.ExitCode)) -- continuing anyway, see above"
+} else {
+    Out "  Backup OK -> $BackupDir"
+}
+
+Out "Also snapshotting openclaw.json directly (belt and suspenders)..."
+$configPath = "$env:USERPROFILE\.openclaw\openclaw.json"
+if (Test-Path $configPath) {
+    $backupPath = "$configPath.pre-upgrade-$(Get-Date -Format yyyy-MM-dd_HHmmss)"
+    Copy-Item $configPath $backupPath -Force
+    Out "  -> $backupPath"
+}
+
+Out "Stopping scheduled task '$TaskName'..."
+try { Stop-ScheduledTask -TaskName $TaskName; Out "  stopped." }
+catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
+
+Out "Waiting for port 18789 to go quiet..."
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt $deadline) {
+    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if (-not $conn) { break }
+    Start-Sleep -Seconds 2
+}
+Start-Sleep -Seconds 5
+Out "  proceeding."
+
+Out "Installing openclaw@$Version (npm, this can take a minute or two)..."
+$npmOut = & npm install -g --allow-scripts=openclaw "openclaw@$Version" 2>&1
+$npmOut | ForEach-Object { Out "  $_" }
+if ($LASTEXITCODE -ne 0) {
+    Out "FAILED: npm install exited $LASTEXITCODE"
+    Out "Gateway was left stopped. Start it manually: Start-ScheduledTask -TaskName `"$TaskName`""
+    Out "__RESULT__:FAIL"
+    return
+}
+
+$newVersion = (& openclaw --version) 2>&1 | Out-String
+Out "Installed: $($newVersion.Trim())"
+
+# Catches schema/plugin-migration mismatches (e.g. agent DB schema v27 vs v38 after a
+# version jump) before they can crash the gateway on startup -- exactly what happened
+# the first time this tool was built, traced back to a skipped postinstall step.
+Out "Running 'openclaw doctor --fix' to settle any pending migrations..."
+$drFix = Invoke-OpenClawCommand "doctor --fix" 300
+$drFix.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+if (-not $drFix.Success) {
+    Out "  (doctor --fix reported exit $($drFix.ExitCode) -- see above; continuing to start the gateway anyway)"
+}
+
+Out "Starting scheduled task '$TaskName'..."
+Start-ScheduledTask -TaskName $TaskName
+Out "Polling port 18789 (cold starts on this machine have taken several minutes)..."
+
+$deadline = (Get-Date).AddSeconds(300)
+$pollStart = Get-Date
+$up = $false
+while ((Get-Date) -lt $deadline) {
+    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if ($conn) { $up = $true; break }
+    Start-Sleep -Seconds 5
+    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
+}
+
+if ($up) {
+    Out "Gateway is listening on 18789. Upgrade complete."
+    Out "__RESULT__:OK"
+} else {
+    Out "Gateway did NOT come up within 5 minutes."
+    Out "Check: Get-Content `"$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log`" -Tail 20"
+    Out "__RESULT__:TIMEOUT"
+}
+'@
+
+# --- Plugin update script (runs in its own Runspace) ------------------------------------------
+$pluginsScriptText = $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+
+Out "Updating all tracked plugins and hook packs..."
+$r = Invoke-OpenClawCommand "plugins update --all --accept-capabilities --acknowledge-install-policy-warning" 300
+$r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+
+if ($r.Success) {
+    Out "Plugin update complete."
+    Out "__RESULT__:OK"
+} else {
+    Out "Plugin update reported exit $($r.ExitCode) -- see log above."
+    Out "__RESULT__:FAIL"
+}
+'@
+
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 500
+
+$btnUpgrade.Add_Click({
+    $btnUpgrade.Enabled = $false
+    $btnUpdatePlugins.Enabled = $false
+    $txtLog.Clear()
+    $progress.MarqueeAnimationSpeed = 30
+    $lblStatus.Text = "Upgrading..."
+    $script:jobKind = "upgrade"
+    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Version, $TaskName, $backupDir)
+    $timer.Start()
+})
+
+$btnUpdatePlugins.Add_Click({
+    $btnUpgrade.Enabled = $false
+    $btnUpdatePlugins.Enabled = $false
+    $txtLog.Clear()
+    $progress.MarqueeAnimationSpeed = 30
+    $lblStatus.Text = "Updating plugins..."
+    $script:jobKind = "plugins"
+    $script:bgRun = Start-BackgroundScript -ScriptText $pluginsScriptText -ArgumentList @()
+    $timer.Start()
+})
+
+$timer.Add_Tick({
+    if (-not $script:bgRun) { return }
+    $verb = if ($script:jobKind -eq "upgrade") { "Upgrade" } else { "Plugin update" }
+    $out = $script:bgRun.Output
+    while ($script:bgRun.NextIndex -lt $out.Count) {
+        $line = "$($out[$script:bgRun.NextIndex])"
+        $script:bgRun.NextIndex++
+        if ($line -eq "__RESULT__:OK") {
+            $lblStatus.Text = "$verb complete."
+            $lblStatus.ForeColor = [System.Drawing.Color]::Green
+        } elseif ($line -eq "__RESULT__:FAIL") {
+            $lblStatus.Text = "$verb failed -- see log."
+            $lblStatus.ForeColor = [System.Drawing.Color]::Red
+        } elseif ($line -eq "__RESULT__:TIMEOUT") {
+            $lblStatus.Text = "Installed, but gateway health unconfirmed -- see log."
+            $lblStatus.ForeColor = [System.Drawing.Color]::Orange
+        } else {
+            Append-Log $line
+        }
+    }
+    if ($script:bgRun.Async.IsCompleted) {
+        try { $script:bgRun.PS.EndInvoke($script:bgRun.Async) | Out-Null }
+        catch { Append-Log "ERROR: $($_.Exception.Message)" }
+        if ($script:bgRun.PS.HadErrors) {
+            foreach ($e in $script:bgRun.PS.Streams.Error) { Append-Log "ERROR: $e" }
+        }
+        $script:bgRun.PS.Dispose()
+        $timer.Stop()
+        $progress.MarqueeAnimationSpeed = 0
+        $script:bgRun = $null
+        $btnUpgrade.Enabled = $true
+        $btnUpdatePlugins.Enabled = $true
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*") {
+            $lblStatus.Text = "Job ended unexpectedly -- see log."
+            $lblStatus.ForeColor = [System.Drawing.Color]::Red
+        }
+        Update-GatewayStatus
+        Update-BackupStats
+    }
+})
+
+Log "Form built. Calling Application.Run (window should appear now)"
+[System.Windows.Forms.Application]::Run($form)
+Log "Application.Run returned (window closed)"
+
+} catch {
+    Log "FATAL ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
+    Log "$($_.ScriptStackTrace)"
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show("OpenClaw Upgrade GUI failed to start:`n`n$($_.Exception.Message)`n`nSee $logFile for details.", "OpenClaw Upgrade - Error", "OK", "Error")
+    } catch {}
+}

@@ -455,7 +455,9 @@ function Test-PortOpen([string]$ComputerName, [int]$Port, [int]$TimeoutMs = 800)
 }
 
 function Update-GatewayStatus {
+    Log "  SUBSTEP: Test-PortOpen starting"
     $listening = Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800
+    Log "  SUBSTEP: Test-PortOpen returned $listening"
     if ($listening) {
         $lblGateway.Text = "Gateway: UP  (listening on 127.0.0.1:18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
@@ -465,17 +467,22 @@ function Update-GatewayStatus {
     }
 
     $watchdogPath = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
+    Log "  SUBSTEP: Get-Content watchdog log starting"
     if (Test-Path $watchdogPath) {
         $last = Get-Content $watchdogPath -Tail 1 -ErrorAction SilentlyContinue
         $lblWatchdog.Text = if ($last) { "Last watchdog event: $last" } else { "Last watchdog event: (log empty)" }
     } else {
         $lblWatchdog.Text = "Last watchdog event: (no watchdog log found)"
     }
+    Log "  SUBSTEP: Get-Content watchdog log returned"
 }
 
 function Update-BackupStats {
+    Log "  SUBSTEP: Update-BackupStats Test-Path starting"
     if (Test-Path $backupDir) {
+        Log "  SUBSTEP: Get-ChildItem backupDir starting"
         $files = Get-ChildItem $backupDir -File -Recurse -ErrorAction SilentlyContinue
+        Log "  SUBSTEP: Get-ChildItem backupDir returned ($($files.Count) files)"
         if ($files.Count -gt 0) {
             $sizeMb = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1)
             $lblBackups.Text = "Backups: $($files.Count) file(s), $sizeMb MB"
@@ -485,6 +492,7 @@ function Update-BackupStats {
     } else {
         $lblBackups.Text = "Backups: none yet"
     }
+    Log "  SUBSTEP: Update-BackupStats done"
 }
 
 $btnClearBackups.Add_Click({
@@ -535,18 +543,28 @@ $form.Add_Shown({
         Log "Shown event fired -- window should now be visible"
         $form.Activate()
         $form.BringToFront()
+        Log "STEP: calling Update-GatewayStatus"
         Update-GatewayStatus
+        Log "STEP: Update-GatewayStatus returned"
+        Log "STEP: calling Update-BackupStats"
         Update-BackupStats
+        Log "STEP: Update-BackupStats returned"
+        Log "STEP: calling Invoke-Silent 'openclaw --version'"
         try {
             $cur = Invoke-Silent "openclaw --version"
+            Log "STEP: openclaw --version returned: [$($cur.Trim())]"
             $lblCurrent.Text = "Current version: " + ($cur.Trim())
         } catch {
+            Log "STEP: openclaw --version threw: $($_.Exception.Message)"
             $lblCurrent.Text = "Current version: (could not detect -- is openclaw on PATH?)"
         }
+        Log "STEP: calling Invoke-Silent 'npm view openclaw version'"
         try {
             $latest = Invoke-Silent "npm view openclaw version"
+            Log "STEP: npm view returned: [$($latest.Trim())]"
             $lblLatest.Text = "Latest on npm: " + ($latest.Trim())
         } catch {
+            Log "STEP: npm view threw: $($_.Exception.Message)"
             $lblLatest.Text = "Latest on npm: (could not check -- offline?)"
         }
         $btnUpgrade.Enabled = $true

@@ -9,6 +9,12 @@ param(
 )
 
 $logFile = "$PSScriptRoot\upgrade-gui.log"
+# Persisted copy of every job's output (Upgrade/Plugins/Doctor/Restart) -- the on-screen log
+# textbox vanishes when the window closes, which cost real time this build: the backup-path
+# failure, the empty $TaskName bug, and others all had to be reproduced live to even see what
+# happened, because nothing was kept afterward. Every line written to the screen also lands
+# here now, with a clear start/end marker per run.
+$runLogFile = "$PSScriptRoot\upgrade-gui-runs.log"
 # Must NOT be inside ~\.openclaw -- `openclaw backup create` refuses outright with
 # "Backup output must not be written inside a source path" since ~\.openclaw is itself one of
 # the things being backed up. Confirmed live: every real backup silently failed (exit 1,
@@ -177,6 +183,20 @@ $form.Controls.Add($lblStatus)
 
 function Append-Log([string]$text) {
     $txtLog.AppendText("$text`r`n")
+    try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $text" | Out-File -FilePath $runLogFile -Append -Encoding utf8 } catch {}
+}
+
+function Write-RunMarker([string]$text) {
+    # Cap the file at ~5MB by dropping it to its last ~1000 lines before it grows unbounded --
+    # this tool runs occasionally, not continuously, so simple truncation is enough; no need for
+    # dated rotation like the watchdog log.
+    try {
+        if ((Test-Path $runLogFile) -and (Get-Item $runLogFile).Length -gt 5MB) {
+            $tail = Get-Content $runLogFile -Tail 1000
+            Set-Content -Path $runLogFile -Value $tail -Encoding utf8
+        }
+    } catch {}
+    try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $text" | Out-File -FilePath $runLogFile -Append -Encoding utf8 } catch {}
 }
 
 # Opens a separate, independent window that live-tails this month's watchdog log -- the same
@@ -849,6 +869,7 @@ $btnUpgrade.Add_Click({
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Upgrading..."
     $script:jobKind = "upgrade"
+    Write-RunMarker "==== Upgrade Now started (target: $Version) ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Version, $TaskName, $backupDir)
     $timer.Start()
 })
@@ -859,6 +880,7 @@ $btnUpdatePlugins.Add_Click({
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Updating plugins..."
     $script:jobKind = "plugins"
+    Write-RunMarker "==== Update Plugins started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $pluginsScriptText -ArgumentList @($TaskName)
     $timer.Start()
 })
@@ -869,6 +891,7 @@ $btnRunDoctor.Add_Click({
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Running doctor..."
     $script:jobKind = "doctor"
+    Write-RunMarker "==== Run Doctor started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @($TaskName)
     $timer.Start()
 })
@@ -879,6 +902,7 @@ $btnRestartGateway.Add_Click({
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Restarting gateway..."
     $script:jobKind = "restart"
+    Write-RunMarker "==== Restart Gateway started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $restartScriptText -ArgumentList @()
     $timer.Start()
 })
@@ -911,9 +935,15 @@ $timer.Add_Tick({
     }
     if ($script:bgRun.Async.IsCompleted) {
         try { $script:bgRun.PS.EndInvoke($script:bgRun.Async) | Out-Null }
-        catch { Append-Log "ERROR: $($_.Exception.Message)" }
+        catch {
+            Append-Log "ERROR: $($_.Exception.Message)"
+            Write-RunMarker "ERROR: $($_.Exception.Message)"
+        }
         if ($script:bgRun.PS.HadErrors) {
-            foreach ($e in $script:bgRun.PS.Streams.Error) { Append-Log "ERROR: $e" }
+            foreach ($e in $script:bgRun.PS.Streams.Error) {
+                Append-Log "ERROR: $e"
+                Write-RunMarker "ERROR: $e"
+            }
         }
         $script:bgRun.PS.Dispose()
         $timer.Stop()
@@ -924,6 +954,7 @@ $timer.Add_Tick({
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }
+        Write-RunMarker "==== $verb finished: $($lblStatus.Text) ===="
         Update-GatewayStatus
         Update-BackupStats
     }

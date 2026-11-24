@@ -417,8 +417,15 @@ function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
     $p.StartInfo = $psi
     $p.Start() | Out-Null
     $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
-        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -Wait -ErrorAction SilentlyContinue } catch {}
+        # THE REAL BUG, confirmed live from repeated multi-minute-to-80-minute hangs with no
+        # exception ever logged: -Wait here blocks until taskkill ITSELF finishes, and Windows
+        # can take a very long time to actually tear down a process stuck in a kernel-level I/O
+        # wait (e.g. `npm view ...`'s real network call hanging) -- this was reintroducing an
+        # unbounded block on the UI thread right inside the code meant to bound it. Fire-and-
+        # forget the kill instead; we don't need to wait for it to finish to return control.
+        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
         return "(timed out after ${timeoutSec}s)"
     }
     return $outTask.GetAwaiter().GetResult()
@@ -600,7 +607,11 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
-        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -Wait -ErrorAction SilentlyContinue } catch {}
+        # Fire-and-forget, not -Wait: waiting for taskkill itself to finish can reintroduce an
+        # unbounded block if the target is stuck in a kernel-level I/O wait -- see Invoke-Silent
+        # above for the live incident that found this (there it froze the GUI; here it would
+        # just make a background job's own timeout take much longer than advertised).
+        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
         return [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after ${timeoutSec}s (process tree killed)"; ExitCode = -1 }
     }
     $out = $outTask.GetAwaiter().GetResult()

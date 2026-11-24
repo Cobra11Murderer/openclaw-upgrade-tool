@@ -365,7 +365,16 @@ $btnViewCrashes.Add_Click({ Show-CrashViewer })
 # the npm global folder) which cmd.exe cannot execute at all -- it silently falls through to
 # a different, unrelated binary on PATH instead, which is why this returned npm's generic
 # usage text ("npm <command>") rather than the real version.
-function Invoke-Silent([string]$commandLine) {
+# Real incident: ReadToEnd() here has NO timeout of its own, and it's called BEFORE
+# WaitForExit(15000) -- so that 15s figure was never actually enforced on the read, only on
+# whatever came after it, which nothing did. This call runs synchronously in the Shown handler
+# on the UI thread, so when `openclaw`/`npm` hit the known "prints real output then a node
+# grandchild keeps stdout open" bug (documented and worked around everywhere else in this file
+# via Invoke-OpenClawCommand's async-read + taskkill pattern), this one just hung forever with
+# zero protection -- confirmed live: the window froze solid, "Not Responding", immediately after
+# "Shown event fired" and before "Shown handler completed" ever printed. Fixed to use the same
+# async-read + bounded-timeout + taskkill pattern as Invoke-OpenClawCommand.
+function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "powershell.exe"
     $psi.Arguments = "-NoProfile -NonInteractive -Command `"$commandLine`""
@@ -373,10 +382,15 @@ function Invoke-Silent([string]$commandLine) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $out = $p.StandardOutput.ReadToEnd()
-    $p.WaitForExit(15000) | Out-Null
-    return $out
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    $p.Start() | Out-Null
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    if (-not $p.WaitForExit($timeoutSec * 1000)) {
+        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -Wait -ErrorAction SilentlyContinue } catch {}
+        return "(timed out after ${timeoutSec}s)"
+    }
+    return $outTask.GetAwaiter().GetResult()
 }
 
 # Get-NetTCPConnection is WMI-backed and has no timeout of its own -- under system load

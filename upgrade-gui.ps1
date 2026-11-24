@@ -284,7 +284,9 @@ function Show-LiveLogViewer {
     $logForm.Show() | Out-Null
 }
 
-$btnViewLog.Add_Click({ Show-LiveLogViewer })
+$btnViewLog.Add_Click({
+    try { Show-LiveLogViewer } catch { Log "VIEW LOG ERROR: $($_.Exception.Message)" }
+})
 
 # Lists ~\.openclaw\logs\stability\*.json crash bundles (newest first) and, on selection, shows
 # the error plus its slowest startup phases -- the exact two things manually dug out of these
@@ -384,7 +386,9 @@ function Show-CrashViewer {
     $crashForm.Show() | Out-Null
 }
 
-$btnViewCrashes.Add_Click({ Show-CrashViewer })
+$btnViewCrashes.Add_Click({
+    try { Show-CrashViewer } catch { Log "VIEW CRASHES ERROR: $($_.Exception.Message)" }
+})
 
 # Runs a command with CreateNoWindow so it never flashes its own console window.
 # Goes through powershell.exe -Command (not cmd.exe /c): on this machine both `npm` and
@@ -477,6 +481,7 @@ function Update-BackupStats {
 }
 
 $btnClearBackups.Add_Click({
+  try {
     if (-not (Test-Path $backupDir)) {
         [System.Windows.Forms.MessageBox]::Show("No backups folder yet -- nothing to clear.", "Clear Backups", "OK", "Information") | Out-Null
         return
@@ -495,41 +500,65 @@ $btnClearBackups.Add_Click({
         Update-BackupStats
         Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Cleared all backups in $backupDir"
     }
+  } catch { Log "CLEAR BACKUPS ERROR: $($_.Exception.Message)" }
 })
 
-$btnRefreshGateway.Add_Click({ Update-GatewayStatus })
+$btnRefreshGateway.Add_Click({
+    try { Update-GatewayStatus } catch { Log "REFRESH BUTTON ERROR: $($_.Exception.Message)" }
+})
 
 # Auto-refresh the gateway status every 10s so the window stays live without needing clicks.
 $statusTimer = New-Object System.Windows.Forms.Timer
 $statusTimer.Interval = 10000
-$statusTimer.Add_Tick({ Update-GatewayStatus })
+$statusTimer.Add_Tick({
+    try { Update-GatewayStatus } catch { Log "STATUS TIMER ERROR: $($_.Exception.Message)" }
+})
 $statusTimer.Start()
 
 # --- Version check on load ---------------------------------------------------------------
+# The whole body is wrapped in one try/catch: an exception thrown inside a WinForms event
+# handler is NOT caught by the outer try/catch around Application.Run (that only guards
+# synchronous code on the same call stack) -- confirmed live, the process vanished entirely
+# right after "Shown event fired" with no further log line at all, consistent with an unhandled
+# exception in this handler taking down the whole process via .NET's default UI-thread
+# unhandled-exception policy. Every event handler in this script needs this same guard; a crash
+# here must never again disappear with zero trace.
 $form.Add_Shown({
-    Log "Shown event fired -- window should now be visible"
-    $form.Activate()
-    $form.BringToFront()
-    Update-GatewayStatus
-    Update-BackupStats
     try {
-        $cur = Invoke-Silent "openclaw --version"
-        $lblCurrent.Text = "Current version: " + ($cur.Trim())
+        Log "Shown event fired -- window should now be visible"
+        $form.Activate()
+        $form.BringToFront()
+        Update-GatewayStatus
+        Update-BackupStats
+        try {
+            $cur = Invoke-Silent "openclaw --version"
+            $lblCurrent.Text = "Current version: " + ($cur.Trim())
+        } catch {
+            $lblCurrent.Text = "Current version: (could not detect -- is openclaw on PATH?)"
+        }
+        try {
+            $latest = Invoke-Silent "npm view openclaw version"
+            $lblLatest.Text = "Latest on npm: " + ($latest.Trim())
+        } catch {
+            $lblLatest.Text = "Latest on npm: (could not check -- offline?)"
+        }
+        $btnUpgrade.Enabled = $true
+        $btnUpdatePlugins.Enabled = $true
+        $btnRunDoctor.Enabled = $true
+        $btnRestartGateway.Enabled = $true
+        $btnRollback.Enabled = $true
+        Log "Shown handler completed"
     } catch {
-        $lblCurrent.Text = "Current version: (could not detect -- is openclaw on PATH?)"
+        Log "SHOWN HANDLER ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
+        Log "$($_.ScriptStackTrace)"
+        $lblStatus.Text = "Startup check failed -- see upgrade-gui.log. Buttons enabled anyway."
+        $lblStatus.ForeColor = [System.Drawing.Color]::Red
+        $btnUpgrade.Enabled = $true
+        $btnUpdatePlugins.Enabled = $true
+        $btnRunDoctor.Enabled = $true
+        $btnRestartGateway.Enabled = $true
+        $btnRollback.Enabled = $true
     }
-    try {
-        $latest = Invoke-Silent "npm view openclaw version"
-        $lblLatest.Text = "Latest on npm: " + ($latest.Trim())
-    } catch {
-        $lblLatest.Text = "Latest on npm: (could not check -- offline?)"
-    }
-    $btnUpgrade.Enabled = $true
-    $btnUpdatePlugins.Enabled = $true
-    $btnRunDoctor.Enabled = $true
-    $btnRestartGateway.Enabled = $true
-    $btnRollback.Enabled = $true
-    Log "Shown handler completed"
 })
 
 # Background work runs in an in-process Runspace (PowerShell SDK), not Start-Job: confirmed
@@ -874,6 +903,7 @@ function Enable-ActionButtons {
 }
 
 $btnUpgrade.Add_Click({
+  try {
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
@@ -882,9 +912,15 @@ $btnUpgrade.Add_Click({
     Write-RunMarker "==== Upgrade Now started (target: $Version) ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Version, $TaskName, $backupDir)
     $timer.Start()
+  } catch {
+    Log "UPGRADE CLICK ERROR: $($_.Exception.Message)"
+    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
 })
 
 $btnUpdatePlugins.Add_Click({
+  try {
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
@@ -893,9 +929,15 @@ $btnUpdatePlugins.Add_Click({
     Write-RunMarker "==== Update Plugins started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $pluginsScriptText -ArgumentList @($TaskName)
     $timer.Start()
+  } catch {
+    Log "PLUGINS CLICK ERROR: $($_.Exception.Message)"
+    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
 })
 
 $btnRunDoctor.Add_Click({
+  try {
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
@@ -904,9 +946,15 @@ $btnRunDoctor.Add_Click({
     Write-RunMarker "==== Run Doctor started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @($TaskName)
     $timer.Start()
+  } catch {
+    Log "DOCTOR CLICK ERROR: $($_.Exception.Message)"
+    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
 })
 
 $btnRestartGateway.Add_Click({
+  try {
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
@@ -915,6 +963,11 @@ $btnRestartGateway.Add_Click({
     Write-RunMarker "==== Restart Gateway started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $restartScriptText -ArgumentList @()
     $timer.Start()
+  } catch {
+    Log "RESTART CLICK ERROR: $($_.Exception.Message)"
+    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
 })
 
 # Small modal dialog asking for a target version. Uses DialogResult + AcceptButton/CancelButton
@@ -979,6 +1032,7 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
 }
 
 $btnRollback.Add_Click({
+  try {
     $target = Show-RollbackDialog -CurrentVersionText $lblCurrent.Text
     if (-not $target) { return }
     $confirm = [System.Windows.Forms.MessageBox]::Show(
@@ -993,9 +1047,15 @@ $btnRollback.Add_Click({
     Write-RunMarker "==== Rollback to $target started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($target, $TaskName, $backupDir)
     $timer.Start()
+  } catch {
+    Log "ROLLBACK CLICK ERROR: $($_.Exception.Message)"
+    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
 })
 
 $timer.Add_Tick({
+  try {
     if (-not $script:bgRun) { return }
     $verb = switch ($script:jobKind) {
         "upgrade" { "Upgrade" }
@@ -1047,6 +1107,18 @@ $timer.Add_Tick({
         Update-GatewayStatus
         Update-BackupStats
     }
+  } catch {
+    Log "TIMER TICK ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
+    Log "$($_.ScriptStackTrace)"
+    # Recover rather than leave the UI stuck mid-job with buttons disabled forever.
+    $timer.Stop()
+    $progress.MarqueeAnimationSpeed = 0
+    if ($script:bgRun) { try { $script:bgRun.PS.Dispose() } catch {} }
+    $script:bgRun = $null
+    Enable-ActionButtons
+    $lblStatus.Text = "Internal error -- see upgrade-gui.log."
+    $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
 })
 
 Log "Form built. Calling Application.Run (window should appear now)"

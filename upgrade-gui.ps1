@@ -478,8 +478,19 @@ function Update-GatewayStatus {
 }
 
 function Update-BackupStats {
-    Log "  SUBSTEP: Update-BackupStats Test-Path starting"
-    if (Test-Path $backupDir) {
+    # THE ACTUAL ROOT CAUSE of every multi-minute-to-80-minute hang this whole investigation:
+    # $backupDir was, for days, a plain 62MB FILE rather than a directory (a leftover from an
+    # early manual test of `openclaw backup create --output <path>`, which writes directly to
+    # <path> as a file when it doesn't already exist as a directory). Test-Path still returns
+    # true for a file, so this function went ahead and called Get-ChildItem -File -Recurse on a
+    # literal file path -- not a directory -- which hung catastrophically (confirmed: >60s and
+    # still not returned, reproduced directly outside the GUI entirely). Every bug fixed earlier
+    # in this file (the Invoke-Silent timeout, the taskkill -Wait) was real but was never the
+    # actual blocker for THIS symptom. Now verifies it's genuinely a directory first, and if
+    # something else is sitting at that path, reports that clearly instead of ever calling
+    # Get-ChildItem on it.
+    Log "  SUBSTEP: Update-BackupStats checking path type"
+    if (Test-Path $backupDir -PathType Container) {
         Log "  SUBSTEP: Get-ChildItem backupDir starting"
         $files = Get-ChildItem $backupDir -File -Recurse -ErrorAction SilentlyContinue
         Log "  SUBSTEP: Get-ChildItem backupDir returned ($($files.Count) files)"
@@ -489,6 +500,8 @@ function Update-BackupStats {
         } else {
             $lblBackups.Text = "Backups: none yet"
         }
+    } elseif (Test-Path $backupDir) {
+        $lblBackups.Text = "Backups: ERROR -- $backupDir exists but is a file, not a folder"
     } else {
         $lblBackups.Text = "Backups: none yet"
     }
@@ -650,6 +663,15 @@ param($Version, $TaskName, $BackupDir)
 function Out($m) { Write-Output $m }
 
 Out "Creating a full backup (config, credentials, sessions, workspaces)..."
+# If something non-directory is sitting at $BackupDir (confirmed to happen in practice: an
+# early manual `backup create --output <path>` run wrote a plain file there when the directory
+# didn't exist yet, and every GUI launch afterward hung for minutes trying to enumerate it as a
+# folder), remove it first so a real directory can take its place instead of New-Item silently
+# failing or leaving the corrupt state in place.
+if ((Test-Path $BackupDir) -and -not (Test-Path $BackupDir -PathType Container)) {
+    Out "  WARNING: $BackupDir exists but is a file, not a folder -- removing it first."
+    Remove-Item $BackupDir -Force
+}
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 $r = Invoke-OpenClawCommand "backup create --output `"$BackupDir`" --verify" 600
 $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }

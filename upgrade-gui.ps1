@@ -144,6 +144,13 @@ $btnViewCrashes.Size = New-Object System.Drawing.Size(160, 28)
 $btnViewCrashes.Text = "Recent Crashes"
 $form.Controls.Add($btnViewCrashes)
 
+$btnRestartGateway = New-Object System.Windows.Forms.Button
+$btnRestartGateway.Location = New-Object System.Drawing.Point(355, 178)
+$btnRestartGateway.Size = New-Object System.Drawing.Size(160, 28)
+$btnRestartGateway.Text = "Restart Gateway"
+$btnRestartGateway.Enabled = $false
+$form.Controls.Add($btnRestartGateway)
+
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 216)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
@@ -372,10 +379,31 @@ function Invoke-Silent([string]$commandLine) {
     return $out
 }
 
-# Native cmdlets only (Get-NetTCPConnection, Get-Content) -- no child process, so no console
-# flash risk and no need to route through Invoke-Silent.
+# Get-NetTCPConnection is WMI-backed and has no timeout of its own -- under system load
+# (confirmed live: this call is what froze the whole window, "Not Responding", while the
+# gateway itself was struggling and other work was adding CPU/disk pressure) it can block for
+# many seconds, and since this runs on the UI thread every 10s via the status timer, that
+# directly freezes the message pump for exactly as long as the call takes. A raw socket connect
+# with an explicit short timeout can never block longer than that, no matter how loaded the
+# system is, so the UI can never freeze on this check again.
+function Test-PortOpen([string]$ComputerName, [int]$Port, [int]$TimeoutMs = 800) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $async = $client.BeginConnect($ComputerName, $Port, $null, $null)
+        if ($async.AsyncWaitHandle.WaitOne($TimeoutMs) -and $client.Connected) {
+            $client.EndConnect($async)
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
 function Update-GatewayStatus {
-    $listening = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    $listening = Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800
     if ($listening) {
         $lblGateway.Text = "Gateway: UP  (listening on 127.0.0.1:18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
@@ -458,6 +486,7 @@ $form.Add_Shown({
     $btnUpgrade.Enabled = $true
     $btnUpdatePlugins.Enabled = $true
     $btnRunDoctor.Enabled = $true
+    $btnRestartGateway.Enabled = $true
     Log "Shown handler completed"
 })
 
@@ -748,6 +777,42 @@ if ($r.Success -and $up) {
 }
 '@
 
+# --- Restart Gateway script (runs in its own Runspace) ------------------------------------------
+# A plain graceful `openclaw gateway restart` -- not a force-kill, not a full doctor repair.
+# This is specifically for the "process is alive but wedged" pattern this install has hit
+# repeatedly (an internal worker-thread/WAL-reader leak that leaves the gateway unresponsive
+# without ever actually exiting, so Scheduled-Task-level auto-restarts never trigger since
+# nothing ever dies) -- a real occurrence of exactly this is what this button was added for.
+$restartScriptText = $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+
+Out "Running 'openclaw gateway restart' (graceful stop + start)..."
+$r = Invoke-OpenClawCommand "gateway restart" 300
+$r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+# This CLI command has a known short internal timeout (~181s) and can report a non-zero exit
+# even when the gateway is actually still correctly restarting in the background -- always poll
+# the real port state afterward rather than trusting its own exit code alone.
+
+Out "Polling port 18789..."
+$deadline = (Get-Date).AddSeconds(300)
+$pollStart = Get-Date
+$up = $false
+while ((Get-Date) -lt $deadline) {
+    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
+    if ($conn) { $up = $true; break }
+    Start-Sleep -Seconds 5
+    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
+}
+
+if ($up) {
+    Out "Gateway restarted and confirmed up."
+    Out "__RESULT__:OK"
+} else {
+    Out "Gateway did not come back up within 5 minutes -- see log above."
+    Out "__RESULT__:FAIL"
+}
+'@
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 
@@ -755,11 +820,13 @@ function Disable-ActionButtons {
     $btnUpgrade.Enabled = $false
     $btnUpdatePlugins.Enabled = $false
     $btnRunDoctor.Enabled = $false
+    $btnRestartGateway.Enabled = $false
 }
 function Enable-ActionButtons {
     $btnUpgrade.Enabled = $true
     $btnUpdatePlugins.Enabled = $true
     $btnRunDoctor.Enabled = $true
+    $btnRestartGateway.Enabled = $true
 }
 
 $btnUpgrade.Add_Click({

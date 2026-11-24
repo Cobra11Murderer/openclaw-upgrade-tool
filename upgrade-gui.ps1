@@ -859,12 +859,23 @@ $btnRunDoctor.Add_Click({
     $timer.Start()
 })
 
+$btnRestartGateway.Add_Click({
+    Disable-ActionButtons
+    $txtLog.Clear()
+    $progress.MarqueeAnimationSpeed = 30
+    $lblStatus.Text = "Restarting gateway..."
+    $script:jobKind = "restart"
+    $script:bgRun = Start-BackgroundScript -ScriptText $restartScriptText -ArgumentList @()
+    $timer.Start()
+})
+
 $timer.Add_Tick({
     if (-not $script:bgRun) { return }
     $verb = switch ($script:jobKind) {
         "upgrade" { "Upgrade" }
         "plugins" { "Plugin update" }
         "doctor"  { "Doctor" }
+        "restart" { "Gateway restart" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -895,7 +906,7 @@ $timer.Add_Tick({
         $progress.MarqueeAnimationSpeed = 0
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }

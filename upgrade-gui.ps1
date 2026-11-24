@@ -67,7 +67,7 @@ Log "Assemblies loaded"
 # --- Build the window -------------------------------------------------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
-$form.Size = New-Object System.Drawing.Size(560, 596)
+$form.Size = New-Object System.Drawing.Size(560, 634)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -157,15 +157,22 @@ $btnRestartGateway.Text = "Restart Gateway"
 $btnRestartGateway.Enabled = $false
 $form.Controls.Add($btnRestartGateway)
 
+$btnRollback = New-Object System.Windows.Forms.Button
+$btnRollback.Location = New-Object System.Drawing.Point(15, 212)
+$btnRollback.Size = New-Object System.Drawing.Size(160, 28)
+$btnRollback.Text = "Rollback..."
+$btnRollback.Enabled = $false
+$form.Controls.Add($btnRollback)
+
 $progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Location = New-Object System.Drawing.Point(15, 216)
+$progress.Location = New-Object System.Drawing.Point(15, 254)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
 $progress.Style = "Marquee"
 $progress.MarqueeAnimationSpeed = 0
 $form.Controls.Add($progress)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(15, 246)
+$txtLog.Location = New-Object System.Drawing.Point(15, 284)
 $txtLog.Size = New-Object System.Drawing.Size(520, 265)
 $txtLog.Multiline = $true
 $txtLog.ScrollBars = "Vertical"
@@ -176,7 +183,7 @@ $txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
 $form.Controls.Add($txtLog)
 
 $lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Location = New-Object System.Drawing.Point(15, 517)
+$lblStatus.Location = New-Object System.Drawing.Point(15, 555)
 $lblStatus.Size = New-Object System.Drawing.Size(520, 20)
 $lblStatus.Text = "Ready."
 $form.Controls.Add($lblStatus)
@@ -521,6 +528,7 @@ $form.Add_Shown({
     $btnUpdatePlugins.Enabled = $true
     $btnRunDoctor.Enabled = $true
     $btnRestartGateway.Enabled = $true
+    $btnRollback.Enabled = $true
     Log "Shown handler completed"
 })
 
@@ -855,12 +863,14 @@ function Disable-ActionButtons {
     $btnUpdatePlugins.Enabled = $false
     $btnRunDoctor.Enabled = $false
     $btnRestartGateway.Enabled = $false
+    $btnRollback.Enabled = $false
 }
 function Enable-ActionButtons {
     $btnUpgrade.Enabled = $true
     $btnUpdatePlugins.Enabled = $true
     $btnRunDoctor.Enabled = $true
     $btnRestartGateway.Enabled = $true
+    $btnRollback.Enabled = $true
 }
 
 $btnUpgrade.Add_Click({
@@ -907,6 +917,84 @@ $btnRestartGateway.Add_Click({
     $timer.Start()
 })
 
+# Small modal dialog asking for a target version. Uses DialogResult + AcceptButton/CancelButton
+# rather than custom Click handlers, which sidesteps the GetNewClosure() requirement entirely --
+# no local variables need to survive into a handler invoked after this function returns.
+function Show-RollbackDialog([string]$CurrentVersionText) {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Rollback OpenClaw"
+    $dlg.Size = New-Object System.Drawing.Size(420, 230)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $lblCur = New-Object System.Windows.Forms.Label
+    $lblCur.Location = New-Object System.Drawing.Point(15, 15)
+    $lblCur.Size = New-Object System.Drawing.Size(380, 20)
+    $lblCur.Text = $CurrentVersionText
+    $dlg.Controls.Add($lblCur)
+
+    $lblWarn = New-Object System.Windows.Forms.Label
+    $lblWarn.Location = New-Object System.Drawing.Point(15, 40)
+    $lblWarn.Size = New-Object System.Drawing.Size(380, 55)
+    $lblWarn.Text = "Runs the same sequence as Upgrade Now (real backup first, graceful stop, doctor --fix, restart) targeting this version instead of latest. OpenClaw guards against some unsafe downgrades itself and may refuse -- this is less tested than upgrading forward."
+    $dlg.Controls.Add($lblWarn)
+
+    $lblTarget = New-Object System.Windows.Forms.Label
+    $lblTarget.Location = New-Object System.Drawing.Point(15, 102)
+    $lblTarget.Size = New-Object System.Drawing.Size(130, 20)
+    $lblTarget.Text = "Target version:"
+    $dlg.Controls.Add($lblTarget)
+
+    $txtTarget = New-Object System.Windows.Forms.TextBox
+    $txtTarget.Location = New-Object System.Drawing.Point(145, 99)
+    $txtTarget.Size = New-Object System.Drawing.Size(150, 20)
+    $dlg.Controls.Add($txtTarget)
+
+    $btnOk = New-Object System.Windows.Forms.Button
+    $btnOk.Location = New-Object System.Drawing.Point(215, 150)
+    $btnOk.Size = New-Object System.Drawing.Size(80, 28)
+    $btnOk.Text = "Rollback"
+    $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnOk)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Location = New-Object System.Drawing.Point(300, 150)
+    $btnCancel.Size = New-Object System.Drawing.Size(80, 28)
+    $btnCancel.Text = "Cancel"
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnCancel)
+
+    $dlg.AcceptButton = $btnOk
+    $dlg.CancelButton = $btnCancel
+    $dlg.Add_Shown({ $txtTarget.Focus() | Out-Null }.GetNewClosure())
+
+    $result = $dlg.ShowDialog()
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $txtTarget.Text.Trim()) {
+        return $txtTarget.Text.Trim()
+    }
+    return $null
+}
+
+$btnRollback.Add_Click({
+    $target = Show-RollbackDialog -CurrentVersionText $lblCurrent.Text
+    if (-not $target) { return }
+    $confirm = [System.Windows.Forms.MessageBox]::Show(
+        "Install openclaw@$target over the current version?`n`nThis runs the same backup + stop + install + doctor --fix + restart sequence as Upgrade Now, just targeting $target instead of latest.",
+        "Confirm Rollback", "YesNo", "Warning")
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    Disable-ActionButtons
+    $txtLog.Clear()
+    $progress.MarqueeAnimationSpeed = 30
+    $lblStatus.Text = "Rolling back to $target..."
+    $script:jobKind = "rollback"
+    Write-RunMarker "==== Rollback to $target started ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($target, $TaskName, $backupDir)
+    $timer.Start()
+})
+
 $timer.Add_Tick({
     if (-not $script:bgRun) { return }
     $verb = switch ($script:jobKind) {
@@ -914,6 +1002,7 @@ $timer.Add_Tick({
         "plugins" { "Plugin update" }
         "doctor"  { "Doctor" }
         "restart" { "Gateway restart" }
+        "rollback" { "Rollback" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -950,7 +1039,7 @@ $timer.Add_Tick({
         $progress.MarqueeAnimationSpeed = 0
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }

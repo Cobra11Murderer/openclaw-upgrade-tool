@@ -9,7 +9,11 @@ param(
 )
 
 $logFile = "$PSScriptRoot\upgrade-gui.log"
-$backupDir = "$env:USERPROFILE\.openclaw\backups"
+# Must NOT be inside ~\.openclaw -- `openclaw backup create` refuses outright with
+# "Backup output must not be written inside a source path" since ~\.openclaw is itself one of
+# the things being backed up. Confirmed live: every real backup silently failed (exit 1,
+# zero files written) until this was moved outside the source tree.
+$backupDir = "$env:USERPROFILE\OpenClawBackups"
 function Log($m) {
     "$(Get-Date -Format 'HH:mm:ss.fff')  $m" | Out-File -FilePath $logFile -Append -Encoding utf8
 }

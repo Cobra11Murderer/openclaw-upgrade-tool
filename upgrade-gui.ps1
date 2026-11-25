@@ -21,6 +21,15 @@ $runLogFile = "$PSScriptRoot\upgrade-gui-runs.log"
 # zero files written) until this was moved outside the source tree.
 $backupDir = "$env:USERPROFILE\OpenClawBackups"
 function Log($m) {
+    # Same 5MB-trim safety net as Write-RunMarker below -- this file had no cap at all while it
+    # carried the diagnostic step-logging added to find the Update-BackupStats hang; trimmed that
+    # logging back out of the 10s-recurring gateway-status path, but a hard cap here too means a
+    # future round of temporary diagnostic logging can't grow this file unbounded either.
+    try {
+        if ((Test-Path $logFile) -and (Get-Item $logFile).Length -gt 5MB) {
+            Set-Content -Path $logFile -Value (Get-Content $logFile -Tail 1000) -Encoding utf8
+        }
+    } catch {}
     "$(Get-Date -Format 'HH:mm:ss.fff')  $m" | Out-File -FilePath $logFile -Append -Encoding utf8
 }
 Log "---- launched. PID=$PID elevated-check starting ----"
@@ -469,9 +478,13 @@ function Test-PortOpen([string]$ComputerName, [int]$Port, [int]$TimeoutMs = 800)
 }
 
 function Update-GatewayStatus {
-    Log "  SUBSTEP: Test-PortOpen starting"
+    # No step-by-step Log() calls in here on purpose: this runs every 10s via $statusTimer for
+    # as long as the window stays open, and per-call diagnostic logging (added, and useful,
+    # while hunting the Update-BackupStats hang below) would otherwise grow upgrade-gui.log
+    # without bound for no ongoing benefit now that both functions are known-fast. The Shown
+    # handler's own STEP log lines around the call to this function are enough to localize any
+    # future one-time hang to "inside Update-GatewayStatus" without this per-tick noise.
     $listening = Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800
-    Log "  SUBSTEP: Test-PortOpen returned $listening"
     if ($listening) {
         $lblGateway.Text = "Gateway: UP  (listening on 127.0.0.1:18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
@@ -481,14 +494,12 @@ function Update-GatewayStatus {
     }
 
     $watchdogPath = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
-    Log "  SUBSTEP: Get-Content watchdog log starting"
     if (Test-Path $watchdogPath) {
         $last = Get-Content $watchdogPath -Tail 1 -ErrorAction SilentlyContinue
         $lblWatchdog.Text = if ($last) { "Last watchdog event: $last" } else { "Last watchdog event: (log empty)" }
     } else {
         $lblWatchdog.Text = "Last watchdog event: (no watchdog log found)"
     }
-    Log "  SUBSTEP: Get-Content watchdog log returned"
 }
 
 function Update-BackupStats {

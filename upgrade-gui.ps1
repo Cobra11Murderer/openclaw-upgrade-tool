@@ -97,10 +97,17 @@ $form.Controls.Add($btnRefreshGateway)
 
 $lblWatchdog = New-Object System.Windows.Forms.Label
 $lblWatchdog.Location = New-Object System.Drawing.Point(15, 36)
-$lblWatchdog.Size = New-Object System.Drawing.Size(520, 20)
+$lblWatchdog.Size = New-Object System.Drawing.Size(360, 20)
 $lblWatchdog.Text = "Last watchdog event: checking..."
 $lblWatchdog.ForeColor = [System.Drawing.Color]::DimGray
 $form.Controls.Add($lblWatchdog)
+
+$btnToggleWatchdog = New-Object System.Windows.Forms.Button
+$btnToggleWatchdog.Location = New-Object System.Drawing.Point(385, 32)
+$btnToggleWatchdog.Size = New-Object System.Drawing.Size(150, 24)
+$btnToggleWatchdog.Text = "Watchdog: ..."
+$btnToggleWatchdog.Enabled = $false
+$form.Controls.Add($btnToggleWatchdog)
 
 $lblCurrent = New-Object System.Windows.Forms.Label
 $lblCurrent.Location = New-Object System.Drawing.Point(15, 64)
@@ -502,6 +509,41 @@ function Update-GatewayStatus {
     }
 }
 
+# Deliberately NOT called from the 10s $statusTimer: Get-ScheduledTask is the same kind of
+# WMI-backed call that bit us with Get-NetTCPConnection earlier in this file. Only refreshed on
+# Shown, Refresh, and after a job finishes -- same cadence as Update-BackupStats.
+function Update-WatchdogButton {
+    try {
+        $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
+        if ($t.State -eq "Disabled") {
+            $btnToggleWatchdog.Text = "Watchdog: OFF (enable)"
+            $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkRed
+        } else {
+            $btnToggleWatchdog.Text = "Watchdog: ON (disable)"
+            $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkGreen
+        }
+    } catch {
+        $btnToggleWatchdog.Text = "Watchdog: not found"
+        $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::Gray
+    }
+}
+
+$btnToggleWatchdog.Add_Click({
+    try {
+        $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
+        if ($t.State -eq "Disabled") {
+            Enable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" | Out-Null
+            Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Watchdog task manually re-enabled."
+        } else {
+            Disable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" | Out-Null
+            Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Watchdog task manually disabled -- remember to re-enable it later."
+        }
+        Update-WatchdogButton
+    } catch {
+        Log "TOGGLE WATCHDOG ERROR: $($_.Exception.Message)"
+    }
+})
+
 function Update-BackupStats {
     # THE ACTUAL ROOT CAUSE of every multi-minute-to-80-minute hang this whole investigation:
     # $backupDir was, for days, a plain 62MB FILE rather than a directory (a leftover from an
@@ -557,7 +599,7 @@ $btnClearBackups.Add_Click({
 })
 
 $btnRefreshGateway.Add_Click({
-    try { Update-GatewayStatus } catch { Log "REFRESH BUTTON ERROR: $($_.Exception.Message)" }
+    try { Update-GatewayStatus; Update-WatchdogButton } catch { Log "REFRESH BUTTON ERROR: $($_.Exception.Message)" }
 })
 
 # Auto-refresh the gateway status every 10s so the window stays live without needing clicks.
@@ -587,6 +629,7 @@ $form.Add_Shown({
         Log "STEP: calling Update-BackupStats"
         Update-BackupStats
         Log "STEP: Update-BackupStats returned"
+        Update-WatchdogButton
         Log "STEP: calling Invoke-Silent 'openclaw --version'"
         try {
             $cur = Invoke-Silent "openclaw --version"
@@ -612,6 +655,7 @@ $form.Add_Shown({
         $btnRollback.Enabled = $true
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
+        $btnToggleWatchdog.Enabled = $true
         Log "Shown handler completed"
     } catch {
         Log "SHOWN HANDLER ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
@@ -625,6 +669,7 @@ $form.Add_Shown({
         $btnRollback.Enabled = $true
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
+        $btnToggleWatchdog.Enabled = $true
     }
 })
 
@@ -678,6 +723,27 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
     $err = $errTask.GetAwaiter().GetResult()
     return [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = ($out + $err); ExitCode = $p.ExitCode }
 }
+
+# The external "OpenClaw Gateway Watchdog" task polls every 5 min and auto-restarts the gateway
+# if it looks down for 8+ min -- it has no way to know a long operation like this one is taking
+# it down on purpose, and this install's own history (see the parent vault note) documents the
+# watchdog actively interrupting an in-progress repair/migration more than once. Every job that
+# takes the gateway down for a meaningful stretch pauses it first and restores it in a `finally`
+# block, so it comes back even if the job fails partway through -- never left disabled by an
+# aborted run.
+function Suspend-GatewayWatchdog {
+    try {
+        $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
+        if ($t.State -ne "Disabled") {
+            Disable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop | Out-Null
+            return $true
+        }
+    } catch {}
+    return $false
+}
+function Resume-GatewayWatchdog {
+    try { Enable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop | Out-Null } catch {}
+}
 '@
 
 # --- The actual upgrade script (runs in its own Runspace) ------------------------------------
@@ -690,6 +756,12 @@ param($Version, $TaskName, $BackupDir)
 '@ + $invokeOpenClawCommandSrc + @'
 
 function Out($m) { Write-Output $m }
+
+Out "Pausing the gateway watchdog task so it can't interrupt this run..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
+
+try {
 
 Out "Creating a full backup (config, credentials, sessions, workspaces)..."
 # If something non-directory is sitting at $BackupDir (confirmed to happen in practice: an
@@ -803,6 +875,14 @@ if ($up) {
     Out "Check: Get-Content `"$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log`" -Tail 20"
     Out "__RESULT__:TIMEOUT"
 }
+
+} finally {
+    if ($weDisabledWatchdog) {
+        Out "Re-enabling the gateway watchdog task..."
+        Resume-GatewayWatchdog
+        Out "  re-enabled."
+    }
+}
 '@
 
 # --- Plugin update script (runs in its own Runspace) ------------------------------------------
@@ -811,6 +891,12 @@ param($TaskName)
 '@ + $invokeOpenClawCommandSrc + @'
 
 function Out($m) { Write-Output $m }
+
+Out "Pausing the gateway watchdog task so it can't interrupt this run..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
+
+try {
 
 # plugins update is offline-only: "requires exclusive offline state ownership" -- it refuses
 # outright while the gateway holds the state dir, so stop it first, same as a core upgrade.
@@ -863,6 +949,14 @@ if ($r.Success -and $up) {
     Out "Plugin update reported exit $($r.ExitCode) -- see log above. Gateway restart was still attempted."
     Out "__RESULT__:FAIL"
 }
+
+} finally {
+    if ($weDisabledWatchdog) {
+        Out "Re-enabling the gateway watchdog task..."
+        Resume-GatewayWatchdog
+        Out "  re-enabled."
+    }
+}
 '@
 
 # --- Run Doctor script (runs in its own Runspace) ----------------------------------------------
@@ -881,6 +975,12 @@ param($TaskName)
 '@ + $invokeOpenClawCommandSrc + @'
 
 function Out($m) { Write-Output $m }
+
+Out "Pausing the gateway watchdog task so it can't interrupt this run..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
+
+try {
 
 Out "Running 'openclaw doctor --fix' (this can take several minutes)..."
 $r = Invoke-OpenClawCommand "doctor --fix" 1200
@@ -926,6 +1026,14 @@ if ($r.Success -and $up) {
     Out "Gateway is STILL not listening on 18789 after doctor and a recovery attempt -- needs manual attention. See log above."
     Out "__RESULT__:FAIL"
 }
+
+} finally {
+    if ($weDisabledWatchdog) {
+        Out "Re-enabling the gateway watchdog task..."
+        Resume-GatewayWatchdog
+        Out "  re-enabled."
+    }
+}
 '@
 
 # --- Restart Gateway script (runs in its own Runspace) ------------------------------------------
@@ -936,6 +1044,12 @@ if ($r.Success -and $up) {
 # nothing ever dies) -- a real occurrence of exactly this is what this button was added for.
 $restartScriptText = $invokeOpenClawCommandSrc + @'
 function Out($m) { Write-Output $m }
+
+Out "Pausing the gateway watchdog task so it can't interrupt this run..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
+
+try {
 
 Out "Running 'openclaw gateway restart' (graceful stop + start)..."
 $r = Invoke-OpenClawCommand "gateway restart" 300
@@ -961,6 +1075,14 @@ if ($up) {
 } else {
     Out "Gateway did not come back up within 5 minutes -- see log above."
     Out "__RESULT__:FAIL"
+}
+
+} finally {
+    if ($weDisabledWatchdog) {
+        Out "Re-enabling the gateway watchdog task..."
+        Resume-GatewayWatchdog
+        Out "  re-enabled."
+    }
 }
 '@
 
@@ -1018,6 +1140,7 @@ function Disable-ActionButtons {
     $btnRollback.Enabled = $false
     $btnOpenPortal.Enabled = $false
     $btnClearCache.Enabled = $false
+    $btnToggleWatchdog.Enabled = $false
 }
 function Enable-ActionButtons {
     $btnUpgrade.Enabled = $true
@@ -1027,6 +1150,7 @@ function Enable-ActionButtons {
     $btnRollback.Enabled = $true
     $btnOpenPortal.Enabled = $true
     $btnClearCache.Enabled = $true
+    $btnToggleWatchdog.Enabled = $true
 }
 
 $btnUpgrade.Add_Click({
@@ -1280,6 +1404,7 @@ $timer.Add_Tick({
         Write-RunMarker "==== $verb finished: $($lblStatus.Text) ===="
         Update-GatewayStatus
         Update-BackupStats
+        Update-WatchdogButton
     }
   } catch {
     Log "TIMER TICK ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"

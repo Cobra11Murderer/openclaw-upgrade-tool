@@ -164,6 +164,20 @@ $btnRollback.Text = "Rollback..."
 $btnRollback.Enabled = $false
 $form.Controls.Add($btnRollback)
 
+$btnOpenPortal = New-Object System.Windows.Forms.Button
+$btnOpenPortal.Location = New-Object System.Drawing.Point(185, 212)
+$btnOpenPortal.Size = New-Object System.Drawing.Size(160, 28)
+$btnOpenPortal.Text = "Open Portal"
+$btnOpenPortal.Enabled = $false
+$form.Controls.Add($btnOpenPortal)
+
+$btnClearCache = New-Object System.Windows.Forms.Button
+$btnClearCache.Location = New-Object System.Drawing.Point(355, 212)
+$btnClearCache.Size = New-Object System.Drawing.Size(160, 28)
+$btnClearCache.Text = "Clear Cache"
+$btnClearCache.Enabled = $false
+$form.Controls.Add($btnClearCache)
+
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 254)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
@@ -585,6 +599,8 @@ $form.Add_Shown({
         $btnRunDoctor.Enabled = $true
         $btnRestartGateway.Enabled = $true
         $btnRollback.Enabled = $true
+        $btnOpenPortal.Enabled = $true
+        $btnClearCache.Enabled = $true
         Log "Shown handler completed"
     } catch {
         Log "SHOWN HANDLER ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
@@ -596,6 +612,8 @@ $form.Add_Shown({
         $btnRunDoctor.Enabled = $true
         $btnRestartGateway.Enabled = $true
         $btnRollback.Enabled = $true
+        $btnOpenPortal.Enabled = $true
+        $btnClearCache.Enabled = $true
     }
 })
 
@@ -935,6 +953,49 @@ if ($up) {
 }
 '@
 
+# --- Clear Cache script (runs in its own Runspace) -----------------------------------------
+# Runs off the UI thread deliberately: this scans ~\.openclaw recursively, and the hang incident
+# just fixed in this file proved that kind of enumeration can be very slow in practice on this
+# machine. Touches npm's own cache plus a short, specific list of leftover artifact patterns
+# doctor itself already flags as safe cleanup (old *.bak/migration-backup files, retained
+# npm update-runtime dirs, retained package-backup-*.databases snapshot dirs) -- never anything
+# touching live config, sessions, or credentials.
+$clearCacheScriptText = $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+
+Out "Clearing npm package cache..."
+$npmOut = & npm cache clean --force 2>&1
+$npmOut | ForEach-Object { Out "  $_" }
+Out "  npm cache clean done."
+
+Out "Scanning for known-safe OpenClaw leftover files..."
+$targets = @()
+$targets += Get-ChildItem "$env:USERPROFILE\.openclaw" -Filter "*.bak" -Recurse -File -ErrorAction SilentlyContinue
+$targets += Get-ChildItem "$env:APPDATA\npm\node_modules" -Filter ".openclaw.package-backup-*.databases" -Directory -ErrorAction SilentlyContinue
+$targets += Get-ChildItem "$env:APPDATA\npm" -Filter "openclaw-update-runtime-*" -Directory -ErrorAction SilentlyContinue
+
+if ($targets.Count -eq 0) {
+    Out "  Nothing found to clean up."
+} else {
+    $totalMb = [math]::Round((($targets | ForEach-Object {
+        if ($_.PSIsContainer) { (Get-ChildItem $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+        else { $_.Length }
+    } | Measure-Object -Sum).Sum / 1MB), 1)
+    Out "  Found $($targets.Count) item(s), ~$totalMb MB:"
+    foreach ($t in $targets) { Out "    $($t.FullName)" }
+    foreach ($t in $targets) {
+        try {
+            Remove-Item $t.FullName -Recurse -Force -ErrorAction Stop
+        } catch {
+            Out "  Could not remove $($t.FullName): $($_.Exception.Message)"
+        }
+    }
+    Out "  Cleanup complete."
+}
+
+Out "__RESULT__:OK"
+'@
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 
@@ -944,6 +1005,8 @@ function Disable-ActionButtons {
     $btnRunDoctor.Enabled = $false
     $btnRestartGateway.Enabled = $false
     $btnRollback.Enabled = $false
+    $btnOpenPortal.Enabled = $false
+    $btnClearCache.Enabled = $false
 }
 function Enable-ActionButtons {
     $btnUpgrade.Enabled = $true
@@ -951,6 +1014,8 @@ function Enable-ActionButtons {
     $btnRunDoctor.Enabled = $true
     $btnRestartGateway.Enabled = $true
     $btnRollback.Enabled = $true
+    $btnOpenPortal.Enabled = $true
+    $btnClearCache.Enabled = $true
 }
 
 $btnUpgrade.Add_Click({
@@ -1105,6 +1170,52 @@ $btnRollback.Add_Click({
   }
 })
 
+$btnOpenPortal.Add_Click({
+  try {
+    $lblStatus.Text = "Opening portal..."
+    $lblStatus.ForeColor = [System.Drawing.Color]::Black
+    # Deliberately never logs the raw response anywhere (including on error) -- it carries a
+    # live auth token (gateway.auth.token / a short-lived bootstrap token), and nothing in this
+    # tool should ever write a live secret into a persisted log file.
+    $raw = Invoke-Silent "openclaw dashboard --no-open --json" 15
+    $info = $null
+    try { $info = $raw | ConvertFrom-Json } catch {}
+    if ($info -and $info.browserUrl) {
+        Start-Process $info.browserUrl
+        $lblStatus.Text = "Portal opened in your browser."
+        $lblStatus.ForeColor = [System.Drawing.Color]::Green
+    } else {
+        $lblStatus.Text = "Could not get a portal URL -- is the gateway up?"
+        $lblStatus.ForeColor = [System.Drawing.Color]::Red
+    }
+  } catch {
+    Log "OPEN PORTAL ERROR: $($_.Exception.Message)"
+    $lblStatus.Text = "Could not open portal -- see log."
+    $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
+})
+
+$btnClearCache.Add_Click({
+  try {
+    $confirm = [System.Windows.Forms.MessageBox]::Show(
+        "Clear npm's package cache and known-safe OpenClaw leftover files?`n`n- npm cache clean --force`n- old *.bak / migration-backup files under ~\.openclaw`n- retained npm update-runtime and package-backup leftover folders`n`nNothing touching live config, sessions, or credentials.",
+        "Confirm Clear Cache", "YesNo", "Warning")
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    Disable-ActionButtons
+    $txtLog.Clear()
+    $progress.MarqueeAnimationSpeed = 30
+    $lblStatus.Text = "Clearing cache..."
+    $script:jobKind = "cache"
+    Write-RunMarker "==== Clear Cache started ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $clearCacheScriptText -ArgumentList @()
+    $timer.Start()
+  } catch {
+    Log "CLEAR CACHE CLICK ERROR: $($_.Exception.Message)"
+    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
+  }
+})
+
 $timer.Add_Tick({
   try {
     if (-not $script:bgRun) { return }
@@ -1114,6 +1225,7 @@ $timer.Add_Tick({
         "doctor"  { "Doctor" }
         "restart" { "Gateway restart" }
         "rollback" { "Rollback" }
+        "cache"   { "Clear Cache" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -1150,7 +1262,7 @@ $timer.Add_Tick({
         $progress.MarqueeAnimationSpeed = 0
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }

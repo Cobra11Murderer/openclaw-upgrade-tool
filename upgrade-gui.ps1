@@ -20,6 +20,8 @@ $runLogFile = "$PSScriptRoot\upgrade-gui-runs.log"
 # the things being backed up. Confirmed live: every real backup silently failed (exit 1,
 # zero files written) until this was moved outside the source tree.
 $backupDir = "$env:USERPROFILE\OpenClawBackups"
+# Cached watchdog-disabled flag -- see Update-GatewayStatus/Update-WatchdogButton below.
+$script:watchdogDisabled = $false
 function Log($m) {
     # Same 5MB-trim safety net as Write-RunMarker below -- this file had no cap at all while it
     # carried the diagnostic step-logging added to find the Update-BackupStats hang; trimmed that
@@ -499,6 +501,16 @@ function Update-GatewayStatus {
         $lblGateway.Text = "Gateway: DOWN  (not listening on 18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkRed
     }
+    # Real incident: the watchdog got manually disabled, forgotten about, and the gateway sat
+    # down for 144 minutes with nothing trying to recover it. $script:watchdogDisabled is a cache
+    # -- not a fresh Get-ScheduledTask call every 10s, which is the same class of WMI call that
+    # caused an earlier freeze bug in this file -- set by Update-WatchdogButton (Shown, Refresh,
+    # the toggle button, and after every job), but rendered here on every tick so the warning
+    # can't silently disappear between those refreshes the way an un-cached version would.
+    if ($script:watchdogDisabled) {
+        $lblGateway.Text += "   |   WATCHDOG OFF -- won't auto-recover"
+        $lblGateway.ForeColor = [System.Drawing.Color]::DarkOrange
+    }
 
     $watchdogPath = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
     if (Test-Path $watchdogPath) {
@@ -518,14 +530,21 @@ function Update-WatchdogButton {
         if ($t.State -eq "Disabled") {
             $btnToggleWatchdog.Text = "Watchdog: OFF (enable)"
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkRed
+            $script:watchdogDisabled = $true
         } else {
             $btnToggleWatchdog.Text = "Watchdog: ON (disable)"
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkGreen
+            $script:watchdogDisabled = $false
         }
     } catch {
         $btnToggleWatchdog.Text = "Watchdog: not found"
         $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::Gray
+        $script:watchdogDisabled = $false
     }
+    # Re-render the gateway label immediately with the fresh cached value, rather than waiting
+    # for the next 10s tick to pick up a state that may have just changed (e.g. right after the
+    # toggle button itself, or after a job's own pause/resume).
+    Update-GatewayStatus
 }
 
 $btnToggleWatchdog.Add_Click({
@@ -630,6 +649,15 @@ $form.Add_Shown({
         Update-BackupStats
         Log "STEP: Update-BackupStats returned"
         Update-WatchdogButton
+        if ($script:watchdogDisabled) {
+            # The exact scenario that caused a real 144-minute outage: the watchdog got manually
+            # disabled, forgotten, and nothing was left trying to recover the gateway. The
+            # orange gateway-label warning is persistent, but a popup right on launch is the one
+            # thing hard enough to miss that it's worth interrupting for.
+            [System.Windows.Forms.MessageBox]::Show(
+                "The OpenClaw Gateway Watchdog is currently disabled.`n`nIf the gateway goes down, nothing will automatically bring it back up.`n`nClick 'Watchdog: OFF (enable)' to turn it back on, unless you're leaving it off on purpose.",
+                "Watchdog is off", "OK", "Warning") | Out-Null
+        }
         Log "STEP: calling Invoke-Silent 'openclaw --version'"
         try {
             $cur = Invoke-Silent "openclaw --version"

@@ -42,6 +42,10 @@ These were all found and fixed live while building this tool — recorded here s
 - **`openclaw doctor --fix` disables the Gateway Scheduled Task to enter maintenance mode and can fail to re-enable it afterward** — a real, upstream-documented bug, made worse if anything (including this tool's own timeout) force-kills doctor mid-repair. Any caller of `doctor --fix` should check the task's state afterward and re-enable/restart it if needed, rather than trusting the handoff completed.
 - **`openclaw backup create --output <dir>` refuses outright if `<dir>` is inside a path it's backing up** ("Backup output must not be written inside a source path"). `~\.openclaw\backups` seems like an obvious choice but is wrong — `~\.openclaw` is itself one of the things being backed up. Every backup silently failed (exit 1, zero files) until the destination moved to `%USERPROFILE%\OpenClawBackups`, outside the source tree entirely.
 
+## Support
+
+If this saved you some time, you can [buy me a coffee via PayPal](https://www.paypal.com/donate/?business=XVM2FPJGKNFW6&no_recurring=0&item_name=Thank+you+for+your+support.+This+will+inspire+me+to+continue+working+to+add+more+programs+and+features&currency_code=USD).
+
 ## Requirements
 
 - Windows, PowerShell 5.1+

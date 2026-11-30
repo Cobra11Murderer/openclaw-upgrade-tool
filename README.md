@@ -2,6 +2,19 @@
 
 A one-click upgrade tool for a local [OpenClaw](https://github.com/openclaw/openclaw) gateway install on Windows, built after `openclaw update` / `openclaw update repair` got permanently stuck behind a Windows-specific limitation in the updater's own stale-lease cleanup (it can't verify old process IDs are dead on Windows: `Exact process command census is unavailable on win32` — see [openclaw/openclaw#170956](https://github.com/openclaw/openclaw/issues/170956)).
 
+**At a glance:**
+- One window, one click, for the whole upgrade — no manual `npm install -g`, no remembering to stop/restart the gateway service, no guessing whether `doctor --fix` left the Scheduled Task disabled.
+- Real backups before anything destructive happens, with one-click Rollback to any previous version if an upgrade goes wrong.
+- A watchdog-aware design: every gateway-affecting action automatically pauses the external auto-restart watchdog first and resumes it afterward — including on failure — and the UI makes it impossible to forget the watchdog is off (orange warning + one-time popup).
+- Every run is logged to disk (self-trimming), so a problem can be diagnosed after the window that showed it is long closed.
+- Every fix in this tool was found and verified by reproducing the real bug on a real OpenClaw install, not guessed — see "Gotchas this tool works around" below for the full list, with root causes.
+
+## Screenshots
+
+![Main window — gateway status, watchdog toggle, and every action in one place](docs/screenshot-main.png)
+
+The main window at a glance: live gateway status (up/down, port, last watchdog event), the current OpenClaw Gateway Watchdog state with a one-click toggle, current vs. latest-on-npm version, backup size, and every action (Upgrade Now, Update Plugins, Run Doctor, View Live Log, Recent Crashes, Restart Gateway, Rollback, Open Portal, Clear Cache) in one window.
+
 Instead of `openclaw update`, this does a plain `npm install -g` of the package, sequenced to avoid two real failures hit while building it:
 
 1. **EBUSY/EPERM on a native `.node` file** if you upgrade while the gateway is still running (it holds a file lock). Fixed by stopping the gateway first and giving the file handle time to actually release.

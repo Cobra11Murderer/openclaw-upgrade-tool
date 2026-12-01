@@ -44,28 +44,42 @@ $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administ
 Log "isAdmin=$isAdmin"
 if (-not $isAdmin) {
     Log "Not elevated -- requesting UAC relaunch"
-    # No -WindowStyle here on purpose: Minimized/Hidden aren't reliably honored together with
-    # -Verb RunAs on this machine (Minimized showed a normal window; Hidden suppressed the
-    # WinForms window along with the console). Instead the elevated instance self-hides its
-    # own console window once it's actually running -- see the GetConsoleWindow/ShowWindow
-    # call right after the elevation check below.
-    Start-Process powershell -Verb RunAs -ArgumentList @(
-        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"",
+    # Elevate via elevate-hidden.vbs (ShellExecute "runas" + hidden window style) rather than
+    # PowerShell's own `Start-Process -Verb RunAs -WindowStyle Hidden`, which was found to
+    # suppress the WinForms window along with the console (not just cosmetic -- the GUI never
+    # rendered at all). ShellExecute is a different code path, and mirrors exactly how the
+    # first, non-elevated hop already hides its console successfully via upgrade-gui.vbs's
+    # own shell.Run with window style 0 -- so the console no longer visibly flashes before
+    # a self-hide call can run, the way it used to with the old visible-then-self-hide approach.
+    $elevateVbs = "$PSScriptRoot\elevate-hidden.vbs"
+    Start-Process wscript.exe -ArgumentList @(
+        "`"$elevateVbs`"", "-File", "`"$PSCommandPath`"",
         "-Version", "`"$Version`"", "-TaskName", "`"$TaskName`""
     )
-    Log "Start-Process -Verb RunAs returned (relaunch requested); exiting non-elevated instance"
+    Log "Relaunch via elevate-hidden.vbs requested; exiting non-elevated instance"
     exit
 }
 
-Log "Elevated. Hiding this console window (self, already running -- not a startup-time hide)"
 try {
-    Add-Type -Name Win32Console -Namespace OpenClawUpgrade -MemberDefinition '
-        [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    '
+    # Load the console-hide helper from a precompiled DLL when it's shipped alongside the
+    # script (installer/repo both include it) -- Add-Type -Path is ~instant. Compiling the same
+    # P/Invoke signatures inline via Add-Type -MemberDefinition instead invokes csc.exe on every
+    # launch, which is slow enough (several hundred ms) that the console window was visibly
+    # flashing on screen for that whole duration before the hide call below could run. Falling
+    # back to an inline compile (and caching the result for next time) only matters for someone
+    # running straight from source without the shipped DLL.
+    $helperDll = "$PSScriptRoot\OpenClawUpgradeHelper.dll"
+    if (Test-Path $helperDll) {
+        Add-Type -Path $helperDll
+    } else {
+        Add-Type -Name Win32Console -Namespace OpenClawUpgrade -MemberDefinition '
+            [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        ' -OutputAssembly $helperDll -PassThru -ErrorAction Stop | Out-Null
+    }
     $hwnd = [OpenClawUpgrade.Win32Console]::GetConsoleWindow()
     [OpenClawUpgrade.Win32Console]::ShowWindow($hwnd, 0) | Out-Null  # SW_HIDE
-    Log "Console hidden"
+    Log "Elevated. Console hidden (DLL: $(Test-Path $helperDll))"
 } catch {
     Log "Could not hide console: $($_.Exception.Message)"
 }

@@ -4,7 +4,7 @@
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
 #define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Cobra11Murderer"
 #define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
 
@@ -33,6 +33,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
+Name: "installwatchdog"; Description: "Install the OpenClaw Gateway Watchdog (checks every 5 min; restarts the gateway automatically if it's down for 8+ min)"; GroupDescription: "Reliability:"; Flags: checkedonce
 
 [Files]
 Source: "upgrade-gui.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -43,14 +44,29 @@ Source: "upgrade.ps1";     DestDir: "{app}"; Flags: ignoreversion
 Source: "upgrade.cmd";     DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md";       DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE";         DestDir: "{app}"; Flags: ignoreversion
+; Uninstall helper is always installed (even if the watchdog task itself isn't) so the
+; uninstaller always has something safe to call -- it's a no-op if there's nothing to remove.
+Source: "uninstall-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; The watchdog script pair lives under the user's own OpenClaw data dir, not {app}, so it
+; keeps running independently of this tool's own install/uninstall lifecycle -- removed
+; explicitly by [UninstallRun] below instead.
+Source: "gateway-watchdog.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion; Tasks: installwatchdog
+Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion; Tasks: installwatchdog
+; Only needed transiently during install, to register the scheduled task -- not left on disk.
+Source: "install-watchdog-task.ps1"; DestDir: "{tmp}"; Flags: dontcopy; Tasks: installwatchdog
 
 [Icons]
 Name: "{group}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,OpenClaw Upgrade Tool}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"; Tasks: desktopicon
 
-; No [Run] postinstall launch: the tool self-elevates via UAC and starts managing a live
-; gateway, so it should only ever open when the user deliberately double-clicks it -- not as
-; an unannounced side effect of running the installer, silently or otherwise. (A `skipifsilent`
-; postinstall Run entry here was found, live, to still fire and trigger a real UAC prompt even
-; under /SILENT -- removed rather than relied on.)
+; No postinstall launch of upgrade-gui.vbs: the tool self-elevates via UAC and starts managing
+; a live gateway, so it should only ever open when the user deliberately double-clicks it --
+; not as an unannounced side effect of running the installer, silently or otherwise. (A
+; `skipifsilent` postinstall Run entry here was found, live, to still fire and trigger a real
+; UAC prompt even under /SILENT -- removed rather than relied on.)
+[Run]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-watchdog-task.ps1"" -WatchdogVbsPath ""{%USERPROFILE}\.openclaw\gateway-watchdog.vbs"""; Flags: runhidden; Tasks: installwatchdog
+
+[UninstallRun]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall-watchdog-task.ps1"""; Flags: runhidden; RunOnceId: "RemoveWatchdogTask"

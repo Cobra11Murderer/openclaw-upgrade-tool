@@ -31,6 +31,21 @@ Instead of `openclaw update`, this does a plain `npm install -g` of the package,
 | `elevate-hidden.vbs` | Used internally by `upgrade-gui.ps1` to request the UAC-elevated relaunch via `ShellExecute("runas", ...)` with a hidden window style, instead of a visible console that then hides itself — see the gotcha below. |
 | `OpenClawUpgradeHelper.dll` | Precompiled helper (just the console-hide P/Invoke signatures) that `upgrade-gui.ps1` loads instead of compiling the same code inline on every launch — see the gotcha below. Rebuilt automatically if missing. |
 | `installer.iss` | Inno Setup source for the installer. Build it yourself with `ISCC installer.iss` (produces `dist\OpenClawUpgradeTool-Setup-<version>.exe`), or just grab the prebuilt one from [Releases](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest) — a [GitHub Actions workflow](.github/workflows/build-installer.yml) builds it automatically and attaches it to the release whenever a `vX.Y.Z` tag is pushed. |
+| `gateway-watchdog.ps1` / `gateway-watchdog.vbs` | The optional Gateway Watchdog itself — see below. Installed to `%USERPROFILE%\.openclaw` (not `{app}`), so it keeps running independently of this tool's own install/uninstall. |
+| `install-watchdog-task.ps1` / `uninstall-watchdog-task.ps1` | Register/unregister the "OpenClaw Gateway Watchdog" Scheduled Task — run automatically by the installer/uninstaller, not meant to be run by hand. |
+
+## Gateway Watchdog (optional)
+
+The installer offers an "Install the OpenClaw Gateway Watchdog" checkbox (checked by default). If you take it, it registers a Scheduled Task that runs every 5 minutes (plus once at logon) and:
+
+- Probes `http://127.0.0.1:18789/`.
+- If it's still down after 5 minutes, sends a toast notification (skipped silently if the optional [BurntToast](https://www.powershellgallery.com/packages/BurntToast) module isn't installed — not required).
+- If it's still down after 8 minutes, triggers the `OpenClaw Gateway` Scheduled Task directly to restart it — at most once per 15 minutes, so it doesn't restart-storm a gateway that's just slow to come up (cold starts have taken several minutes on a loaded machine).
+- Sends a "back up" toast on recovery.
+
+This is exactly the external watchdog the GUI's own **Watchdog: ON/OFF** toggle and the orange "WATCHDOG OFF" warning manage — the GUI assumes it already exists and lets you pause/resume or disable it; the installer is what actually creates it in the first place. Skip the checkbox (or uninstall later) and the GUI's watchdog controls simply have nothing to toggle.
+
+Uninstalling the tool also removes the watchdog Scheduled Task, but leaves `gateway-watchdog.ps1`/`.vbs` and their log/state files in `%USERPROFILE%\.openclaw` alone (they're OpenClaw's own data directory, not this tool's).
 
 ## Usage
 

@@ -90,13 +90,47 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
+$toolVersion = "1.2.0"
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
-$form.Size = New-Object System.Drawing.Size(560, 634)
+$form.Size = New-Object System.Drawing.Size(560, 654)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+try {
+    $iconPath = "$PSScriptRoot\app.ico"
+    if (Test-Path $iconPath) {
+        $form.Icon = New-Object System.Drawing.Icon($iconPath)
+    }
+} catch { Log "Could not load app icon: $($_.Exception.Message)" }
+
+# Remember where the window was last placed, so it doesn't always reopen dead-center on
+# whichever monitor is "primary" -- restores to CenterScreen (the pre-existing default) if the
+# saved position would be off-screen (e.g. a monitor was unplugged since last run).
+$prefsFile = "$PSScriptRoot\upgrade-gui-prefs.json"
+try {
+    if (Test-Path $prefsFile) {
+        $prefs = Get-Content $prefsFile -Raw | ConvertFrom-Json
+        $pt = New-Object System.Drawing.Point([int]$prefs.x, [int]$prefs.y)
+        $onScreen = [System.Windows.Forms.Screen]::AllScreens | Where-Object { $_.WorkingArea.Contains($pt) }
+        if ($onScreen) {
+            $form.StartPosition = "Manual"
+            $form.Location = $pt
+        }
+    }
+} catch { Log "Could not restore window position: $($_.Exception.Message)" }
+$form.Add_FormClosing({
+    try {
+        [PSCustomObject]@{ x = $form.Location.X; y = $form.Location.Y } | ConvertTo-Json | Set-Content -Path $prefsFile
+    } catch {}
+}.GetNewClosure())
+
+$toolTip = New-Object System.Windows.Forms.ToolTip
+$toolTip.AutoPopDelay = 15000
+$toolTip.InitialDelay = 400
+$toolTip.ReshowDelay = 200
 
 $lblGateway = New-Object System.Windows.Forms.Label
 $lblGateway.Location = New-Object System.Drawing.Point(15, 15)
@@ -110,6 +144,7 @@ $btnRefreshGateway.Location = New-Object System.Drawing.Point(470, 11)
 $btnRefreshGateway.Size = New-Object System.Drawing.Size(65, 24)
 $btnRefreshGateway.Text = "Refresh"
 $form.Controls.Add($btnRefreshGateway)
+$toolTip.SetToolTip($btnRefreshGateway, "Re-check gateway status and watchdog state right now, instead of waiting for the next 10s auto-refresh.")
 
 $lblWatchdog = New-Object System.Windows.Forms.Label
 $lblWatchdog.Location = New-Object System.Drawing.Point(15, 36)
@@ -124,6 +159,7 @@ $btnToggleWatchdog.Size = New-Object System.Drawing.Size(150, 24)
 $btnToggleWatchdog.Text = "Watchdog: ..."
 $btnToggleWatchdog.Enabled = $false
 $form.Controls.Add($btnToggleWatchdog)
+$toolTip.SetToolTip($btnToggleWatchdog, "Manually enable or disable the external auto-restart watchdog. Every action below pauses and resumes it automatically -- this is for leaving it off on purpose.")
 
 $lblCurrent = New-Object System.Windows.Forms.Label
 $lblCurrent.Location = New-Object System.Drawing.Point(15, 64)
@@ -148,6 +184,7 @@ $btnClearBackups.Location = New-Object System.Drawing.Point(385, 106)
 $btnClearBackups.Size = New-Object System.Drawing.Size(150, 24)
 $btnClearBackups.Text = "Clear Backups"
 $form.Controls.Add($btnClearBackups)
+$toolTip.SetToolTip($btnClearBackups, "Delete every file in $env:USERPROFILE\OpenClawBackups. Asks for confirmation first. Does not touch your live config.")
 
 $btnUpgrade = New-Object System.Windows.Forms.Button
 $btnUpgrade.Location = New-Object System.Drawing.Point(15, 140)
@@ -155,6 +192,7 @@ $btnUpgrade.Size = New-Object System.Drawing.Size(160, 32)
 $btnUpgrade.Text = "Upgrade Now"
 $btnUpgrade.Enabled = $false
 $form.Controls.Add($btnUpgrade)
+$toolTip.SetToolTip($btnUpgrade, "Back up, stop the gateway, install the target version via npm, run doctor --fix, then restart and wait for it to come back up.")
 
 $btnUpdatePlugins = New-Object System.Windows.Forms.Button
 $btnUpdatePlugins.Location = New-Object System.Drawing.Point(185, 140)
@@ -162,6 +200,7 @@ $btnUpdatePlugins.Size = New-Object System.Drawing.Size(160, 32)
 $btnUpdatePlugins.Text = "Update Plugins"
 $btnUpdatePlugins.Enabled = $false
 $form.Controls.Add($btnUpdatePlugins)
+$toolTip.SetToolTip($btnUpdatePlugins, "Stop the gateway, run 'openclaw plugins update --all' (offline-only), then restart. Doesn't touch the openclaw package version itself.")
 
 $btnRunDoctor = New-Object System.Windows.Forms.Button
 $btnRunDoctor.Location = New-Object System.Drawing.Point(355, 140)
@@ -169,18 +208,21 @@ $btnRunDoctor.Size = New-Object System.Drawing.Size(160, 32)
 $btnRunDoctor.Text = "Run Doctor"
 $btnRunDoctor.Enabled = $false
 $form.Controls.Add($btnRunDoctor)
+$toolTip.SetToolTip($btnRunDoctor, "Run 'openclaw doctor --fix' on its own, with automatic recovery if it leaves the Gateway Scheduled Task disabled.")
 
 $btnViewLog = New-Object System.Windows.Forms.Button
 $btnViewLog.Location = New-Object System.Drawing.Point(15, 178)
 $btnViewLog.Size = New-Object System.Drawing.Size(160, 28)
 $btnViewLog.Text = "View Live Log"
 $form.Controls.Add($btnViewLog)
+$toolTip.SetToolTip($btnViewLog, "Open a live-tailing window on this month's gateway watchdog log.")
 
 $btnViewCrashes = New-Object System.Windows.Forms.Button
 $btnViewCrashes.Location = New-Object System.Drawing.Point(185, 178)
 $btnViewCrashes.Size = New-Object System.Drawing.Size(160, 28)
 $btnViewCrashes.Text = "Recent Crashes"
 $form.Controls.Add($btnViewCrashes)
+$toolTip.SetToolTip($btnViewCrashes, "Browse ~\.openclaw\logs\stability\*.json crash bundles -- error and slowest startup phases for each one.")
 
 $btnRestartGateway = New-Object System.Windows.Forms.Button
 $btnRestartGateway.Location = New-Object System.Drawing.Point(355, 178)
@@ -188,6 +230,7 @@ $btnRestartGateway.Size = New-Object System.Drawing.Size(160, 28)
 $btnRestartGateway.Text = "Restart Gateway"
 $btnRestartGateway.Enabled = $false
 $form.Controls.Add($btnRestartGateway)
+$toolTip.SetToolTip($btnRestartGateway, "A plain graceful restart -- for when the process is alive but wedged. No backup, no doctor, no plugin update.")
 
 $btnRollback = New-Object System.Windows.Forms.Button
 $btnRollback.Location = New-Object System.Drawing.Point(15, 212)
@@ -195,6 +238,7 @@ $btnRollback.Size = New-Object System.Drawing.Size(160, 28)
 $btnRollback.Text = "Rollback..."
 $btnRollback.Enabled = $false
 $form.Controls.Add($btnRollback)
+$toolTip.SetToolTip($btnRollback, "Same backup/stop/install/doctor-fix/restart sequence as Upgrade Now, but targeting a version you pick -- for undoing a bad upgrade.")
 
 $btnOpenPortal = New-Object System.Windows.Forms.Button
 $btnOpenPortal.Location = New-Object System.Drawing.Point(185, 212)
@@ -202,6 +246,7 @@ $btnOpenPortal.Size = New-Object System.Drawing.Size(160, 28)
 $btnOpenPortal.Text = "Open Portal"
 $btnOpenPortal.Enabled = $false
 $form.Controls.Add($btnOpenPortal)
+$toolTip.SetToolTip($btnOpenPortal, "Open the gateway's Control UI in your browser with a short-lived auto-auth token -- no manual login.")
 
 $btnClearCache = New-Object System.Windows.Forms.Button
 $btnClearCache.Location = New-Object System.Drawing.Point(355, 212)
@@ -209,6 +254,7 @@ $btnClearCache.Size = New-Object System.Drawing.Size(160, 28)
 $btnClearCache.Text = "Clear Cache"
 $btnClearCache.Enabled = $false
 $form.Controls.Add($btnClearCache)
+$toolTip.SetToolTip($btnClearCache, "npm cache clean --force, plus known-safe OpenClaw leftover files. Never touches live config, sessions, or credentials.")
 
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 254)
@@ -233,6 +279,41 @@ $lblStatus.Location = New-Object System.Drawing.Point(15, 555)
 $lblStatus.Size = New-Object System.Drawing.Size(520, 20)
 $lblStatus.Text = "Ready."
 $form.Controls.Add($lblStatus)
+
+$sep = New-Object System.Windows.Forms.Label
+$sep.Location = New-Object System.Drawing.Point(15, 578)
+$sep.Size = New-Object System.Drawing.Size(520, 2)
+$sep.BorderStyle = "Fixed3D"
+$form.Controls.Add($sep)
+
+$lblVersionFooter = New-Object System.Windows.Forms.Label
+$lblVersionFooter.Location = New-Object System.Drawing.Point(15, 585)
+$lblVersionFooter.Size = New-Object System.Drawing.Size(210, 20)
+$lblVersionFooter.Text = "OpenClaw Upgrade Tool v$toolVersion"
+$lblVersionFooter.ForeColor = [System.Drawing.Color]::Gray
+$lblVersionFooter.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($lblVersionFooter)
+
+$linkAbout = New-Object System.Windows.Forms.LinkLabel
+$linkAbout.Location = New-Object System.Drawing.Point(225, 585)
+$linkAbout.Size = New-Object System.Drawing.Size(60, 20)
+$linkAbout.Text = "About"
+$linkAbout.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($linkAbout)
+
+$linkCheckUpdate = New-Object System.Windows.Forms.LinkLabel
+$linkCheckUpdate.Location = New-Object System.Drawing.Point(355, 585)
+$linkCheckUpdate.Size = New-Object System.Drawing.Size(180, 20)
+$linkCheckUpdate.Text = "Check for updates"
+$linkCheckUpdate.TextAlign = "MiddleRight"
+$linkCheckUpdate.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($linkCheckUpdate)
+
+$linkAbout.Add_Click({
+    [System.Windows.Forms.MessageBox]::Show(
+        "OpenClaw Upgrade Tool`nVersion $toolVersion`n`nA one-click upgrade/maintenance GUI for a local OpenClaw gateway on Windows.`n`nhttps://github.com/Cobra11Murderer/openclaw-upgrade-tool`n`nPress F5 to refresh status, Esc to close.",
+        "About OpenClaw Upgrade Tool", "OK", "Information") | Out-Null
+}.GetNewClosure())
 
 function Append-Log([string]$text) {
     $txtLog.AppendText("$text`r`n")
@@ -477,6 +558,45 @@ function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
     return $outTask.GetAwaiter().GetResult()
 }
 
+# Checks the GitHub repo's latest release tag against $toolVersion. Runs through Invoke-Silent
+# (its own process, bounded timeout) rather than a direct Invoke-RestMethod on the UI thread --
+# same reasoning as every other network/subprocess call in this file: a hung or slow network
+# call must never be able to freeze the window.
+function Test-ToolUpdateAvailable {
+    $cmd = "(Invoke-RestMethod -Uri 'https://api.github.com/repos/Cobra11Murderer/openclaw-upgrade-tool/releases/latest' -Headers @{'User-Agent'='OpenClawUpgradeTool'} -TimeoutSec 8).tag_name"
+    $raw = (Invoke-Silent $cmd 12).Trim()
+    if ($raw -match '^v?(\d+\.\d+\.\d+)$') {
+        return $Matches[1]
+    }
+    return $null
+}
+
+$linkCheckUpdate.Add_Click({
+    try {
+        $linkCheckUpdate.Enabled = $false
+        $linkCheckUpdate.Text = "Checking..."
+        [System.Windows.Forms.Application]::DoEvents()
+        $latestTag = Test-ToolUpdateAvailable
+        if (-not $latestTag) {
+            [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates (offline, or GitHub didn't respond in time).", "Check for Updates", "OK", "Warning") | Out-Null
+        } elseif ($latestTag -eq $toolVersion) {
+            [System.Windows.Forms.MessageBox]::Show("You're on the latest version (v$toolVersion).", "Check for Updates", "OK", "Information") | Out-Null
+        } else {
+            $openIt = [System.Windows.Forms.MessageBox]::Show(
+                "A newer version is available: v$latestTag (you have v$toolVersion).`n`nOpen the release page to download it?",
+                "Update Available", "YesNo", "Information")
+            if ($openIt -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Start-Process "https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest"
+            }
+        }
+    } catch {
+        Log "UPDATE CHECK ERROR: $($_.Exception.Message)"
+    } finally {
+        $linkCheckUpdate.Text = "Check for updates"
+        $linkCheckUpdate.Enabled = $true
+    }
+})
+
 # Get-NetTCPConnection is WMI-backed and has no timeout of its own -- under system load
 # (confirmed live: this call is what froze the whole window, "Not Responding", while the
 # gateway itself was struggling and other work was adding CPU/disk pressure) it can block for
@@ -509,10 +629,10 @@ function Update-GatewayStatus {
     # future one-time hang to "inside Update-GatewayStatus" without this per-tick noise.
     $listening = Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800
     if ($listening) {
-        $lblGateway.Text = "Gateway: UP  (listening on 127.0.0.1:18789)"
+        $lblGateway.Text = [char]0x25CF + "  Gateway: UP  (listening on 127.0.0.1:18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
     } else {
-        $lblGateway.Text = "Gateway: DOWN  (not listening on 18789)"
+        $lblGateway.Text = [char]0x25CF + "  Gateway: DOWN  (not listening on 18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkRed
     }
     # Real incident: the watchdog got manually disabled, forgotten about, and the gateway sat
@@ -542,11 +662,11 @@ function Update-WatchdogButton {
     try {
         $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
         if ($t.State -eq "Disabled") {
-            $btnToggleWatchdog.Text = "Watchdog: OFF (enable)"
+            $btnToggleWatchdog.Text = [char]0x25CF + " Watchdog: OFF (enable)"
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkRed
             $script:watchdogDisabled = $true
         } else {
-            $btnToggleWatchdog.Text = "Watchdog: ON (disable)"
+            $btnToggleWatchdog.Text = [char]0x25CF + " Watchdog: ON (disable)"
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkGreen
             $script:watchdogDisabled = $false
         }
@@ -631,9 +751,32 @@ $btnClearBackups.Add_Click({
   } catch { Log "CLEAR BACKUPS ERROR: $($_.Exception.Message)" }
 })
 
+function Invoke-StatusRefresh {
+    Update-GatewayStatus
+    Update-WatchdogButton
+    # Visible confirmation that a refresh actually happened -- without this, clicking Refresh
+    # (or pressing F5) when nothing changed looks indistinguishable from doing nothing at all,
+    # confirmed live: exactly this was reported as "F5 doesn't do anything."
+    $lblStatus.Text = "Refreshed at $(Get-Date -Format 'HH:mm:ss')."
+}
+
 $btnRefreshGateway.Add_Click({
-    try { Update-GatewayStatus; Update-WatchdogButton } catch { Log "REFRESH BUTTON ERROR: $($_.Exception.Message)" }
-})
+    try { Invoke-StatusRefresh } catch { Log "REFRESH BUTTON ERROR: $($_.Exception.Message)" }
+}.GetNewClosure())
+
+# Escape closes the window; F5 refreshes status -- matches the convention most Windows tool
+# windows and browsers already use, so it works without being discoverable from the UI alone.
+$form.KeyPreview = $true
+$form.Add_KeyDown({
+    param($sender, $e)
+    try {
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+            $form.Close()
+        } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
+            Invoke-StatusRefresh
+        }
+    } catch { Log "KEYDOWN HANDLER ERROR: $($_.Exception.Message)" }
+}.GetNewClosure())
 
 # Auto-refresh the gateway status every 10s so the window stays live without needing clicks.
 $statusTimer = New-Object System.Windows.Forms.Timer

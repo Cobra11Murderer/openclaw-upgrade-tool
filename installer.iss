@@ -4,7 +4,7 @@
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
 #define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Cobra11Murderer"
 #define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
 
@@ -26,7 +26,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 LicenseFile=LICENSE
-UninstallDisplayIcon={app}\upgrade-gui.vbs
+SetupIconFile=app.ico
+UninstallDisplayIcon={app}\app.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -40,6 +41,7 @@ Source: "upgrade-gui.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "upgrade-gui.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "elevate-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "OpenClawUpgradeHelper.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "upgrade.ps1";     DestDir: "{app}"; Flags: ignoreversion
 Source: "upgrade.cmd";     DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md";       DestDir: "{app}"; Flags: ignoreversion
@@ -56,9 +58,9 @@ Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: igno
 Source: "install-watchdog-task.ps1"; DestDir: "{tmp}"; Flags: dontcopy; Tasks: installwatchdog
 
 [Icons]
-Name: "{group}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"
+Name: "{group}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
 Name: "{group}\{cm:UninstallProgram,OpenClaw Upgrade Tool}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 
 ; No postinstall launch of upgrade-gui.vbs: the tool self-elevates via UAC and starts managing
 ; a live gateway, so it should only ever open when the user deliberately double-clicks it --

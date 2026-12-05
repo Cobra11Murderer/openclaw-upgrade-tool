@@ -17,6 +17,7 @@ The main window at a glance: live gateway status (up/down, port, last watchdog e
 
 ## Changelog
 
+- **v1.3.0** — Keyboard mnemonics on every button (Alt+key, e.g. Alt+U for Upgrade Now) for faster keyboard-only use; "Copy All" / "Copy Details" buttons in the Live Log and Recent Crashes viewers so you don't have to manually select scrolling text.
 - **v1.2.0** — Visual and UX polish pass: a proper app icon (window, taskbar, Start Menu/desktop shortcuts), colored status dots for Gateway/Watchdog, tooltips on every button, a version/About footer with a one-click "Check for updates" link against GitHub releases, window position remembered between launches, and Escape/F5 keyboard shortcuts. Also fixed the Refresh button (and F5) doing nothing *visible* when status hadn't changed — found live while testing this release, now shows a "Refreshed at HH:MM:SS" confirmation.
 - **v1.1.0** — Optional Gateway Watchdog install (installer checkbox, registers the real auto-restart Scheduled Task).
 - **v1.0.1** — Eliminated the console flash on launch (precompiled helper DLL + `ShellExecute`-based elevation instead of `Start-Process -Verb RunAs`); removed a postinstall auto-launch step that could still fire under `/SILENT`.

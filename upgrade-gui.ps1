@@ -90,7 +90,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.2.0"
+$toolVersion = "1.3.0"
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
@@ -142,7 +142,7 @@ $form.Controls.Add($lblGateway)
 $btnRefreshGateway = New-Object System.Windows.Forms.Button
 $btnRefreshGateway.Location = New-Object System.Drawing.Point(470, 11)
 $btnRefreshGateway.Size = New-Object System.Drawing.Size(65, 24)
-$btnRefreshGateway.Text = "Refresh"
+$btnRefreshGateway.Text = "&Refresh"
 $form.Controls.Add($btnRefreshGateway)
 $toolTip.SetToolTip($btnRefreshGateway, "Re-check gateway status and watchdog state right now, instead of waiting for the next 10s auto-refresh.")
 
@@ -182,14 +182,14 @@ $form.Controls.Add($lblBackups)
 $btnClearBackups = New-Object System.Windows.Forms.Button
 $btnClearBackups.Location = New-Object System.Drawing.Point(385, 106)
 $btnClearBackups.Size = New-Object System.Drawing.Size(150, 24)
-$btnClearBackups.Text = "Clear Backups"
+$btnClearBackups.Text = "Clear &Backups"
 $form.Controls.Add($btnClearBackups)
 $toolTip.SetToolTip($btnClearBackups, "Delete every file in $env:USERPROFILE\OpenClawBackups. Asks for confirmation first. Does not touch your live config.")
 
 $btnUpgrade = New-Object System.Windows.Forms.Button
 $btnUpgrade.Location = New-Object System.Drawing.Point(15, 140)
 $btnUpgrade.Size = New-Object System.Drawing.Size(160, 32)
-$btnUpgrade.Text = "Upgrade Now"
+$btnUpgrade.Text = "&Upgrade Now"
 $btnUpgrade.Enabled = $false
 $form.Controls.Add($btnUpgrade)
 $toolTip.SetToolTip($btnUpgrade, "Back up, stop the gateway, install the target version via npm, run doctor --fix, then restart and wait for it to come back up.")
@@ -197,7 +197,7 @@ $toolTip.SetToolTip($btnUpgrade, "Back up, stop the gateway, install the target 
 $btnUpdatePlugins = New-Object System.Windows.Forms.Button
 $btnUpdatePlugins.Location = New-Object System.Drawing.Point(185, 140)
 $btnUpdatePlugins.Size = New-Object System.Drawing.Size(160, 32)
-$btnUpdatePlugins.Text = "Update Plugins"
+$btnUpdatePlugins.Text = "Update &Plugins"
 $btnUpdatePlugins.Enabled = $false
 $form.Controls.Add($btnUpdatePlugins)
 $toolTip.SetToolTip($btnUpdatePlugins, "Stop the gateway, run 'openclaw plugins update --all' (offline-only), then restart. Doesn't touch the openclaw package version itself.")
@@ -205,7 +205,7 @@ $toolTip.SetToolTip($btnUpdatePlugins, "Stop the gateway, run 'openclaw plugins 
 $btnRunDoctor = New-Object System.Windows.Forms.Button
 $btnRunDoctor.Location = New-Object System.Drawing.Point(355, 140)
 $btnRunDoctor.Size = New-Object System.Drawing.Size(160, 32)
-$btnRunDoctor.Text = "Run Doctor"
+$btnRunDoctor.Text = "Run &Doctor"
 $btnRunDoctor.Enabled = $false
 $form.Controls.Add($btnRunDoctor)
 $toolTip.SetToolTip($btnRunDoctor, "Run 'openclaw doctor --fix' on its own, with automatic recovery if it leaves the Gateway Scheduled Task disabled.")
@@ -213,21 +213,21 @@ $toolTip.SetToolTip($btnRunDoctor, "Run 'openclaw doctor --fix' on its own, with
 $btnViewLog = New-Object System.Windows.Forms.Button
 $btnViewLog.Location = New-Object System.Drawing.Point(15, 178)
 $btnViewLog.Size = New-Object System.Drawing.Size(160, 28)
-$btnViewLog.Text = "View Live Log"
+$btnViewLog.Text = "&View Live Log"
 $form.Controls.Add($btnViewLog)
 $toolTip.SetToolTip($btnViewLog, "Open a live-tailing window on this month's gateway watchdog log.")
 
 $btnViewCrashes = New-Object System.Windows.Forms.Button
 $btnViewCrashes.Location = New-Object System.Drawing.Point(185, 178)
 $btnViewCrashes.Size = New-Object System.Drawing.Size(160, 28)
-$btnViewCrashes.Text = "Recent Crashes"
+$btnViewCrashes.Text = "Recent &Crashes"
 $form.Controls.Add($btnViewCrashes)
 $toolTip.SetToolTip($btnViewCrashes, "Browse ~\.openclaw\logs\stability\*.json crash bundles -- error and slowest startup phases for each one.")
 
 $btnRestartGateway = New-Object System.Windows.Forms.Button
 $btnRestartGateway.Location = New-Object System.Drawing.Point(355, 178)
 $btnRestartGateway.Size = New-Object System.Drawing.Size(160, 28)
-$btnRestartGateway.Text = "Restart Gateway"
+$btnRestartGateway.Text = "Restart &Gateway"
 $btnRestartGateway.Enabled = $false
 $form.Controls.Add($btnRestartGateway)
 $toolTip.SetToolTip($btnRestartGateway, "A plain graceful restart -- for when the process is alive but wedged. No backup, no doctor, no plugin update.")
@@ -235,7 +235,7 @@ $toolTip.SetToolTip($btnRestartGateway, "A plain graceful restart -- for when th
 $btnRollback = New-Object System.Windows.Forms.Button
 $btnRollback.Location = New-Object System.Drawing.Point(15, 212)
 $btnRollback.Size = New-Object System.Drawing.Size(160, 28)
-$btnRollback.Text = "Rollback..."
+$btnRollback.Text = "Ro&llback..."
 $btnRollback.Enabled = $false
 $form.Controls.Add($btnRollback)
 $toolTip.SetToolTip($btnRollback, "Same backup/stop/install/doctor-fix/restart sequence as Upgrade Now, but targeting a version you pick -- for undoing a bad upgrade.")
@@ -243,7 +243,7 @@ $toolTip.SetToolTip($btnRollback, "Same backup/stop/install/doctor-fix/restart s
 $btnOpenPortal = New-Object System.Windows.Forms.Button
 $btnOpenPortal.Location = New-Object System.Drawing.Point(185, 212)
 $btnOpenPortal.Size = New-Object System.Drawing.Size(160, 28)
-$btnOpenPortal.Text = "Open Portal"
+$btnOpenPortal.Text = "&Open Portal"
 $btnOpenPortal.Enabled = $false
 $form.Controls.Add($btnOpenPortal)
 $toolTip.SetToolTip($btnOpenPortal, "Open the gateway's Control UI in your browser with a short-lived auto-auth token -- no manual login.")
@@ -251,7 +251,7 @@ $toolTip.SetToolTip($btnOpenPortal, "Open the gateway's Control UI in your brows
 $btnClearCache = New-Object System.Windows.Forms.Button
 $btnClearCache.Location = New-Object System.Drawing.Point(355, 212)
 $btnClearCache.Size = New-Object System.Drawing.Size(160, 28)
-$btnClearCache.Text = "Clear Cache"
+$btnClearCache.Text = "Cle&ar Cache"
 $btnClearCache.Enabled = $false
 $form.Controls.Add($btnClearCache)
 $toolTip.SetToolTip($btnClearCache, "npm cache clean --force, plus known-safe OpenClaw leftover files. Never touches live config, sessions, or credentials.")
@@ -350,6 +350,14 @@ function Show-LiveLogViewer {
     $logStatus.Text = "Watching: ..."
     $logForm.Controls.Add($logStatus)
 
+    $btnCopyLog = New-Object System.Windows.Forms.Button
+    $btnCopyLog.Text = "Copy All"
+    $btnCopyLog.Size = New-Object System.Drawing.Size(90, 22)
+    $btnCopyLog.Anchor = "Top,Right"
+    $logForm.Controls.Add($btnCopyLog)
+    $btnCopyLog.Location = New-Object System.Drawing.Point(($logForm.ClientSize.Width - $btnCopyLog.Width - 8), 1)
+    $btnCopyLog.BringToFront()
+
     $logBox = New-Object System.Windows.Forms.TextBox
     $logBox.Multiline = $true
     $logBox.ScrollBars = "Vertical"
@@ -360,6 +368,15 @@ function Show-LiveLogViewer {
     $logBox.Font = New-Object System.Drawing.Font("Consolas", 9)
     $logForm.Controls.Add($logBox)
     $logStatus.BringToFront()
+    $btnCopyLog.BringToFront()
+
+    $btnCopyLog.Add_Click({
+        try {
+            if ($logBox.TextLength -gt 0) {
+                [System.Windows.Forms.Clipboard]::SetText($logBox.Text)
+            }
+        } catch { Log "COPY LOG ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
 
     $logState = [PSCustomObject]@{ Path = $null; Position = [int64]0 }
 
@@ -441,6 +458,12 @@ function Show-CrashViewer {
     $btnRefreshCrashes.Text = "Refresh"
     $split.Panel1.Controls.Add($btnRefreshCrashes)
 
+    $btnCopyDetail = New-Object System.Windows.Forms.Button
+    $btnCopyDetail.Dock = "Bottom"
+    $btnCopyDetail.Height = 28
+    $btnCopyDetail.Text = "Copy Details"
+    $split.Panel2.Controls.Add($btnCopyDetail)
+
     $detailBox = New-Object System.Windows.Forms.TextBox
     $detailBox.Multiline = $true
     $detailBox.ScrollBars = "Vertical"
@@ -450,6 +473,14 @@ function Show-CrashViewer {
     $detailBox.ForeColor = [System.Drawing.Color]::LightGray
     $detailBox.Font = New-Object System.Drawing.Font("Consolas", 9)
     $split.Panel2.Controls.Add($detailBox)
+
+    $btnCopyDetail.Add_Click({
+        try {
+            if ($detailBox.TextLength -gt 0) {
+                [System.Windows.Forms.Clipboard]::SetText($detailBox.Text)
+            }
+        } catch { Log "COPY DETAIL ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
 
     $stabilityDir = "$env:USERPROFILE\.openclaw\logs\stability"
     # Parallel list, indexed the same as $listBox.Items -- simpler and collision-proof vs.
@@ -662,11 +693,11 @@ function Update-WatchdogButton {
     try {
         $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
         if ($t.State -eq "Disabled") {
-            $btnToggleWatchdog.Text = [char]0x25CF + " Watchdog: OFF (enable)"
+            $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: OFF (enable)"
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkRed
             $script:watchdogDisabled = $true
         } else {
-            $btnToggleWatchdog.Text = [char]0x25CF + " Watchdog: ON (disable)"
+            $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: ON (disable)"
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkGreen
             $script:watchdogDisabled = $false
         }

@@ -1443,12 +1443,13 @@ $btnRestartGateway.Add_Click({
 function Show-RollbackDialog([string]$CurrentVersionText) {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "Rollback OpenClaw"
-    $dlg.Size = New-Object System.Drawing.Size(420, 230)
+    $dlg.Size = New-Object System.Drawing.Size(420, 270)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    try { if (Test-Path "$PSScriptRoot\app.ico") { $dlg.Icon = New-Object System.Drawing.Icon("$PSScriptRoot\app.ico") } } catch {}
 
     $lblCur = New-Object System.Windows.Forms.Label
     $lblCur.Location = New-Object System.Drawing.Point(15, 15)
@@ -1458,30 +1459,43 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
 
     $lblWarn = New-Object System.Windows.Forms.Label
     $lblWarn.Location = New-Object System.Drawing.Point(15, 40)
-    $lblWarn.Size = New-Object System.Drawing.Size(380, 55)
+    $lblWarn.Size = New-Object System.Drawing.Size(385, 75)
     $lblWarn.Text = "Runs the same sequence as Upgrade Now (real backup first, graceful stop, doctor --fix, restart) targeting this version instead of latest. OpenClaw guards against some unsafe downgrades itself and may refuse -- this is less tested than upgrading forward."
     $dlg.Controls.Add($lblWarn)
 
     $lblTarget = New-Object System.Windows.Forms.Label
-    $lblTarget.Location = New-Object System.Drawing.Point(15, 102)
+    $lblTarget.Location = New-Object System.Drawing.Point(15, 124)
     $lblTarget.Size = New-Object System.Drawing.Size(130, 20)
     $lblTarget.Text = "Target version:"
     $dlg.Controls.Add($lblTarget)
 
-    $txtTarget = New-Object System.Windows.Forms.TextBox
-    $txtTarget.Location = New-Object System.Drawing.Point(145, 99)
-    $txtTarget.Size = New-Object System.Drawing.Size(150, 20)
-    $dlg.Controls.Add($txtTarget)
+    # Editable combo, not a plain dropdown: pre-fills with real published versions (newest
+    # first) so there's something to pick from instead of guessing a version string from
+    # memory, but still accepts free-typed text if the npm lookup is slow/offline or the
+    # version you want isn't in the last 15.
+    $cmbTarget = New-Object System.Windows.Forms.ComboBox
+    $cmbTarget.Location = New-Object System.Drawing.Point(145, 121)
+    $cmbTarget.Size = New-Object System.Drawing.Size(150, 20)
+    $cmbTarget.DropDownStyle = "DropDown"
+    $dlg.Controls.Add($cmbTarget)
+
+    $lblFetching = New-Object System.Windows.Forms.Label
+    $lblFetching.Location = New-Object System.Drawing.Point(15, 146)
+    $lblFetching.Size = New-Object System.Drawing.Size(280, 18)
+    $lblFetching.ForeColor = [System.Drawing.Color]::Gray
+    $lblFetching.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+    $lblFetching.Text = "loading versions..."
+    $dlg.Controls.Add($lblFetching)
 
     $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Location = New-Object System.Drawing.Point(215, 150)
+    $btnOk.Location = New-Object System.Drawing.Point(215, 190)
     $btnOk.Size = New-Object System.Drawing.Size(80, 28)
     $btnOk.Text = "Rollback"
     $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($btnOk)
 
     $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Location = New-Object System.Drawing.Point(300, 150)
+    $btnCancel.Location = New-Object System.Drawing.Point(300, 190)
     $btnCancel.Size = New-Object System.Drawing.Size(80, 28)
     $btnCancel.Text = "Cancel"
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
@@ -1489,11 +1503,29 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
 
     $dlg.AcceptButton = $btnOk
     $dlg.CancelButton = $btnCancel
-    $dlg.Add_Shown({ $txtTarget.Focus() | Out-Null }.GetNewClosure())
+    $dlg.Add_Shown({
+        $cmbTarget.Focus() | Out-Null
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            # Same Invoke-Silent pattern as every other network call in this file: bounded
+            # timeout, own process, can never freeze this dialog even if npm is slow/offline.
+            $raw = (Invoke-Silent "npm view openclaw versions --json" 10).Trim()
+            $versions = $raw | ConvertFrom-Json
+            if ($versions -and $versions.Count -gt 0) {
+                $recent = $versions | Select-Object -Last 15 | Where-Object { $_ } | Sort-Object { [version]($_ -replace '[^\d\.].*$','') } -Descending
+                foreach ($v in $recent) { [void]$cmbTarget.Items.Add($v) }
+                $lblFetching.Text = ""
+            } else {
+                $lblFetching.Text = "(type manually)"
+            }
+        } catch {
+            $lblFetching.Text = "(type manually)"
+        }
+    }.GetNewClosure())
 
     $result = $dlg.ShowDialog()
-    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $txtTarget.Text.Trim()) {
-        return $txtTarget.Text.Trim()
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $cmbTarget.Text.Trim()) {
+        return $cmbTarget.Text.Trim()
     }
     return $null
 }

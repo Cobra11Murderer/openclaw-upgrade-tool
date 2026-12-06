@@ -92,6 +92,40 @@ Log "Assemblies loaded"
 # --- Build the window -------------------------------------------------------------------
 $toolVersion = "1.4.0"
 
+# Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
+# Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
+# look, and the main CTA (Upgrade Now) picked out in the accent color so it reads as the
+# primary action at a glance.
+$colorBg          = [System.Drawing.Color]::FromArgb(255, 250, 250, 252)
+$colorAccent      = [System.Drawing.Color]::FromArgb(255,  47, 143, 128)
+$colorAccentHover = [System.Drawing.Color]::FromArgb(255,  38, 120, 107)
+$colorButtonBg    = [System.Drawing.Color]::White
+$colorButtonHover = [System.Drawing.Color]::FromArgb(255, 238, 247, 245)
+$colorButtonBorder = [System.Drawing.Color]::FromArgb(255, 216, 220, 226)
+$colorText        = [System.Drawing.Color]::FromArgb(255,  32,  36,  42)
+
+# Flat-styled button with a hover color swap -- applied to every button on the main window via
+# $allMainButtons at the bottom of the layout section, so every button gets identical styling
+# from one place rather than repeating five lines per button.
+function Set-FlatButtonStyle([System.Windows.Forms.Button]$btn, [bool]$Primary = $false) {
+    $btn.FlatStyle = "Flat"
+    $btn.FlatAppearance.BorderSize = 1
+    $btn.Cursor = [System.Windows.Forms.Cursors]::Hand
+    if ($Primary) {
+        $btn.BackColor = $colorAccent
+        $btn.ForeColor = [System.Drawing.Color]::White
+        $btn.FlatAppearance.BorderColor = $colorAccent
+        $btn.Add_MouseEnter({ $btn.BackColor = $colorAccentHover }.GetNewClosure())
+        $btn.Add_MouseLeave({ $btn.BackColor = $colorAccent }.GetNewClosure())
+    } else {
+        $btn.BackColor = $colorButtonBg
+        $btn.ForeColor = $colorText
+        $btn.FlatAppearance.BorderColor = $colorButtonBorder
+        $btn.Add_MouseEnter({ $btn.BackColor = $colorButtonHover }.GetNewClosure())
+        $btn.Add_MouseLeave({ $btn.BackColor = $colorButtonBg }.GetNewClosure())
+    }
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
 $form.Size = New-Object System.Drawing.Size(560, 654)
@@ -99,6 +133,7 @@ $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$form.BackColor = $colorBg
 try {
     $iconPath = "$PSScriptRoot\app.ico"
     if (Test-Path $iconPath) {
@@ -110,6 +145,7 @@ try {
 # whichever monitor is "primary" -- restores to CenterScreen (the pre-existing default) if the
 # saved position would be off-screen (e.g. a monitor was unplugged since last run).
 $prefsFile = "$PSScriptRoot\upgrade-gui-prefs.json"
+$script:tourShownBefore = $false
 try {
     if (Test-Path $prefsFile) {
         $prefs = Get-Content $prefsFile -Raw | ConvertFrom-Json
@@ -119,11 +155,12 @@ try {
             $form.StartPosition = "Manual"
             $form.Location = $pt
         }
+        if ($prefs.tourShown) { $script:tourShownBefore = $true }
     }
 } catch { Log "Could not restore window position: $($_.Exception.Message)" }
 $form.Add_FormClosing({
     try {
-        [PSCustomObject]@{ x = $form.Location.X; y = $form.Location.Y } | ConvertTo-Json | Set-Content -Path $prefsFile
+        [PSCustomObject]@{ x = $form.Location.X; y = $form.Location.Y; tourShown = $true } | ConvertTo-Json | Set-Content -Path $prefsFile
     } catch {}
 }.GetNewClosure())
 
@@ -256,6 +293,17 @@ $btnClearCache.Enabled = $false
 $form.Controls.Add($btnClearCache)
 $toolTip.SetToolTip($btnClearCache, "npm cache clean --force, plus known-safe OpenClaw leftover files. Never touches live config, sessions, or credentials.")
 
+# Flat styling + hover color for every button on the main window, applied from one place --
+# Upgrade Now alone gets the accent/primary treatment since it's the main action, everything
+# else gets the same neutral flat style so the window doesn't turn into a wall of equally
+# "loud" buttons.
+foreach ($b in @($btnRefreshGateway, $btnToggleWatchdog, $btnClearBackups, $btnUpdatePlugins,
+                 $btnRunDoctor, $btnViewLog, $btnViewCrashes, $btnRestartGateway, $btnRollback,
+                 $btnOpenPortal, $btnClearCache)) {
+    Set-FlatButtonStyle $b
+}
+Set-FlatButtonStyle $btnUpgrade -Primary $true
+
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 254)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
@@ -288,18 +336,25 @@ $form.Controls.Add($sep)
 
 $lblVersionFooter = New-Object System.Windows.Forms.Label
 $lblVersionFooter.Location = New-Object System.Drawing.Point(15, 585)
-$lblVersionFooter.Size = New-Object System.Drawing.Size(210, 20)
-$lblVersionFooter.Text = "OpenClaw Upgrade Tool v$toolVersion"
+$lblVersionFooter.Size = New-Object System.Drawing.Size(50, 20)
+$lblVersionFooter.Text = "v$toolVersion"
 $lblVersionFooter.ForeColor = [System.Drawing.Color]::Gray
 $lblVersionFooter.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($lblVersionFooter)
 
 $linkAbout = New-Object System.Windows.Forms.LinkLabel
-$linkAbout.Location = New-Object System.Drawing.Point(225, 585)
-$linkAbout.Size = New-Object System.Drawing.Size(60, 20)
+$linkAbout.Location = New-Object System.Drawing.Point(70, 585)
+$linkAbout.Size = New-Object System.Drawing.Size(50, 20)
 $linkAbout.Text = "About"
 $linkAbout.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkAbout)
+
+$linkTour = New-Object System.Windows.Forms.LinkLabel
+$linkTour.Location = New-Object System.Drawing.Point(125, 585)
+$linkTour.Size = New-Object System.Drawing.Size(90, 20)
+$linkTour.Text = "Take a Tour"
+$linkTour.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($linkTour)
 
 $linkCheckUpdate = New-Object System.Windows.Forms.LinkLabel
 $linkCheckUpdate.Location = New-Object System.Drawing.Point(355, 585)
@@ -313,6 +368,141 @@ $linkAbout.Add_Click({
     [System.Windows.Forms.MessageBox]::Show(
         "OpenClaw Upgrade Tool`nVersion $toolVersion`n`nA one-click upgrade/maintenance GUI for a local OpenClaw gateway on Windows.`n`nhttps://github.com/Cobra11Murderer/openclaw-upgrade-tool`n`nPress F5 to refresh status, Esc to close.",
         "About OpenClaw Upgrade Tool", "OK", "Information") | Out-Null
+}.GetNewClosure())
+
+# --- Guided tour -------------------------------------------------------------------------
+# A small borderless "frame" window positioned exactly around the target control, using the
+# standard WinForms transparent-window trick: the outer form is opaque in the accent color,
+# an inner Panel exactly the size of the target is colored with TransparencyKey's color, so
+# that inner area renders as see-through (showing the real window underneath) while the few
+# pixels around it stay opaque, reading as a highlight ring. Not click-through -- the tour is
+# narration, not something you operate the real buttons through mid-step.
+function Show-TourHighlight([System.Windows.Forms.Control]$target) {
+    $topLeft = $target.PointToScreen([System.Drawing.Point]::Empty)
+    $pad = 5
+    $frame = New-Object System.Windows.Forms.Form
+    $frame.FormBorderStyle = "None"
+    $frame.ShowInTaskbar = $false
+    $frame.TopMost = $true
+    $frame.StartPosition = "Manual"
+    $frame.Location = New-Object System.Drawing.Point(($topLeft.X - $pad), ($topLeft.Y - $pad))
+    $frame.Size = New-Object System.Drawing.Size(($target.Width + 2 * $pad), ($target.Height + 2 * $pad))
+    $frame.BackColor = $colorAccent
+    $keyColor = [System.Drawing.Color]::FromArgb(255, 255, 0, 255)
+    $inner = New-Object System.Windows.Forms.Panel
+    $inner.BackColor = $keyColor
+    $inner.Location = New-Object System.Drawing.Point($pad, $pad)
+    $inner.Size = $target.Size
+    $frame.Controls.Add($inner)
+    $frame.TransparencyKey = $keyColor
+    $frame.Show()
+    return $frame
+}
+
+# One step's caption bubble: title, body text, and Back/Next/Skip -- a small FixedToolWindow
+# positioned near the target (below it if there's room on screen, otherwise above), returning
+# which way the user navigated so Show-Tour's loop can decide the next index.
+function Show-TourStepDialog([System.Windows.Forms.Control]$target, [string]$title, [string]$text, [bool]$showBack, [bool]$isLast) {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.FormBorderStyle = "FixedToolWindow"
+    $dlg.Text = "Tour"
+    $dlg.ShowInTaskbar = $false
+    $dlg.TopMost = $true
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.Size = New-Object System.Drawing.Size(300, 190)
+    $dlg.StartPosition = "Manual"
+    $dlg.BackColor = [System.Drawing.Color]::White
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    try { if (Test-Path "$PSScriptRoot\app.ico") { $dlg.Icon = New-Object System.Drawing.Icon("$PSScriptRoot\app.ico") } } catch {}
+
+    $targetScreenPos = $target.PointToScreen([System.Drawing.Point]::Empty)
+    $screen = [System.Windows.Forms.Screen]::FromControl($target).WorkingArea
+    $x = $targetScreenPos.X
+    $y = $targetScreenPos.Y + $target.Height + 14
+    if ($y + $dlg.Height -gt $screen.Bottom) { $y = $targetScreenPos.Y - $dlg.Height - 14 }
+    if ($x + $dlg.Width -gt $screen.Right) { $x = $screen.Right - $dlg.Width - 10 }
+    if ($x -lt $screen.Left) { $x = $screen.Left + 10 }
+    if ($y -lt $screen.Top) { $y = $screen.Top + 10 }
+    $dlg.Location = New-Object System.Drawing.Point($x, $y)
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.Location = New-Object System.Drawing.Point(15, 12)
+    $lblTitle.Size = New-Object System.Drawing.Size(270, 22)
+    $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.ForeColor = $colorAccent
+    $lblTitle.Text = $title
+    $dlg.Controls.Add($lblTitle)
+
+    $lblBody = New-Object System.Windows.Forms.Label
+    $lblBody.Location = New-Object System.Drawing.Point(15, 38)
+    $lblBody.Size = New-Object System.Drawing.Size(270, 85)
+    $lblBody.Text = $text
+    $dlg.Controls.Add($lblBody)
+
+    $btnSkip = New-Object System.Windows.Forms.Button
+    $btnSkip.Text = "Skip tour"
+    $btnSkip.Size = New-Object System.Drawing.Size(80, 26)
+    $btnSkip.Location = New-Object System.Drawing.Point(15, 134)
+    Set-FlatButtonStyle $btnSkip
+    $dlg.Controls.Add($btnSkip)
+
+    $btnBack = New-Object System.Windows.Forms.Button
+    $btnBack.Text = "< Back"
+    $btnBack.Size = New-Object System.Drawing.Size(70, 26)
+    $btnBack.Location = New-Object System.Drawing.Point(130, 134)
+    $btnBack.Enabled = $showBack
+    Set-FlatButtonStyle $btnBack
+    $dlg.Controls.Add($btnBack)
+
+    $btnNext = New-Object System.Windows.Forms.Button
+    $btnNext.Text = $(if ($isLast) { "Done" } else { "Next >" })
+    $btnNext.Size = New-Object System.Drawing.Size(85, 26)
+    $btnNext.Location = New-Object System.Drawing.Point(205, 134)
+    Set-FlatButtonStyle $btnNext -Primary $true
+    $dlg.Controls.Add($btnNext)
+
+    $result = "skip"
+    $btnSkip.Add_Click({ $script:tourNav = "skip"; $dlg.Close() }.GetNewClosure())
+    $btnBack.Add_Click({ $script:tourNav = "back"; $dlg.Close() }.GetNewClosure())
+    $btnNext.Add_Click({ $script:tourNav = "next"; $dlg.Close() }.GetNewClosure())
+    $dlg.AcceptButton = $btnNext
+
+    $script:tourNav = "skip"
+    $dlg.ShowDialog() | Out-Null
+    return $script:tourNav
+}
+
+function Show-Tour {
+    $steps = @(
+        @{ Control = $lblGateway;      Title = "Gateway status";   Text = "Live status of your OpenClaw gateway -- up or down, which port, and the last watchdog event. Refreshes automatically every 10 seconds." }
+        @{ Control = $btnToggleWatchdog; Title = "Watchdog toggle"; Text = "Turns the external auto-restart watchdog on or off. Every action below already pauses and resumes it automatically -- this is only for leaving it off on purpose." }
+        @{ Control = $btnUpgrade;      Title = "Upgrade Now";      Text = "The main action: a real backup, graceful stop, npm install, doctor --fix, restart, and a wait to confirm the gateway actually comes back up." }
+        @{ Control = $btnRollback;     Title = "Rollback";         Text = "Picked a bad version? This runs the exact same safe sequence as Upgrade Now, targeting any previous published version instead." }
+        @{ Control = $btnViewCrashes;  Title = "Recent Crashes";   Text = "Browse past crash bundles with their error and slowest startup phases. From here you can also export a diagnostics bundle to share when asking for help." }
+        @{ Control = $btnOpenPortal;   Title = "Open Portal";      Text = "Jumps straight to the gateway's own web Control UI, already signed in with a short-lived token -- no manual login." }
+        @{ Control = $linkCheckUpdate; Title = "This tool updates itself too"; Text = "Click here anytime to check whether a newer version of this upgrade tool is out." }
+    )
+    $i = 0
+    while ($i -ge 0 -and $i -lt $steps.Count) {
+        $step = $steps[$i]
+        $highlight = Show-TourHighlight $step.Control
+        try {
+            $nav = Show-TourStepDialog $step.Control $step.Title $step.Text ($i -gt 0) ($i -eq $steps.Count - 1)
+        } finally {
+            $highlight.Close()
+            $highlight.Dispose()
+        }
+        switch ($nav) {
+            "next" { $i++ }
+            "back" { $i-- }
+            default { $i = -1 }
+        }
+    }
+}
+
+$linkTour.Add_Click({
+    try { Show-Tour } catch { Log "TOUR ERROR: $($_.Exception.Message)" }
 }.GetNewClosure())
 
 function Append-Log([string]$text) {
@@ -913,6 +1103,9 @@ $form.Add_Shown({
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
+        if (-not $script:tourShownBefore) {
+            try { Show-Tour } catch { Log "AUTO-TOUR ERROR: $($_.Exception.Message)" }
+        }
         Log "Shown handler completed"
     } catch {
         Log "SHOWN HANDLER ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"

@@ -1,5 +1,10 @@
 # OpenClaw Upgrade Tool
 
+[![Latest release](https://img.shields.io/github/v/release/Cobra11Murderer/openclaw-upgrade-tool?label=release)](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Cobra11Murderer/openclaw-upgrade-tool/total)](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Build installer](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/actions/workflows/build-installer.yml/badge.svg)](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/actions/workflows/build-installer.yml)
+
 A one-click upgrade tool for a local [OpenClaw](https://github.com/openclaw/openclaw) gateway install on Windows, built after `openclaw update` / `openclaw update repair` got permanently stuck behind a Windows-specific limitation in the updater's own stale-lease cleanup (it can't verify old process IDs are dead on Windows: `Exact process command census is unavailable on win32` — see [openclaw/openclaw#170956](https://github.com/openclaw/openclaw/issues/170956)).
 
 **At a glance:**

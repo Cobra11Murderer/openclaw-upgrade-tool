@@ -90,7 +90,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.3.1"
+$toolVersion = "1.4.0"
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
@@ -452,6 +452,12 @@ function Show-CrashViewer {
     $listBox.Font = New-Object System.Drawing.Font("Consolas", 8.5)
     $split.Panel1.Controls.Add($listBox)
 
+    $btnExportDiag = New-Object System.Windows.Forms.Button
+    $btnExportDiag.Dock = "Bottom"
+    $btnExportDiag.Height = 28
+    $btnExportDiag.Text = "Export Diagnostics..."
+    $split.Panel1.Controls.Add($btnExportDiag)
+
     $btnRefreshCrashes = New-Object System.Windows.Forms.Button
     $btnRefreshCrashes.Dock = "Bottom"
     $btnRefreshCrashes.Height = 28
@@ -539,6 +545,41 @@ function Show-CrashViewer {
 
     $listBox.Add_SelectedIndexChanged($showDetail)
     $btnRefreshCrashes.Add_Click($loadList)
+    # Purely additive and read-only: copies (never moves or deletes) this month's watchdog log,
+    # this tool's own run logs, and every crash bundle into a single timestamped zip on the
+    # Desktop, for sharing when asking for help. Deliberately doesn't touch openclaw.json,
+    # credentials, or sessions -- same "never touch live config/secrets" rule as Clear Cache.
+    $btnExportDiag.Add_Click({
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $stamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
+            $stageDir = Join-Path $env:TEMP "openclaw-diag-$stamp"
+            New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+            $watchdogLog = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
+            foreach ($f in @($watchdogLog, $logFile, $runLogFile)) {
+                if (Test-Path $f) { Copy-Item $f -Destination $stageDir -ErrorAction SilentlyContinue }
+            }
+            if (Test-Path $stabilityDir) {
+                $crashDest = Join-Path $stageDir "stability"
+                New-Item -ItemType Directory -Path $crashDest -Force | Out-Null
+                Get-ChildItem $stabilityDir -Filter "*.json" -ErrorAction SilentlyContinue |
+                    Copy-Item -Destination $crashDest -ErrorAction SilentlyContinue
+            }
+
+            $desktop = [Environment]::GetFolderPath("Desktop")
+            $zipPath = Join-Path $desktop "openclaw-diagnostics-$stamp.zip"
+            [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath)
+            Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+
+            [System.Windows.Forms.MessageBox]::Show(
+                "Diagnostics bundle created:`n$zipPath`n`nContains: this month's watchdog log, this tool's own logs, and all crash bundles. Nothing from openclaw.json, credentials, or sessions is included.",
+                "Export Diagnostics", "OK", "Information") | Out-Null
+        } catch {
+            Log "EXPORT DIAGNOSTICS ERROR: $($_.Exception.Message)"
+            [System.Windows.Forms.MessageBox]::Show("Could not create the diagnostics bundle: $($_.Exception.Message)", "Export Diagnostics", "OK", "Error") | Out-Null
+        }
+    }.GetNewClosure())
     $crashForm.Add_Shown({ $loadList.Invoke() }.GetNewClosure())
 
     $crashForm.Show() | Out-Null

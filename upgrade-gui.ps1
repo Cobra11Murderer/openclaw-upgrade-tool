@@ -90,7 +90,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.3.0"
+$toolVersion = "1.3.1"
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"

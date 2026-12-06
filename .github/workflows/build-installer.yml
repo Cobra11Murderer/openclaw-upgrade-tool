@@ -2,6 +2,8 @@ name: Build installer
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*.*.*"
   workflow_dispatch: {}
@@ -15,6 +17,27 @@ jobs:
     steps:
       - name: Check out repo
         uses: actions/checkout@v4
+
+      - name: Validate PowerShell syntax
+        # Catches a broken script (an unbalanced brace, a stray quote) before spending time
+        # installing Inno Setup and building an installer around it -- the same
+        # [System.Management.Automation.Language.Parser]::ParseFile check used by hand
+        # throughout this project's history, now run automatically on every push.
+        run: |
+          $hadErrors = $false
+          Get-ChildItem -Filter *.ps1 -Recurse | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $hadErrors = $true
+              Write-Host "::error file=$($_.FullName)::$($errors.Count) parse error(s)"
+              $errors | ForEach-Object { Write-Host "  $($_.Message)" }
+            } else {
+              Write-Host "OK: $($_.Name)"
+            }
+          }
+          if ($hadErrors) { exit 1 }
+        shell: pwsh
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y

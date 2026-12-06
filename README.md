@@ -20,16 +20,6 @@ A one-click upgrade tool for a local [OpenClaw](https://github.com/openclaw/open
 
 The main window at a glance: live gateway status (up/down, port, last watchdog event) with a colored status dot, the current OpenClaw Gateway Watchdog state with a one-click toggle, current vs. latest-on-npm version, backup size, and every action (Upgrade Now, Update Plugins, Run Doctor, View Live Log, Recent Crashes, Restart Gateway, Rollback, Open Portal, Clear Cache) in one window. Every button has a tooltip explaining exactly what it does before you click it.
 
-## Changelog
-
-- **v1.4.0** — "Export Diagnostics..." button in the Recent Crashes viewer: bundles this month's watchdog log, this tool's own logs, and every crash bundle into a single timestamped zip on the Desktop, for sharing when asking for help. Read-only — nothing is moved or deleted, and it never touches `openclaw.json`, credentials, or sessions. (A "Clear All" button for crash bundles was built and then deliberately not shipped — unlike backups or cache, crash history has real ongoing diagnostic value and a one-click bulk-delete was the wrong default for this project.)
-- **v1.3.1** — Rollback dialog's target field is now an editable dropdown pre-populated with the last 15 published versions (via `npm view openclaw versions --json`), instead of blank free-text entry. Also fixed a layout bug — found live while testing this release — where the dialog's warning text was clipped by too short a label.
-- **v1.3.0** — Keyboard mnemonics on every button (Alt+key, e.g. Alt+U for Upgrade Now) for faster keyboard-only use; "Copy All" / "Copy Details" buttons in the Live Log and Recent Crashes viewers so you don't have to manually select scrolling text.
-- **v1.2.0** — Visual and UX polish pass: a proper app icon (window, taskbar, Start Menu/desktop shortcuts), colored status dots for Gateway/Watchdog, tooltips on every button, a version/About footer with a one-click "Check for updates" link against GitHub releases, window position remembered between launches, and Escape/F5 keyboard shortcuts. Also fixed the Refresh button (and F5) doing nothing *visible* when status hadn't changed — found live while testing this release, now shows a "Refreshed at HH:MM:SS" confirmation.
-- **v1.1.0** — Optional Gateway Watchdog install (installer checkbox, registers the real auto-restart Scheduled Task).
-- **v1.0.1** — Eliminated the console flash on launch (precompiled helper DLL + `ShellExecute`-based elevation instead of `Start-Process -Verb RunAs`); removed a postinstall auto-launch step that could still fire under `/SILENT`.
-- **v1.0.0** — First tagged release.
-
 Instead of `openclaw update`, this does a plain `npm install -g` of the package, sequenced to avoid two real failures hit while building it:
 
 1. **EBUSY/EPERM on a native `.node` file** if you upgrade while the gateway is still running (it holds a file lock). Fixed by stopping the gateway first and giving the file handle time to actually release.
@@ -91,6 +81,16 @@ These were all found and fixed live while building this tool — recorded here s
 - **`openclaw doctor --fix` disables the Gateway Scheduled Task to enter maintenance mode and can fail to re-enable it afterward** — a real, upstream-documented bug, made worse if anything (including this tool's own timeout) force-kills doctor mid-repair. Any caller of `doctor --fix` should check the task's state afterward and re-enable/restart it if needed, rather than trusting the handoff completed.
 - **`openclaw backup create --output <dir>` refuses outright if `<dir>` is inside a path it's backing up** ("Backup output must not be written inside a source path"). `~\.openclaw\backups` seems like an obvious choice but is wrong — `~\.openclaw` is itself one of the things being backed up. Every backup silently failed (exit 1, zero files) until the destination moved to `%USERPROFILE%\OpenClawBackups`, outside the source tree entirely.
 - **Compiling the console-hide P/Invoke signatures inline with `Add-Type -MemberDefinition` on every launch invokes `csc.exe`**, which is slow enough (several hundred ms) that the elevated console window was visibly flashing on screen the whole time, before the hide call could even run. Fixed by shipping a precompiled `OpenClawUpgradeHelper.dll` (built once via `Add-Type -OutputAssembly`) that loads in a few milliseconds via `Add-Type -Path` instead — falls back to compiling (and caching the result) if the DLL is ever missing, e.g. running straight from a source checkout.
+
+## Changelog
+
+- **v1.4.0** — "Export Diagnostics..." button in the Recent Crashes viewer: bundles this month's watchdog log, this tool's own logs, and every crash bundle into a single timestamped zip on the Desktop, for sharing when asking for help. Read-only — nothing is moved or deleted, and it never touches `openclaw.json`, credentials, or sessions. (A "Clear All" button for crash bundles was built and then deliberately not shipped — unlike backups or cache, crash history has real ongoing diagnostic value and a one-click bulk-delete was the wrong default for this project.)
+- **v1.3.1** — Rollback dialog's target field is now an editable dropdown pre-populated with the last 15 published versions (via `npm view openclaw versions --json`), instead of blank free-text entry. Also fixed a layout bug — found live while testing this release — where the dialog's warning text was clipped by too short a label.
+- **v1.3.0** — Keyboard mnemonics on every button (Alt+key, e.g. Alt+U for Upgrade Now) for faster keyboard-only use; "Copy All" / "Copy Details" buttons in the Live Log and Recent Crashes viewers so you don't have to manually select scrolling text.
+- **v1.2.0** — Visual and UX polish pass: a proper app icon (window, taskbar, Start Menu/desktop shortcuts), colored status dots for Gateway/Watchdog, tooltips on every button, a version/About footer with a one-click "Check for updates" link against GitHub releases, window position remembered between launches, and Escape/F5 keyboard shortcuts. Also fixed the Refresh button (and F5) doing nothing *visible* when status hadn't changed — found live while testing this release, now shows a "Refreshed at HH:MM:SS" confirmation.
+- **v1.1.0** — Optional Gateway Watchdog install (installer checkbox, registers the real auto-restart Scheduled Task).
+- **v1.0.1** — Eliminated the console flash on launch (precompiled helper DLL + `ShellExecute`-based elevation instead of `Start-Process -Verb RunAs`); removed a postinstall auto-launch step that could still fire under `/SILENT`.
+- **v1.0.0** — First tagged release.
 
 ## Support
 

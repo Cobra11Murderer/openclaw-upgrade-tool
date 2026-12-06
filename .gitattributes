@@ -1,0 +1,13 @@
+# Windows-native project (PowerShell, VBScript, Inno Setup) -- these are edited and run on
+# Windows, and PowerShell/VBScript both tolerate CRLF better than they tolerate LF-only files
+# (some PS1 parsing and VBS execution edge cases are CRLF-assuming on Windows). Normalize to
+# CRLF in the working tree so there's no "LF will be replaced by CRLF" churn on every edit, and
+# so files behave identically whether checked out by git or extracted from a release zip.
+* text=auto eol=crlf
+
+# Binary files: never touch line endings, ever.
+*.exe binary
+*.dll binary
+*.ico binary
+*.png binary
+*.zip binary

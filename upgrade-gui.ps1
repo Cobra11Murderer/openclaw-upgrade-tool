@@ -90,7 +90,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.5.0"
+$toolVersion = "1.5.1"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -484,15 +484,22 @@ function Show-TourStepDialog([System.Windows.Forms.Control]$target, [string]$tit
     Set-FlatButtonStyle $btnNext -Primary $true
     $dlg.Controls.Add($btnNext)
 
-    $result = "skip"
-    $btnSkip.Add_Click({ $script:tourNav = "skip"; $dlg.Close() }.GetNewClosure())
-    $btnBack.Add_Click({ $script:tourNav = "back"; $dlg.Close() }.GetNewClosure())
-    $btnNext.Add_Click({ $script:tourNav = "next"; $dlg.Close() }.GetNewClosure())
+    # DialogResult rather than click handlers setting $script:tourNav: a .GetNewClosure() handler
+    # gets its own module scope, so its $script: writes never reached this function and every
+    # step returned "skip" -- the tour silently ended after step 1.
+    $btnSkip.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnBack.DialogResult = [System.Windows.Forms.DialogResult]::Retry
+    $btnNext.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.AcceptButton = $btnNext
+    $dlg.CancelButton = $btnSkip
 
-    $script:tourNav = "skip"
-    $dlg.ShowDialog() | Out-Null
-    return $script:tourNav
+    $choice = $dlg.ShowDialog()
+    $dlg.Dispose()
+    switch ($choice) {
+        ([System.Windows.Forms.DialogResult]::OK)    { return "next" }
+        ([System.Windows.Forms.DialogResult]::Retry) { return "back" }
+        default                                      { return "skip" }
+    }
 }
 
 function Show-Tour {

@@ -410,55 +410,78 @@ function Show-TourStepDialog([System.Windows.Forms.Control]$target, [string]$tit
     $dlg.TopMost = $true
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
-    $dlg.Size = New-Object System.Drawing.Size(300, 190)
+    # Total form size, not client area -- FixedToolWindow's own title bar eats ~30px of this,
+    # which wasn't accounted for before and clipped the button row at the bottom (confirmed
+    # live: "Skip tour"/"Back"/"Next" all rendered cramped right at the window's edge).
+    $dlg.Size = New-Object System.Drawing.Size(330, 230)
     $dlg.StartPosition = "Manual"
     $dlg.BackColor = [System.Drawing.Color]::White
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     try { if (Test-Path "$PSScriptRoot\app.ico") { $dlg.Icon = New-Object System.Drawing.Icon("$PSScriptRoot\app.ico") } } catch {}
 
-    $targetScreenPos = $target.PointToScreen([System.Drawing.Point]::Empty)
+    # Positioned entirely outside the main window -- never overlapping it. Two earlier attempts
+    # (beside it with a left/right fallback, then always-below-or-above) each still overlapped
+    # the window on a real layout where the preferred side(s) didn't have enough room and the
+    # screen-edge clamp pulled the dialog back on top of the window. This picks whichever of the
+    # four sides (below/above/right/left) actually has the most free space, so it degrades to
+    # the least-bad option instead of a fixed preference order that can run out of room.
     $screen = [System.Windows.Forms.Screen]::FromControl($target).WorkingArea
-    $x = $targetScreenPos.X
-    $y = $targetScreenPos.Y + $target.Height + 14
-    if ($y + $dlg.Height -gt $screen.Bottom) { $y = $targetScreenPos.Y - $dlg.Height - 14 }
-    if ($x + $dlg.Width -gt $screen.Right) { $x = $screen.Right - $dlg.Width - 10 }
-    if ($x -lt $screen.Left) { $x = $screen.Left + 10 }
-    if ($y -lt $screen.Top) { $y = $screen.Top + 10 }
+    $mainBounds = $form.Bounds
+    $roomBelow = $screen.Bottom - $mainBounds.Bottom
+    $roomAbove = $mainBounds.Top - $screen.Top
+    $roomRight = $screen.Right - $mainBounds.Right
+    $roomLeft  = $mainBounds.Left - $screen.Left
+    $best = @("below", $roomBelow), @("above", $roomAbove), @("right", $roomRight), @("left", $roomLeft) |
+        Sort-Object { $_[1] } -Descending | Select-Object -First 1
+    switch ($best[0]) {
+        "below" { $x = $mainBounds.Left; $y = $mainBounds.Bottom + 10 }
+        "above" { $x = $mainBounds.Left; $y = $mainBounds.Top - $dlg.Height - 10 }
+        "right" { $x = $mainBounds.Right + 10; $y = $mainBounds.Top }
+        "left"  { $x = $mainBounds.Left - $dlg.Width - 10; $y = $mainBounds.Top }
+    }
+    # Clamp onto the screen as a last resort (e.g. a very short/narrow display) -- this can
+    # still end up adjacent to the window rather than fully clear of it in that case, but never
+    # worse than the chosen side already was.
+    if ($x + $dlg.Width -gt $screen.Right) { $x = $screen.Right - $dlg.Width - 5 }
+    if ($x -lt $screen.Left) { $x = $screen.Left + 5 }
+    if ($y + $dlg.Height -gt $screen.Bottom) { $y = $screen.Bottom - $dlg.Height - 5 }
+    if ($y -lt $screen.Top) { $y = $screen.Top + 5 }
     $dlg.Location = New-Object System.Drawing.Point($x, $y)
+    Log "TOUR POSITION: mainBounds=$mainBounds screen=$screen chosen=$($best[0]) room(b/a/r/l)=$roomBelow/$roomAbove/$roomRight/$roomLeft dlg=($x,$y)-($($x+$dlg.Width),$($y+$dlg.Height))"
 
     $lblTitle = New-Object System.Windows.Forms.Label
-    $lblTitle.Location = New-Object System.Drawing.Point(15, 12)
-    $lblTitle.Size = New-Object System.Drawing.Size(270, 22)
+    $lblTitle.Location = New-Object System.Drawing.Point(15, 15)
+    $lblTitle.Size = New-Object System.Drawing.Size(300, 24)
     $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
     $lblTitle.ForeColor = $colorAccent
     $lblTitle.Text = $title
     $dlg.Controls.Add($lblTitle)
 
     $lblBody = New-Object System.Windows.Forms.Label
-    $lblBody.Location = New-Object System.Drawing.Point(15, 38)
-    $lblBody.Size = New-Object System.Drawing.Size(270, 85)
+    $lblBody.Location = New-Object System.Drawing.Point(15, 44)
+    $lblBody.Size = New-Object System.Drawing.Size(300, 95)
     $lblBody.Text = $text
     $dlg.Controls.Add($lblBody)
 
     $btnSkip = New-Object System.Windows.Forms.Button
     $btnSkip.Text = "Skip tour"
-    $btnSkip.Size = New-Object System.Drawing.Size(80, 26)
-    $btnSkip.Location = New-Object System.Drawing.Point(15, 134)
+    $btnSkip.Size = New-Object System.Drawing.Size(85, 30)
+    $btnSkip.Location = New-Object System.Drawing.Point(15, 150)
     Set-FlatButtonStyle $btnSkip
     $dlg.Controls.Add($btnSkip)
 
     $btnBack = New-Object System.Windows.Forms.Button
     $btnBack.Text = "< Back"
-    $btnBack.Size = New-Object System.Drawing.Size(70, 26)
-    $btnBack.Location = New-Object System.Drawing.Point(130, 134)
+    $btnBack.Size = New-Object System.Drawing.Size(75, 30)
+    $btnBack.Location = New-Object System.Drawing.Point(140, 150)
     $btnBack.Enabled = $showBack
     Set-FlatButtonStyle $btnBack
     $dlg.Controls.Add($btnBack)
 
     $btnNext = New-Object System.Windows.Forms.Button
     $btnNext.Text = $(if ($isLast) { "Done" } else { "Next >" })
-    $btnNext.Size = New-Object System.Drawing.Size(85, 26)
-    $btnNext.Location = New-Object System.Drawing.Point(205, 134)
+    $btnNext.Size = New-Object System.Drawing.Size(90, 30)
+    $btnNext.Location = New-Object System.Drawing.Point(225, 150)
     Set-FlatButtonStyle $btnNext -Primary $true
     $dlg.Controls.Add($btnNext)
 
@@ -1794,7 +1817,11 @@ $btnOpenPortal.Add_Click({
     # Deliberately never logs the raw response anywhere (including on error) -- it carries a
     # live auth token (gateway.auth.token / a short-lived bootstrap token), and nothing in this
     # tool should ever write a live secret into a persisted log file.
-    $raw = Invoke-Silent "openclaw dashboard --no-open --json" 15
+    # 15s was too tight -- confirmed live that `openclaw dashboard` can take longer than that
+    # under gateway DB load (observed a "slow SQLite transaction" warning pushing it past 15s
+    # even though it was going to succeed), which made this button falsely report the gateway
+    # as down. 40s gives real headroom while still bounding the UI thread via Invoke-Silent.
+    $raw = Invoke-Silent "openclaw dashboard --no-open --json" 40
     $info = $null
     try { $info = $raw | ConvertFrom-Json } catch {}
     if ($info -and $info.browserUrl) {

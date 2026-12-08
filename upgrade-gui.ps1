@@ -90,7 +90,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.4.0"
+$toolVersion = "1.5.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -447,7 +447,6 @@ function Show-TourStepDialog([System.Windows.Forms.Control]$target, [string]$tit
     if ($y + $dlg.Height -gt $screen.Bottom) { $y = $screen.Bottom - $dlg.Height - 5 }
     if ($y -lt $screen.Top) { $y = $screen.Top + 5 }
     $dlg.Location = New-Object System.Drawing.Point($x, $y)
-    Log "TOUR POSITION: mainBounds=$mainBounds screen=$screen chosen=$($best[0]) room(b/a/r/l)=$roomBelow/$roomAbove/$roomRight/$roomLeft dlg=($x,$y)-($($x+$dlg.Width),$($y+$dlg.Height))"
 
     $lblTitle = New-Object System.Windows.Forms.Label
     $lblTitle.Location = New-Object System.Drawing.Point(15, 15)
@@ -1810,24 +1809,57 @@ $btnRollback.Add_Click({
   }
 })
 
-$btnOpenPortal.Add_Click({
+# Runs off the UI thread: `openclaw dashboard` can take 15s+ under gateway DB load, which froze
+# the window when it ran inline. Has its own timer rather than the shared job timer because that
+# one echoes every output line into the on-screen log, and this output carries a live auth token
+# -- the runspace emits only the final browserUrl (or a failure marker), never the raw response.
+$portalScriptText = @'
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = "cmd.exe"
+$psi.Arguments = "/c openclaw dashboard --no-open --json"
+$psi.UseShellExecute = $false
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+$psi.CreateNoWindow = $true
+$p = New-Object System.Diagnostics.Process
+$p.StartInfo = $psi
+$p.Start() | Out-Null
+$outTask = $p.StandardOutput.ReadToEndAsync()
+$errTask = $p.StandardError.ReadToEndAsync()
+if (-not $p.WaitForExit(60000)) {
+    try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
+    "__PORTAL__:TIMEOUT"
+    return
+}
+$info = $null
+foreach ($line in ($outTask.GetAwaiter().GetResult() -split "`r?`n")) {
+    if ($line.TrimStart().StartsWith("{")) {
+        try { $info = $line | ConvertFrom-Json; break } catch {}
+    }
+}
+if ($info -and $info.browserUrl) { "__PORTAL__:URL:$($info.browserUrl)" } else { "__PORTAL__:FAIL" }
+'@
+
+$script:portalRun = $null
+$portalTimer = New-Object System.Windows.Forms.Timer
+$portalTimer.Interval = 300
+$portalTimer.Add_Tick({
   try {
-    $lblStatus.Text = "Opening portal..."
-    $lblStatus.ForeColor = [System.Drawing.Color]::Black
-    # Deliberately never logs the raw response anywhere (including on error) -- it carries a
-    # live auth token (gateway.auth.token / a short-lived bootstrap token), and nothing in this
-    # tool should ever write a live secret into a persisted log file.
-    # 15s was too tight -- confirmed live that `openclaw dashboard` can take longer than that
-    # under gateway DB load (observed a "slow SQLite transaction" warning pushing it past 15s
-    # even though it was going to succeed), which made this button falsely report the gateway
-    # as down. 40s gives real headroom while still bounding the UI thread via Invoke-Silent.
-    $raw = Invoke-Silent "openclaw dashboard --no-open --json" 40
-    $info = $null
-    try { $info = $raw | ConvertFrom-Json } catch {}
-    if ($info -and $info.browserUrl) {
-        Start-Process $info.browserUrl
+    if (-not $script:portalRun -or -not $script:portalRun.Async.IsCompleted) { return }
+    $portalTimer.Stop()
+    $result = ""
+    try { $script:portalRun.PS.EndInvoke($script:portalRun.Async) | Out-Null } catch {}
+    foreach ($o in $script:portalRun.Output) { if ("$o" -like "__PORTAL__:*") { $result = "$o" } }
+    $script:portalRun.PS.Dispose()
+    $script:portalRun = $null
+    if ($result -like "__PORTAL__:URL:*") {
+        Start-Process $result.Substring("__PORTAL__:URL:".Length)
         $lblStatus.Text = "Portal opened in your browser."
         $lblStatus.ForeColor = [System.Drawing.Color]::Green
+    } elseif ($result -eq "__PORTAL__:TIMEOUT") {
+        Log "OPEN PORTAL: dashboard command timed out after 60s"
+        $lblStatus.Text = "Portal request timed out -- gateway may be overloaded."
+        $lblStatus.ForeColor = [System.Drawing.Color]::Red
     } else {
         $lblStatus.Text = "Could not get a portal URL -- is the gateway up?"
         $lblStatus.ForeColor = [System.Drawing.Color]::Red
@@ -1836,6 +1868,25 @@ $btnOpenPortal.Add_Click({
     Log "OPEN PORTAL ERROR: $($_.Exception.Message)"
     $lblStatus.Text = "Could not open portal -- see log."
     $lblStatus.ForeColor = [System.Drawing.Color]::Red
+    $script:portalRun = $null
+  }
+  if (-not $script:bgRun) { $btnOpenPortal.Enabled = $true }
+})
+
+$btnOpenPortal.Add_Click({
+  try {
+    if ($script:portalRun) { return }
+    $btnOpenPortal.Enabled = $false
+    $lblStatus.Text = "Opening portal (this can take a few seconds)..."
+    $lblStatus.ForeColor = [System.Drawing.Color]::Black
+    $script:portalRun = Start-BackgroundScript -ScriptText $portalScriptText -ArgumentList @()
+    $portalTimer.Start()
+  } catch {
+    Log "OPEN PORTAL ERROR: $($_.Exception.Message)"
+    $lblStatus.Text = "Could not open portal -- see log."
+    $lblStatus.ForeColor = [System.Drawing.Color]::Red
+    $script:portalRun = $null
+    $btnOpenPortal.Enabled = $true
   }
 })
 

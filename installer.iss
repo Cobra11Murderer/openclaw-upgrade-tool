@@ -4,7 +4,7 @@
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
 #define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.5.1"
+#define MyAppVersion "1.5.2"
 #define MyAppPublisher "Cobra11Murderer"
 #define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
 
@@ -27,7 +27,7 @@ SolidCompression=yes
 WizardStyle=modern
 LicenseFile=LICENSE
 SetupIconFile=app.ico
-UninstallDisplayIcon={app}\app.ico
+UninstallDisplayIcon={app}\OpenClawUpgradeTool.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -37,6 +37,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Name: "installwatchdog"; Description: "Install the OpenClaw Gateway Watchdog (checks every 5 min; restarts the gateway automatically if it's down for 8+ min)"; GroupDescription: "Reliability:"; Flags: checkedonce
 
 [Files]
+Source: "OpenClawUpgradeTool.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "upgrade-gui.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "upgrade-gui.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "elevate-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,9 +59,12 @@ Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: igno
 Source: "install-watchdog-task.ps1"; DestDir: "{tmp}"; Flags: dontcopy; Tasks: installwatchdog
 
 [Icons]
-Name: "{group}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
+; Shortcuts launch the exe, not upgrade-gui.vbs, so the UAC prompt shows this tool's name and
+; icon instead of Windows PowerShell's. AppUserModelID matches the one upgrade-gui.ps1 sets, so
+; the running window groups with the shortcut on the taskbar.
+Name: "{group}\OpenClaw Upgrade"; Filename: "{app}\OpenClawUpgradeTool.exe"; WorkingDir: "{app}"; AppUserModelID: "Cobra11Murderer.OpenClawUpgradeTool"
 Name: "{group}\{cm:UninstallProgram,OpenClaw Upgrade Tool}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\upgrade-gui.vbs"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
+Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\OpenClawUpgradeTool.exe"; WorkingDir: "{app}"; AppUserModelID: "Cobra11Murderer.OpenClawUpgradeTool"; Tasks: desktopicon
 
 ; No postinstall launch of upgrade-gui.vbs: the tool self-elevates via UAC and starts managing
 ; a live gateway, so it should only ever open when the user deliberately double-clicks it --

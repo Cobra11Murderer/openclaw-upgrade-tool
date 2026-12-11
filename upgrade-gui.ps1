@@ -75,6 +75,7 @@ try {
         Add-Type -Name Win32Console -Namespace OpenClawUpgrade -MemberDefinition '
             [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
             [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+            [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
         ' -OutputAssembly $helperDll -PassThru -ErrorAction Stop | Out-Null
     }
     $hwnd = [OpenClawUpgrade.Win32Console]::GetConsoleWindow()
@@ -83,6 +84,13 @@ try {
 } catch {
     Log "Could not hide console: $($_.Exception.Message)"
 }
+# Without its own AppUserModelID this process is grouped under powershell.exe on the taskbar,
+# which shows PowerShell's icon instead of the window's own app.ico. Must run before any window.
+try {
+    [OpenClawUpgrade.Win32Console]::SetCurrentProcessExplicitAppUserModelID("Cobra11Murderer.OpenClawUpgradeTool") | Out-Null
+} catch {
+    Log "Could not set AppUserModelID: $($_.Exception.Message)"
+}
 
 Log "Loading WinForms assemblies"
 Add-Type -AssemblyName System.Windows.Forms
@@ -90,7 +98,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.5.1"
+$toolVersion = "1.5.2"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -206,9 +214,17 @@ $form.Controls.Add($lblCurrent)
 
 $lblLatest = New-Object System.Windows.Forms.Label
 $lblLatest.Location = New-Object System.Drawing.Point(15, 87)
-$lblLatest.Size = New-Object System.Drawing.Size(520, 20)
+$lblLatest.Size = New-Object System.Drawing.Size(360, 20)
 $lblLatest.Text = "Latest on npm: checking..."
 $form.Controls.Add($lblLatest)
+
+$linkWhatsNew = New-Object System.Windows.Forms.LinkLabel
+$linkWhatsNew.Location = New-Object System.Drawing.Point(385, 87)
+$linkWhatsNew.Size = New-Object System.Drawing.Size(150, 20)
+$linkWhatsNew.TextAlign = "MiddleRight"
+$linkWhatsNew.Text = "What's new?"
+$linkWhatsNew.Visible = $false
+$form.Controls.Add($linkWhatsNew)
 
 $lblBackups = New-Object System.Windows.Forms.Label
 $lblBackups.Location = New-Object System.Drawing.Point(15, 110)
@@ -1085,6 +1101,130 @@ $statusTimer.Start()
 # exception in this handler taking down the whole process via .NET's default UI-thread
 # unhandled-exception policy. Every event handler in this script needs this same guard; a crash
 # here must never again disappear with zero trace.
+# Version checks run off the UI thread: done inline they froze the freshly opened window for
+# ~3s on every launch (openclaw --version plus npm view, back to back). Both commands start at
+# once here, so the wait is the slower of the two rather than their sum.
+$versionScriptText = @'
+function Start-Cmd([string]$cmdLine) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "cmd.exe"
+    $psi.Arguments = "/c $cmdLine"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    $p.Start() | Out-Null
+    [PSCustomObject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+}
+function Finish-Cmd($c, [datetime]$deadline) {
+    $ms = [int][Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
+    if (-not $c.P.WaitForExit($ms)) {
+        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$c.P.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
+        return ""
+    }
+    return $c.Out.GetAwaiter().GetResult().Trim()
+}
+$deadline = (Get-Date).AddSeconds(20)
+$cur = Start-Cmd "openclaw --version"
+$latest = Start-Cmd "npm view openclaw version"
+"__CUR__:" + (Finish-Cmd $cur $deadline)
+"__LATEST__:" + (Finish-Cmd $latest $deadline)
+'@
+
+$script:versionRun = $null
+$script:latestVersion = $null
+$versionTimer = New-Object System.Windows.Forms.Timer
+$versionTimer.Interval = 200
+
+function Start-VersionCheck {
+    if ($script:versionRun) { return }
+    $lblCurrent.Text = "Current version: checking..."
+    $lblLatest.Text = "Latest on npm: checking..."
+    $lblLatest.ForeColor = $colorText
+    $linkWhatsNew.Visible = $false
+    $script:versionRun = Start-BackgroundScript -ScriptText $versionScriptText -ArgumentList @()
+    $versionTimer.Start()
+}
+
+function ConvertTo-PlainVersion([string]$text) {
+    if ($text -match '(\d+)\.(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    return $null
+}
+
+# Banner: when npm has something newer than what's installed, say so on the Latest line, name the
+# version on the Upgrade button, and offer the release notes; otherwise confirm it's current.
+function Update-UpdateBanner([string]$curText, [string]$latestText) {
+    $curV = ConvertTo-PlainVersion $curText
+    $latestV = ConvertTo-PlainVersion $latestText
+    $script:latestVersion = $null
+    if ($curV -and $latestV -and $latestV -gt $curV) {
+        $script:latestVersion = "$latestV"
+        $lblLatest.Text = "Latest on npm: $latestV  -- update available"
+        $lblLatest.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
+        $lblLatest.Font = New-Object System.Drawing.Font($lblLatest.Font, [System.Drawing.FontStyle]::Bold)
+        $linkWhatsNew.Visible = $true
+        if ($Version -eq "latest") { $btnUpgrade.Text = "&Upgrade to $latestV" }
+    } elseif ($curV -and $latestV) {
+        $lblLatest.Text = "Latest on npm: $latestV  (you're up to date)"
+        $lblLatest.ForeColor = [System.Drawing.Color]::Green
+        $lblLatest.Font = New-Object System.Drawing.Font($lblLatest.Font, [System.Drawing.FontStyle]::Regular)
+        $btnUpgrade.Text = "&Upgrade Now"
+    }
+}
+
+$versionTimer.Add_Tick({
+  try {
+    if (-not $script:versionRun -or -not $script:versionRun.Async.IsCompleted) { return }
+    $versionTimer.Stop()
+    try { $script:versionRun.PS.EndInvoke($script:versionRun.Async) | Out-Null } catch {}
+    $cur = ""; $latest = ""
+    foreach ($o in $script:versionRun.Output) {
+        $s = "$o"
+        if ($s -like "__CUR__:*") { $cur = $s.Substring(8) }
+        elseif ($s -like "__LATEST__:*") { $latest = $s.Substring(11) }
+    }
+    $script:versionRun.PS.Dispose()
+    $script:versionRun = $null
+    Log "STEP: version check returned: current=[$cur] latest=[$latest]"
+    $lblCurrent.Text = $(if ($cur) { "Current version: $cur" } else { "Current version: (could not detect -- is openclaw on PATH?)" })
+    $lblLatest.Text = $(if ($latest) { "Latest on npm: $latest" } else { "Latest on npm: (could not check -- offline?)" })
+    Update-UpdateBanner $cur $latest
+  } catch {
+    Log "VERSION CHECK ERROR: $($_.Exception.Message)"
+    $script:versionRun = $null
+  }
+})
+
+# Upgrades and rollbacks run for minutes, so a Windows notification says when one ends -- only
+# when this window isn't the one in front, since otherwise the status line already shows it.
+$notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$notifyIcon.Text = "OpenClaw Upgrade Tool"
+$notifyIcon.Icon = $(if ($form.Icon) { $form.Icon } else { [System.Drawing.SystemIcons]::Application })
+$notifyIcon.Add_BalloonTipClicked({
+    $notifyIcon.Visible = $false
+    if ($form.WindowState -eq "Minimized") { $form.WindowState = "Normal" }
+    $form.Activate()
+})
+$notifyIcon.Add_BalloonTipClosed({ $notifyIcon.Visible = $false })
+$form.Add_FormClosed({ $notifyIcon.Visible = $false; $notifyIcon.Dispose() })
+
+function Show-JobFinishedNotice([string]$verb, [string]$statusText, [bool]$ok) {
+    try {
+        if ([System.Windows.Forms.Form]::ActiveForm -eq $form) { return }
+        $notifyIcon.Visible = $true
+        $tipIcon = $(if ($ok) { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning })
+        $notifyIcon.ShowBalloonTip(8000, "OpenClaw: $verb finished", $statusText, $tipIcon)
+    } catch {
+        Log "NOTIFY ERROR: $($_.Exception.Message)"
+    }
+}
+
+$linkWhatsNew.Add_Click({
+    if ($script:latestVersion) { Start-Process "https://github.com/openclaw/openclaw/releases/tag/v$($script:latestVersion)" }
+})
+
 $form.Add_Shown({
     try {
         Log "Shown event fired -- window should now be visible"
@@ -1106,24 +1246,7 @@ $form.Add_Shown({
                 "The OpenClaw Gateway Watchdog is currently disabled.`n`nIf the gateway goes down, nothing will automatically bring it back up.`n`nClick 'Watchdog: OFF (enable)' to turn it back on, unless you're leaving it off on purpose.",
                 "Watchdog is off", "OK", "Warning") | Out-Null
         }
-        Log "STEP: calling Invoke-Silent 'openclaw --version'"
-        try {
-            $cur = Invoke-Silent "openclaw --version"
-            Log "STEP: openclaw --version returned: [$($cur.Trim())]"
-            $lblCurrent.Text = "Current version: " + ($cur.Trim())
-        } catch {
-            Log "STEP: openclaw --version threw: $($_.Exception.Message)"
-            $lblCurrent.Text = "Current version: (could not detect -- is openclaw on PATH?)"
-        }
-        Log "STEP: calling Invoke-Silent 'npm view openclaw version'"
-        try {
-            $latest = Invoke-Silent "npm view openclaw version"
-            Log "STEP: npm view returned: [$($latest.Trim())]"
-            $lblLatest.Text = "Latest on npm: " + ($latest.Trim())
-        } catch {
-            Log "STEP: npm view threw: $($_.Exception.Message)"
-            $lblLatest.Text = "Latest on npm: (could not check -- offline?)"
-        }
+        Start-VersionCheck
         $btnUpgrade.Enabled = $true
         $btnUpdatePlugins.Enabled = $true
         $btnRunDoctor.Enabled = $true
@@ -1170,6 +1293,46 @@ function Start-BackgroundScript([string]$ScriptText, [object[]]$ArgumentList) {
     $asyncResult = $ps.BeginInvoke($inputCollection, $outputCollection)
     [PSCustomObject]@{ PS = $ps; Async = $asyncResult; Output = $outputCollection; NextIndex = 0 }
 }
+
+# Finds OpenClaw CLI/TUI processes this tool didn't start (e.g. an `openclaw tui` agent seat, a
+# `message send` from another script). Real incident: an agent seat's TUI, started before an
+# upgrade and relaunching itself every 30s, kept the old version holding OpenClaw's database --
+# npm couldn't replace its native module, doctor's migration stalled until it was killed at its
+# timeout, and the restarted gateway sat blocked for an hour. CLI entry points run openclaw.mjs;
+# the gateway itself runs dist\index.js and is never matched. Anything descended from this
+# process (version checks, the portal lookup, the job's own commands) is excluded. Defined once
+# as text so both the UI (dot-sourced below) and every job Runspace get the same copy.
+$openClawProcSrc = @'
+function Get-OpenClawCliProcesses {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $parent = @{}
+    foreach ($p in $all) { $parent[[int]$p.ProcessId] = [int]$p.ParentProcessId }
+    foreach ($p in $all) {
+        if ($p.Name -ne 'node.exe' -or "$($p.CommandLine)" -notmatch 'openclaw\.mjs') { continue }
+        $id = [int]$p.ProcessId
+        $ours = $false
+        for ($i = 0; $i -lt 40 -and $id; $i++) {
+            if ($id -eq $PID) { $ours = $true; break }
+            $next = $parent[$id]
+            if (-not $next -or $next -eq $id) { break }
+            $id = $next
+        }
+        if ($ours) { continue }
+        $kind = if ("$($p.CommandLine)" -match 'openclaw\.mjs"?\s+([\w-]+)') { $Matches[1] } else { 'command' }
+        [PSCustomObject]@{ Id = [int]$p.ProcessId; Kind = $kind; Started = $p.CreationDate }
+    }
+}
+function Stop-OpenClawCliProcesses {
+    foreach ($p in @(Get-OpenClawCliProcesses)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "'$($p.Kind)' (PID $($p.Id))" } catch {}
+    }
+}
+function Test-GatewayProcessAlive {
+    [bool](Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' })
+}
+'@
+. ([scriptblock]::Create($openClawProcSrc))
 
 # `openclaw ...` has a known bug all session: it prints its real output fine, then a node
 # grandchild keeps stdout open so the process never exits on its own, hanging a plain
@@ -1223,6 +1386,81 @@ function Suspend-GatewayWatchdog {
 function Resume-GatewayWatchdog {
     try { Enable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop | Out-Null } catch {}
 }
+'@ + $openClawProcSrc + @'
+
+# Like Invoke-OpenClawCommand, but for steps that can legitimately run a long database migration
+# (doctor --fix). Real incident: doctor was force-killed at a fixed 20 min while it held OpenClaw's
+# offline-maintenance lock, leaving the migration half done; the gateway then had to redo it and
+# took another ~28 min. Past $softSec this keeps waiting (with a note every minute) instead of
+# killing it, up to $hardSec. With $StopOthers it also closes, every 15s, any other OpenClaw CLI/TUI
+# process that starts up -- an auto-relaunching agent seat grabbing the database is exactly what
+# stalled that migration in the first place. Writes progress lines to the output stream, so call
+# it on its own line (not `$x = ...`) and read the result from $script:PatientResult.
+function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$hardSec, [bool]$StopOthers) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "cmd.exe"
+    $psi.Arguments = "/c openclaw $argsLine"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    $p.Start() | Out-Null
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $start = Get-Date
+    $lastNote = $start
+    while (-not $p.WaitForExit(15000)) {
+        $el = ((Get-Date) - $start).TotalSeconds
+        if ($StopOthers) {
+            foreach ($s in @(Stop-OpenClawCliProcesses)) { Write-Output "  Closed OpenClaw $s -- it would block the database migration." }
+        }
+        if ($el -ge $hardSec) {
+            try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
+            $script:PatientResult = [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after $([int]($hardSec/60)) min (process tree killed)"; ExitCode = -1 }
+            return
+        }
+        if (((Get-Date) - $lastNote).TotalSeconds -ge 60) {
+            $lastNote = Get-Date
+            $msg = "  ...still running ($([int]($el/60)) min)"
+            if ($el -ge $softSec) { $msg += " -- longer than usual; OpenClaw is most likely still migrating its database, so this keeps waiting (up to $([int]($hardSec/60)) min) rather than interrupting it" }
+            Write-Output $msg
+        }
+    }
+    $out = $outTask.GetAwaiter().GetResult()
+    $err = $errTask.GetAwaiter().GetResult()
+    $script:PatientResult = [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = ($out + $err); ExitCode = $p.ExitCode }
+}
+
+# Polls for the gateway port. Up to $softSec it behaves like the old fixed 5-minute wait; past that
+# it keeps waiting as long as a gateway process is actually alive (it's almost always finishing an
+# offline database migration -- confirmed live: ~28 min after an interrupted doctor run) up to
+# $hardSec, and only gives up early if no gateway process exists at all. Result in $script:GatewayUp.
+function Wait-GatewayPort([int]$softSec, [int]$hardSec, [bool]$StopOthers) {
+    $start = Get-Date
+    $lastNote = $start
+    $script:GatewayUp = $false
+    while ($true) {
+        if (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue) { $script:GatewayUp = $true; return }
+        $el = ((Get-Date) - $start).TotalSeconds
+        if ($el -ge $hardSec) { return }
+        if ($StopOthers) {
+            foreach ($s in @(Stop-OpenClawCliProcesses)) { Write-Output "  Closed OpenClaw $s -- it would block the gateway's startup migration." }
+        }
+        if ($el -ge $softSec) {
+            if (-not (Test-GatewayProcessAlive)) { Write-Output "  No gateway process is running any more -- giving up."; return }
+            if (((Get-Date) - $lastNote).TotalSeconds -ge 60) {
+                $lastNote = Get-Date
+                Write-Output "  ...gateway process is running but not listening yet ($([int]($el/60)) min) -- most likely finishing a database migration; still waiting (up to $([int]($hardSec/60)) min)"
+            }
+            Start-Sleep -Seconds 10
+        } else {
+            Start-Sleep -Seconds 5
+            Write-Output "  ...still waiting ($([int]((Get-Date) - $start).TotalSeconds)s elapsed)"
+        }
+    }
+}
 '@
 
 # --- The actual upgrade script (runs in its own Runspace) ------------------------------------
@@ -1231,8 +1469,9 @@ function Resume-GatewayWatchdog {
 # a prior version of this file did) makes PowerShell parse `param` as a literal command instead,
 # silently leaving every parameter unbound (confirmed live: ran with $TaskName empty).
 $upgradeScriptText = @'
-param($Version, $TaskName, $BackupDir)
+param($Version, $TaskName, $BackupDir, $StopOthers)
 '@ + $invokeOpenClawCommandSrc + @'
+$StopOthers = [bool]$StopOthers
 
 function Out($m) { Write-Output $m }
 
@@ -1292,6 +1531,15 @@ while ((Get-Date) -lt $deadline) {
 Start-Sleep -Seconds 5
 Out "  proceeding."
 
+# Old-version CLI/TUI processes keep their native modules loaded (npm then can't replace them:
+# "EPERM ... fs-safe-native.node") and keep the database open for the migration below.
+if ($StopOthers) {
+    foreach ($s in @(Stop-OpenClawCliProcesses)) { Out "  Closed OpenClaw $s so the install and migration aren't blocked." }
+} else {
+    $others = @(Get-OpenClawCliProcesses)
+    if ($others.Count) { Out "  NOTE: $($others.Count) other OpenClaw process(es) still running ($(($others | ForEach-Object { "'$($_.Kind)' PID $($_.Id)" }) -join ', ')) -- they can stall the migration." }
+}
+
 Out "Installing openclaw@$Version (npm, this can take a minute or two)..."
 $npmOut = & npm install -g --allow-scripts=openclaw "openclaw@$Version" 2>&1
 $npmOut | ForEach-Object { Out "  $_" }
@@ -1314,7 +1562,8 @@ Out "Installed: $($newVersion.Trim())"
 # force-killing it at an earlier, too-short timeout) -- an unconditional Start-ScheduledTask
 # on a still-Disabled task just throws and leaves the gateway down with no clear reason why.
 Out "Running 'openclaw doctor --fix' to settle any pending migrations (this can take several minutes)..."
-$drFix = Invoke-OpenClawCommand "doctor --fix" 1200
+Invoke-OpenClawCommandPatient "doctor --fix" 1200 3600 $StopOthers
+$drFix = $script:PatientResult
 $drFix.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 if (-not $drFix.Success) {
     Out "  (doctor --fix reported exit $($drFix.ExitCode) -- see above; continuing to start the gateway anyway)"
@@ -1336,21 +1585,14 @@ try { Start-ScheduledTask -TaskName $TaskName }
 catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
 Out "Polling port 18789 (cold starts on this machine have taken several minutes)..."
 
-$deadline = (Get-Date).AddSeconds(300)
-$pollStart = Get-Date
-$up = $false
-while ((Get-Date) -lt $deadline) {
-    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-    if ($conn) { $up = $true; break }
-    Start-Sleep -Seconds 5
-    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
-}
+Wait-GatewayPort 300 2700 $StopOthers
+$up = $script:GatewayUp
 
 if ($up) {
     Out "Gateway is listening on 18789. Upgrade complete."
     Out "__RESULT__:OK"
 } else {
-    Out "Gateway did NOT come up within 5 minutes."
+    Out "Gateway did NOT come up (waited while a gateway process was alive, up to 45 minutes)."
     Out "Check: Get-Content `"$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log`" -Tail 20"
     Out "__RESULT__:TIMEOUT"
 }
@@ -1408,21 +1650,14 @@ $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 Out "Starting scheduled task '$TaskName'..."
 Start-ScheduledTask -TaskName $TaskName
 Out "Polling port 18789..."
-$deadline = (Get-Date).AddSeconds(300)
-$pollStart = Get-Date
-$up = $false
-while ((Get-Date) -lt $deadline) {
-    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-    if ($conn) { $up = $true; break }
-    Start-Sleep -Seconds 5
-    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
-}
+Wait-GatewayPort 300 2700 ([bool]$StopOthers)
+$up = $script:GatewayUp
 
 if ($r.Success -and $up) {
     Out "Plugin update complete, gateway back up."
     Out "__RESULT__:OK"
 } elseif ($r.Success) {
-    Out "Plugin update succeeded, but gateway did not come back up within 5 minutes -- see log."
+    Out "Plugin update succeeded, but gateway did not come back up (waited while a gateway process was alive) -- see log."
     Out "__RESULT__:TIMEOUT"
 } else {
     Out "Plugin update reported exit $($r.ExitCode) -- see log above. Gateway restart was still attempted."
@@ -1450,8 +1685,9 @@ if ($r.Success -and $up) {
 # update durations) AND the script now always checks/fixes the task + gateway state afterward,
 # regardless of whether doctor itself reported success -- never just trust the handoff happened.
 $doctorScriptText = @'
-param($TaskName)
+param($TaskName, $StopOthers)
 '@ + $invokeOpenClawCommandSrc + @'
+$StopOthers = [bool]$StopOthers
 
 function Out($m) { Write-Output $m }
 
@@ -1461,8 +1697,12 @@ Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn'
 
 try {
 
+if ($StopOthers) {
+    foreach ($s in @(Stop-OpenClawCliProcesses)) { Out "Closed OpenClaw $s so it can't block doctor's migration." }
+}
 Out "Running 'openclaw doctor --fix' (this can take several minutes)..."
-$r = Invoke-OpenClawCommand "doctor --fix" 1200
+Invoke-OpenClawCommandPatient "doctor --fix" 1200 3600 $StopOthers
+$r = $script:PatientResult
 $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 
 Out "Checking the Scheduled Task wasn't left disabled..."
@@ -1485,15 +1725,8 @@ if (-not $conn) {
 }
 
 Out "Polling port 18789..."
-$deadline = (Get-Date).AddSeconds(300)
-$pollStart = Get-Date
-$up = $false
-while ((Get-Date) -lt $deadline) {
-    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-    if ($conn) { $up = $true; break }
-    Start-Sleep -Seconds 5
-    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
-}
+Wait-GatewayPort 300 2700 ([bool]$StopOthers)
+$up = $script:GatewayUp
 
 if ($r.Success -and $up) {
     Out "Doctor complete, gateway confirmed up."
@@ -1538,21 +1771,14 @@ $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 # the real port state afterward rather than trusting its own exit code alone.
 
 Out "Polling port 18789..."
-$deadline = (Get-Date).AddSeconds(300)
-$pollStart = Get-Date
-$up = $false
-while ((Get-Date) -lt $deadline) {
-    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-    if ($conn) { $up = $true; break }
-    Start-Sleep -Seconds 5
-    Out "  ...still waiting ($([int]((Get-Date) - $pollStart).TotalSeconds)s elapsed)"
-}
+Wait-GatewayPort 300 1800 $false
+$up = $script:GatewayUp
 
 if ($up) {
     Out "Gateway restarted and confirmed up."
     Out "__RESULT__:OK"
 } else {
-    Out "Gateway did not come back up within 5 minutes -- see log above."
+    Out "Gateway did not come back up (waited while a gateway process was alive) -- see log above."
     Out "__RESULT__:FAIL"
 }
 
@@ -1632,15 +1858,42 @@ function Enable-ActionButtons {
     $btnToggleWatchdog.Enabled = $true
 }
 
+# Asked before any job that runs a database migration (upgrade, rollback, doctor). Returns $true
+# (close them, and keep closing any that restart during the run), $false (leave them), or $null
+# (user cancelled). Returns $false straight away when nothing else is running.
+function Confirm-OtherOpenClawProcesses([string]$Action) {
+    $others = @()
+    try { $others = @(Get-OpenClawCliProcesses) } catch { Log "PROCESS CHECK ERROR: $($_.Exception.Message)" }
+    if ($others.Count -eq 0) { return $false }
+    Log "Other OpenClaw processes before ${Action}: $(($others | ForEach-Object { "$($_.Kind)/$($_.Id)" }) -join ', ')"
+    $lines = $others | Group-Object Kind | ForEach-Object {
+        $first = ($_.Group | Sort-Object Started | Select-Object -First 1).Started
+        $when = if ($first) { ", running since $($first.ToString('h:mm tt'))" } else { "" }
+        "    openclaw $($_.Name)  (PID $(($_.Group.Id) -join ', ')$when)"
+    }
+    $msg = "Other OpenClaw programs are running right now:`n`n$($lines -join "`n")`n`n" +
+           "They keep OpenClaw's database open with the version they started with, which can stall the database migration during ${Action}. " +
+           "This is what made a past upgrade hang for over an hour. An agent seat may relaunch its TUI on its own; choosing Yes keeps closing it until the run finishes.`n`n" +
+           "Yes  =  close them now and keep them closed during the run`n" +
+           "No   =  leave them running and continue anyway`n" +
+           "Cancel  =  don't start"
+    $answer = [System.Windows.Forms.MessageBox]::Show($msg, "Close other OpenClaw programs?", "YesNoCancel", "Warning")
+    if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { return $true }
+    if ($answer -eq [System.Windows.Forms.DialogResult]::No) { return $false }
+    return $null
+}
+
 $btnUpgrade.Add_Click({
   try {
+    $stopOthers = Confirm-OtherOpenClawProcesses "the upgrade"
+    if ($null -eq $stopOthers) { return }
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Upgrading..."
     $script:jobKind = "upgrade"
     Write-RunMarker "==== Upgrade Now started (target: $Version) ===="
-    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Version, $TaskName, $backupDir)
+    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Version, $TaskName, $backupDir, $stopOthers)
     $timer.Start()
   } catch {
     Log "UPGRADE CLICK ERROR: $($_.Exception.Message)"
@@ -1668,13 +1921,15 @@ $btnUpdatePlugins.Add_Click({
 
 $btnRunDoctor.Add_Click({
   try {
+    $stopOthers = Confirm-OtherOpenClawProcesses "doctor --fix"
+    if ($null -eq $stopOthers) { return }
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Running doctor..."
     $script:jobKind = "doctor"
     Write-RunMarker "==== Run Doctor started ===="
-    $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @($TaskName)
+    $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @($TaskName, $stopOthers)
     $timer.Start()
   } catch {
     Log "DOCTOR CLICK ERROR: $($_.Exception.Message)"
@@ -1801,13 +2056,15 @@ $btnRollback.Add_Click({
         "Install openclaw@$target over the current version?`n`nThis runs the same backup + stop + install + doctor --fix + restart sequence as Upgrade Now, just targeting $target instead of latest.",
         "Confirm Rollback", "YesNo", "Warning")
     if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $stopOthers = Confirm-OtherOpenClawProcesses "the rollback"
+    if ($null -eq $stopOthers) { return }
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Rolling back to $target..."
     $script:jobKind = "rollback"
     Write-RunMarker "==== Rollback to $target started ===="
-    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($target, $TaskName, $backupDir)
+    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($target, $TaskName, $backupDir, $stopOthers)
     $timer.Start()
   } catch {
     Log "ROLLBACK CLICK ERROR: $($_.Exception.Message)"
@@ -1852,8 +2109,14 @@ $portalTimer = New-Object System.Windows.Forms.Timer
 $portalTimer.Interval = 300
 $portalTimer.Add_Tick({
   try {
-    if (-not $script:portalRun -or -not $script:portalRun.Async.IsCompleted) { return }
+    if (-not $script:portalRun) { return }
+    if (-not $script:portalRun.Async.IsCompleted) {
+        $secs = [int]((Get-Date) - $script:portalStarted).TotalSeconds
+        $lblStatus.Text = "Opening portal... ${secs}s (OpenClaw often takes about 20s)"
+        return
+    }
     $portalTimer.Stop()
+    if (-not $script:bgRun) { $progress.MarqueeAnimationSpeed = 0 }
     $result = ""
     try { $script:portalRun.PS.EndInvoke($script:portalRun.Async) | Out-Null } catch {}
     foreach ($o in $script:portalRun.Output) { if ("$o" -like "__PORTAL__:*") { $result = "$o" } }
@@ -1876,6 +2139,8 @@ $portalTimer.Add_Tick({
     $lblStatus.Text = "Could not open portal -- see log."
     $lblStatus.ForeColor = [System.Drawing.Color]::Red
     $script:portalRun = $null
+    $portalTimer.Stop()
+    if (-not $script:bgRun) { $progress.MarqueeAnimationSpeed = 0 }
   }
   if (-not $script:bgRun) { $btnOpenPortal.Enabled = $true }
 })
@@ -1884,8 +2149,10 @@ $btnOpenPortal.Add_Click({
   try {
     if ($script:portalRun) { return }
     $btnOpenPortal.Enabled = $false
-    $lblStatus.Text = "Opening portal (this can take a few seconds)..."
+    $lblStatus.Text = "Opening portal..."
     $lblStatus.ForeColor = [System.Drawing.Color]::Black
+    $progress.MarqueeAnimationSpeed = 30
+    $script:portalStarted = Get-Date
     $script:portalRun = Start-BackgroundScript -ScriptText $portalScriptText -ArgumentList @()
     $portalTimer.Start()
   } catch {
@@ -1972,6 +2239,8 @@ $timer.Add_Tick({
         Update-GatewayStatus
         Update-BackupStats
         Update-WatchdogButton
+        if ($script:jobKind -in "upgrade", "rollback") { Start-VersionCheck }
+        Show-JobFinishedNotice $verb $lblStatus.Text ($lblStatus.ForeColor -eq [System.Drawing.Color]::Green)
     }
   } catch {
     Log "TIMER TICK ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"

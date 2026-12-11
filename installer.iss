@@ -4,7 +4,7 @@
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
 #define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.5.2"
+#define MyAppVersion "1.5.3"
 #define MyAppPublisher "Cobra11Murderer"
 #define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
 

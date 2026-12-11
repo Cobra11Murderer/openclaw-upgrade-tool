@@ -98,7 +98,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.5.2"
+$toolVersion = "1.5.3"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -849,10 +849,15 @@ function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
+    $started = Get-Date
     $p.Start() | Out-Null
+    # Only for openclaw commands (the cleanup enumerates every process, ~0.3s): clean up whatever
+    # the command left behind -- see Stop-ProcessTreeSince.
+    $cleanup = ($commandLine -match 'openclaw') -and [bool](Get-Command Stop-ProcessTreeSince -ErrorAction SilentlyContinue)
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
+        if ($cleanup) { $null = Stop-ProcessTreeSince $p.Id $started }
         # THE REAL BUG, confirmed live from repeated multi-minute-to-80-minute hangs with no
         # exception ever logged: -Wait here blocks until taskkill ITSELF finishes, and Windows
         # can take a very long time to actually tear down a process stuck in a kernel-level I/O
@@ -862,6 +867,7 @@ function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
         try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
         return "(timed out after ${timeoutSec}s)"
     }
+    if ($cleanup) { $null = Stop-ProcessTreeSince $p.Id $started }
     return $outTask.GetAwaiter().GetResult()
 }
 
@@ -1104,7 +1110,8 @@ $statusTimer.Start()
 # Version checks run off the UI thread: done inline they froze the freshly opened window for
 # ~3s on every launch (openclaw --version plus npm view, back to back). Both commands start at
 # once here, so the wait is the slower of the two rather than their sum.
-$versionScriptText = @'
+$versionScriptText = $openClawProcSrc + @'
+
 function Start-Cmd([string]$cmdLine) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
@@ -1115,15 +1122,18 @@ function Start-Cmd([string]$cmdLine) {
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
+    $started = Get-Date
     $p.Start() | Out-Null
-    [PSCustomObject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+    [PSCustomObject]@{ P = $p; Started = $started; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
 }
 function Finish-Cmd($c, [datetime]$deadline) {
     $ms = [int][Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
     if (-not $c.P.WaitForExit($ms)) {
+        $null = Stop-ProcessTreeSince $c.P.Id $c.Started
         try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$c.P.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
         return ""
     }
+    $null = Stop-ProcessTreeSince $c.P.Id $c.Started
     return $c.Out.GetAwaiter().GetResult().Trim()
 }
 $deadline = (Get-Date).AddSeconds(20)
@@ -1327,6 +1337,41 @@ function Stop-OpenClawCliProcesses {
         try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "'$($p.Kind)' (PID $($p.Id))" } catch {}
     }
 }
+# Kills whatever an `openclaw ...` command left behind. Waiting for the cmd.exe wrapper to exit is
+# not enough: real incident, Open Portal's `openclaw dashboard` exited, but its node child kept
+# running OpenClaw locally ("agent-embedded", because the gateway had just died) and held the state
+# lock, so no gateway could start. Orphans still carry their dead parent's PID, so this walks down
+# from $RootId; anything created before $Since is skipped as an unrelated process that reused a PID.
+# A gateway process (and anything under it) is never touched -- `gateway restart` or doctor may
+# legitimately start the real gateway. Returns how many processes it stopped.
+function Stop-ProcessTreeSince([int]$RootId, [datetime]$Since) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $kids = @{}
+    foreach ($p in $all) {
+        $pp = [int]$p.ParentProcessId
+        if (-not $kids.ContainsKey($pp)) { $kids[$pp] = New-Object System.Collections.ArrayList }
+        [void]$kids[$pp].Add($p)
+    }
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($RootId)
+    $seen = @{}
+    $stopped = 0
+    while ($queue.Count) {
+        $id = [int]$queue.Dequeue()
+        if ($seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        if (-not $kids.ContainsKey($id)) { continue }
+        foreach ($c in $kids[$id]) {
+            if ([int]$c.ProcessId -eq $id) { continue }
+            if ($c.CreationDate -and $c.CreationDate -lt $Since.AddSeconds(-2)) { continue }
+            if ("$($c.CommandLine)" -match 'index\.js"?\s+gateway') { continue }
+            $queue.Enqueue([int]$c.ProcessId)
+            try { Stop-Process -Id $c.ProcessId -Force -ErrorAction Stop; $stopped++ } catch {}
+        }
+    }
+    try { Stop-Process -Id $RootId -Force -ErrorAction Stop } catch {}
+    $stopped
+}
 function Test-GatewayProcessAlive {
     [bool](Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
         Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' })
@@ -1350,10 +1395,12 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
+    $started = Get-Date
     $p.Start() | Out-Null
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
+        $null = Stop-ProcessTreeSince $p.Id $started
         # Fire-and-forget, not -Wait: waiting for taskkill itself to finish can reintroduce an
         # unbounded block if the target is stuck in a kernel-level I/O wait -- see Invoke-Silent
         # above for the live incident that found this (there it froze the GUI; here it would
@@ -1361,6 +1408,8 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
         try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
         return [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after ${timeoutSec}s (process tree killed)"; ExitCode = -1 }
     }
+    # Before reading output: a leftover child still holding stdout would block ReadToEnd forever.
+    $null = Stop-ProcessTreeSince $p.Id $started
     $out = $outTask.GetAwaiter().GetResult()
     $err = $errTask.GetAwaiter().GetResult()
     return [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = ($out + $err); ExitCode = $p.ExitCode }
@@ -1406,10 +1455,10 @@ function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$h
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
+    $start = Get-Date
     $p.Start() | Out-Null
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
-    $start = Get-Date
     $lastNote = $start
     while (-not $p.WaitForExit(15000)) {
         $el = ((Get-Date) - $start).TotalSeconds
@@ -1417,6 +1466,7 @@ function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$h
             foreach ($s in @(Stop-OpenClawCliProcesses)) { Write-Output "  Closed OpenClaw $s -- it would block the database migration." }
         }
         if ($el -ge $hardSec) {
+            $null = Stop-ProcessTreeSince $p.Id $start
             try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
             $script:PatientResult = [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after $([int]($hardSec/60)) min (process tree killed)"; ExitCode = -1 }
             return
@@ -1428,6 +1478,7 @@ function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$h
             Write-Output $msg
         }
     }
+    $null = Stop-ProcessTreeSince $p.Id $start
     $out = $outTask.GetAwaiter().GetResult()
     $err = $errTask.GetAwaiter().GetResult()
     $script:PatientResult = [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = ($out + $err); ExitCode = $p.ExitCode }
@@ -2077,7 +2128,8 @@ $btnRollback.Add_Click({
 # the window when it ran inline. Has its own timer rather than the shared job timer because that
 # one echoes every output line into the on-screen log, and this output carries a live auth token
 # -- the runspace emits only the final browserUrl (or a failure marker), never the raw response.
-$portalScriptText = @'
+$portalScriptText = $openClawProcSrc + @'
+
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = "cmd.exe"
 $psi.Arguments = "/c openclaw dashboard --no-open --json"
@@ -2087,14 +2139,17 @@ $psi.RedirectStandardError = $true
 $psi.CreateNoWindow = $true
 $p = New-Object System.Diagnostics.Process
 $p.StartInfo = $psi
+$started = Get-Date
 $p.Start() | Out-Null
 $outTask = $p.StandardOutput.ReadToEndAsync()
 $errTask = $p.StandardError.ReadToEndAsync()
 if (-not $p.WaitForExit(60000)) {
+    $null = Stop-ProcessTreeSince $p.Id $started
     try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
     "__PORTAL__:TIMEOUT"
     return
 }
+$null = Stop-ProcessTreeSince $p.Id $started
 $info = $null
 foreach ($line in ($outTask.GetAwaiter().GetResult() -split "`r?`n")) {
     if ($line.TrimStart().StartsWith("{")) {
@@ -2148,6 +2203,14 @@ $portalTimer.Add_Tick({
 $btnOpenPortal.Add_Click({
   try {
     if ($script:portalRun) { return }
+    # With no gateway to talk to, `openclaw dashboard` runs OpenClaw locally and takes its state
+    # lock, which then keeps the gateway from starting (real incident) -- so don't run it at all.
+    if (-not (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)) {
+        $lblStatus.Text = "Gateway isn't running -- start it with Restart Gateway, then try again."
+        $lblStatus.ForeColor = [System.Drawing.Color]::DarkOrange
+        Log "Open Portal skipped: nothing listening on 18789"
+        return
+    }
     $btnOpenPortal.Enabled = $false
     $lblStatus.Text = "Opening portal..."
     $lblStatus.ForeColor = [System.Drawing.Color]::Black

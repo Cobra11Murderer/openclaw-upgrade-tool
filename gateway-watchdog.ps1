@@ -13,9 +13,18 @@ Behavior:
   minutes), at most once per $restartCooldownMin to avoid restart-storming a gateway that
   is itself just slow to come up.
 - Sends a "back up" toast when it recovers from a down state.
+- On the first failed probe of an outage, saves a snapshot to logs\gateway-down\<time>\: the
+  tail of OpenClaw's own log, who holds the gateway state lock, OpenClaw processes, the gateway
+  task's state, and recent Windows errors. Two gateway deaths on 2026-12-11 left no trace of
+  why; this keeps the evidence. The upgrade tool also calls this with -SnapshotOnly when it sees
+  the gateway go down, or before it stops a lock holder.
+- Each DOWN line also says who holds the gateway state lock -- an OpenClaw command running
+  locally while the gateway is down keeps any new gateway from starting.
+- Twice a day while the gateway is up, checks npm for a newer OpenClaw and notifies once per
+  new version.
 
-Toast notifications use the BurntToast module if it's installed; if not, this just logs
-instead -- BurntToast is optional, not required, so a fresh install still works without it.
+Toast notifications use the BurntToast module if it's installed, otherwise Windows' own toast
+API through Windows PowerShell (always present), so they work on a fresh install too.
 
 State persisted in watchdog-state.json next to this script, so this stays correct across
 separate task runs.
@@ -23,10 +32,127 @@ separate task runs.
 
 param(
     [string]$GatewayTaskName = "OpenClaw Gateway",
-    [int]$Port = 18789
+    [int]$Port = 18789,
+    # Just save a gateway-down snapshot and exit (used by the upgrade tool). Without -Force, a
+    # snapshot is skipped when another was taken in the last 10 minutes (same outage).
+    [switch]$SnapshotOnly,
+    [string]$Reason = "requested",
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+
+$logDir   = "$env:USERPROFILE\.openclaw\logs"
+$snapRoot = "$logDir\gateway-down"
+$lockPath = "$env:USERPROFILE\.openclaw\tmp\openclaw\gateway.state.lock"
+$snapKeep = 30
+
+# One line on who holds OpenClaw's gateway state lock. Same idea as Get-GatewayLockHolder in
+# upgrade-gui.ps1 (kept separate: this script must run on its own from Task Scheduler).
+function Get-LockHolderText {
+    if (-not (Test-Path -LiteralPath $lockPath)) { return "no lock file" }
+    try {
+        $fs = [System.IO.File]::Open($lockPath, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        $lock = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
+    } catch { return "lock file unreadable: $($_.Exception.Message)" }
+    $lockPid = [int]$lock.pid
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$lockPid" -ErrorAction SilentlyContinue
+    if (-not $p) { return "role=$($lock.role) PID $lockPid (not running -- stale)" }
+    $cmd = "$($p.CommandLine)"
+    $kind = if ($cmd -match 'index\.js"?\s+gateway') { 'gateway' } elseif ($cmd -match 'openclaw\.mjs"?\s+([\w-]+)') { $Matches[1] } else { $null }
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$p.ParentProcessId)" -ErrorAction SilentlyContinue
+    if (-not $kind -and $parent -and "$($parent.CommandLine)" -match 'openclaw\.mjs"?\s+([\w-]+)') { $kind = $Matches[1] }
+    $by = if ($parent) { ", parent $($parent.Name) PID $($parent.ProcessId)" } else { "" }
+    "role=$($lock.role) PID $lockPid ($(if ($kind) { "openclaw $kind" } else { $p.Name }), started $($p.CreationDate)$by)"
+}
+
+function Test-GatewayPortOpen {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { $a = $c.BeginConnect('127.0.0.1', $Port, $null, $null); ($a.AsyncWaitHandle.WaitOne(1000) -and $c.Connected) }
+    catch { $false } finally { $c.Close() }
+}
+
+# Returns the snapshot folder, or $null if skipped. Every section is best-effort: a snapshot that
+# half-fails still beats none.
+function New-GatewaySnapshot([string]$Why, [bool]$Always) {
+    New-Item -ItemType Directory -Force -Path $snapRoot | Out-Null
+    $newest = Get-ChildItem $snapRoot -Directory -ErrorAction SilentlyContinue | Sort-Object CreationTime -Descending | Select-Object -First 1
+    if (-not $Always -and $newest -and ((Get-Date) - $newest.CreationTime).TotalMinutes -lt 10) { return $null }
+    $dir = Join-Path $snapRoot (Get-Date -Format 'yyyy-MM-dd_HHmmss')
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $s = New-Object System.Collections.Generic.List[string]
+    $s.Add("Gateway-down snapshot  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $s.Add("Reason: $Why")
+    $s.Add("Port $Port listening now: $(Test-GatewayPortOpen)")
+    $s.Add("")
+    $s.Add("== Gateway state lock ==")
+    try { $s.Add((Get-LockHolderText)) } catch { $s.Add("error: $($_.Exception.Message)") }
+    try {
+        if (Test-Path -LiteralPath $lockPath) {
+            $raw = [System.IO.File]::ReadAllText($lockPath)
+            $s.Add($raw.Substring(0, $raw.LastIndexOf('}') + 1))
+        }
+    } catch {}
+    $s.Add("")
+    $s.Add("== Scheduled tasks ==")
+    foreach ($tn in @($GatewayTaskName, 'OpenClaw Gateway Watchdog')) {
+        try {
+            $t = Get-ScheduledTask -TaskName $tn -ErrorAction Stop
+            $i = $t | Get-ScheduledTaskInfo
+            $s.Add(("{0}: {1}, last run {2}, last result 0x{3:X}" -f $tn, $t.State, $i.LastRunTime, $i.LastTaskResult))
+        } catch { $s.Add("${tn}: $($_.Exception.Message)") }
+    }
+    $s.Add("")
+    $s.Add("== OpenClaw processes ==")
+    try {
+        $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            $_.Name -eq 'node.exe' -and ("$($_.CommandLine)" -match 'openclaw' -or -not $_.CommandLine) })
+        if (-not $procs.Count) { $s.Add("(none)") }
+        foreach ($p in $procs) {
+            $cl = "$($p.CommandLine)"
+            if ($cl.Length -gt 400) { $cl = $cl.Substring(0, 400) + '...' }
+            if (-not $cl) { $cl = '(command line not readable -- elevated process?)' }
+            $s.Add(("PID {0}  parent {1}  started {2}  {3:N0} MB  {4}" -f $p.ProcessId, $p.ParentProcessId, $p.CreationDate, ($p.WorkingSetSize / 1MB), $cl))
+        }
+    } catch { $s.Add("error: $($_.Exception.Message)") }
+    $s.Add("")
+    $s.Add("== Machine ==")
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $s.Add(("Free RAM {0:N1} of {1:N1} GB; last boot {2}" -f ($os.FreePhysicalMemory / 1MB), ($os.TotalVisibleMemorySize / 1MB), $os.LastBootUpTime))
+    } catch {}
+    $s.Add("")
+    $s.Add("== Newest OpenClaw stability bundles ==")
+    Get-ChildItem "$logDir\stability" -Filter *.json -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
+        Select-Object -First 3 | ForEach-Object { $s.Add("$($_.LastWriteTime)  $($_.Name)") }
+    $s.Add("")
+    $s.Add("== Windows errors, last 30 minutes ==")
+    try {
+        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application', 'System'; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 15 -ErrorAction Stop)
+        foreach ($e in $ev) {
+            $m = ("$($e.Message)" -split "`r?`n")[0]
+            $s.Add(("{0}  {1}/{2} id {3}: {4}" -f $e.TimeCreated, $e.LogName, $e.ProviderName, $e.Id, $m))
+        }
+    } catch { $s.Add("(none)") }
+    $s | Set-Content -Path (Join-Path $dir 'summary.txt') -Encoding utf8
+    # OpenClaw's own log, newest file (it rolls daily) -- the tail covers the last few minutes
+    # before the probe that noticed the outage.
+    try {
+        $ocLog = Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction Stop |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($ocLog) { Get-Content $ocLog.FullName -Tail 600 | Set-Content -Path (Join-Path $dir 'openclaw-log-tail.txt') -Encoding utf8 }
+    } catch {}
+    try { Get-Content "$logDir\gateway-restart.log" -Tail 40 -ErrorAction Stop | Set-Content -Path (Join-Path $dir 'gateway-restart-tail.txt') -Encoding utf8 } catch {}
+    Get-ChildItem $snapRoot -Directory -ErrorAction SilentlyContinue | Sort-Object CreationTime -Descending |
+        Select-Object -Skip $snapKeep | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $dir
+}
+
+if ($SnapshotOnly) {
+    try { New-Item -ItemType Directory -Force -Path $logDir | Out-Null; $null = New-GatewaySnapshot $Reason ([bool]$Force) } catch {}
+    exit 0
+}
 
 # Prevent two watchdog runs (e.g. the 5-min repeater and a near-simultaneous manual/logon
 # trigger) from racing on watchdog-state.json -- each run finishes in seconds, so
@@ -42,7 +168,6 @@ try {
 
 $gatewayUrl   = "http://127.0.0.1:$Port/"
 $stateFile    = "$PSScriptRoot\watchdog-state.json"
-$logDir       = "$env:USERPROFILE\.openclaw\logs"
 $logFile      = "$logDir\watchdog-$(Get-Date -Format 'yyyy-MM').log"
 $alertAfterMin   = 5
 $restartAfterMin = 8
@@ -58,12 +183,32 @@ function Send-Toast($title, $text) {
         if (Get-Module -ListAvailable -Name BurntToast) {
             Import-Module BurntToast -ErrorAction Stop
             New-BurntToastNotification -Text $title, $text
-        } else {
-            Write-Log "toast skipped (BurntToast not installed): $title - $text"
+            return
         }
+        # Windows' own toast API. Its WinRT types only load in Windows PowerShell 5.1, and this
+        # script may be running under pwsh 7, so always hand it to powershell.exe. Shown under
+        # Windows PowerShell's name, the one app ID that's registered on every machine.
+        $esc = { param($t) [System.Security.SecurityElement]::Escape("$t") }
+        $xml = "<toast><visual><binding template='ToastGeneric'><text>$(& $esc $title)</text><text>$(& $esc $text)</text></binding></visual></toast>"
+        $code = @"
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+`$x = New-Object Windows.Data.Xml.Dom.XmlDocument
+`$x.LoadXml('$($xml -replace "'", "''")')
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new(`$x))
+"@
+        $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($code))
+        $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $enc -WindowStyle Hidden -PassThru
+        if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch {} }
+        Write-Log "toast: $title - $text"
     } catch {
         Write-Log "toast failed: $_"
     }
+}
+
+# New state fields are added on the fly, so a watchdog-state.json from an older version still loads.
+function Set-StateValue($name, $value) {
+    $state | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
 }
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -100,14 +245,44 @@ if ($up) {
     $state.downSince = $null
     $state.lastRestartAttempt = $null
     $state.lastAlertSent = $null
+
+    # New OpenClaw release check, at most every 12 hours, only while the gateway is healthy.
+    $lastCheck = $null
+    if ($state.PSObject.Properties['lastVersionCheck'] -and $state.lastVersionCheck) { try { $lastCheck = [datetime]$state.lastVersionCheck } catch {} }
+    if (-not $lastCheck -or ($now - $lastCheck).TotalHours -ge 12) {
+        Set-StateValue 'lastVersionCheck' $now.ToString('o')
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $latest = "$((Invoke-RestMethod -Uri 'https://registry.npmjs.org/openclaw/latest' -TimeoutSec 15).version)"
+            $pkg = "$env:APPDATA\npm\node_modules\openclaw\package.json"
+            $installed = if (Test-Path $pkg) { "$((Get-Content $pkg -Raw | ConvertFrom-Json).version)" } else { $null }
+            $notified = if ($state.PSObject.Properties['lastNotifiedVersion']) { $state.lastNotifiedVersion } else { $null }
+            if ($latest -and $installed -and $latest -ne $installed -and $latest -ne $notified -and
+                ([version]($latest -replace '[^\d.].*$', '')) -gt ([version]($installed -replace '[^\d.].*$', ''))) {
+                Write-Log "UPDATE: OpenClaw $latest is available (installed: $installed)."
+                Send-Toast 'OpenClaw update available' "Version $latest is out (you have $installed). Open OpenClaw Upgrade to see what's new and install it."
+                Set-StateValue 'lastNotifiedVersion' $latest
+            }
+        } catch {
+            Write-Log "version check failed: $($_.Exception.Message)"
+        }
+    }
 } else {
-    if ($state.lastKnownUp -ne $false -or -not $state.downSince) {
+    $firstFailure = ($state.lastKnownUp -ne $false -or -not $state.downSince)
+    if ($firstFailure) {
         $state.downSince = $now.ToString('o')
     }
     $downSince = [datetime]$state.downSince
     $downMin = ($now - $downSince).TotalMinutes
 
-    Write-Log ("DOWN: gateway unreachable at {0}, down for {1:N1} min." -f $gatewayUrl, $downMin)
+    $holder = try { Get-LockHolderText } catch { "unknown: $($_.Exception.Message)" }
+    Write-Log ("DOWN: gateway unreachable at {0}, down for {1:N1} min. Lock: {2}" -f $gatewayUrl, $downMin, $holder)
+    if ($firstFailure) {
+        try {
+            $snap = New-GatewaySnapshot 'first failed probe of this outage (watchdog)' $false
+            if ($snap) { Write-Log "snapshot saved: $snap" }
+        } catch { Write-Log "snapshot failed: $($_.Exception.Message)" }
+    }
 
     if ($downMin -ge $alertAfterMin -and -not $state.lastAlertSent) {
         Write-Log "Sending down-alert toast."

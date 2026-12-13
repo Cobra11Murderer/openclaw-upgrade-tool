@@ -98,7 +98,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.5.3"
+$toolVersion = "1.6.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -206,6 +206,24 @@ $btnToggleWatchdog.Enabled = $false
 $form.Controls.Add($btnToggleWatchdog)
 $toolTip.SetToolTip($btnToggleWatchdog, "Manually enable or disable the external auto-restart watchdog. Every action below pauses and resumes it automatically -- this is for leaving it off on purpose.")
 
+# Lock-holder row: hidden while the gateway is up. While it's down, says what (if anything) holds
+# OpenClaw's gateway state lock -- the thing that kept the gateway from starting twice on
+# 2026-12-11 -- and offers to stop it. Shown by sliding everything below it down (Set-LockRow).
+$lblLockHolder = New-Object System.Windows.Forms.Label
+$lblLockHolder.Location = New-Object System.Drawing.Point(15, 58)
+$lblLockHolder.Size = New-Object System.Drawing.Size(365, 32)
+$lblLockHolder.AutoEllipsis = $true
+$lblLockHolder.Visible = $false
+$form.Controls.Add($lblLockHolder)
+
+$btnStopLockHolder = New-Object System.Windows.Forms.Button
+$btnStopLockHolder.Location = New-Object System.Drawing.Point(385, 61)
+$btnStopLockHolder.Size = New-Object System.Drawing.Size(150, 24)
+$btnStopLockHolder.Text = "&Stop it, start gateway"
+$btnStopLockHolder.Visible = $false
+$form.Controls.Add($btnStopLockHolder)
+$toolTip.SetToolTip($btnStopLockHolder, "Stop the program holding OpenClaw's gateway lock, then start the gateway. Asks first.")
+
 $lblCurrent = New-Object System.Windows.Forms.Label
 $lblCurrent.Location = New-Object System.Drawing.Point(15, 64)
 $lblCurrent.Size = New-Object System.Drawing.Size(520, 20)
@@ -275,7 +293,7 @@ $btnViewCrashes.Location = New-Object System.Drawing.Point(185, 178)
 $btnViewCrashes.Size = New-Object System.Drawing.Size(160, 28)
 $btnViewCrashes.Text = "Recent &Crashes"
 $form.Controls.Add($btnViewCrashes)
-$toolTip.SetToolTip($btnViewCrashes, "Browse ~\.openclaw\logs\stability\*.json crash bundles -- error and slowest startup phases for each one.")
+$toolTip.SetToolTip($btnViewCrashes, "Browse OpenClaw's crash bundles (~\.openclaw\logs\stability) and the gateway-down snapshots the watchdog and this tool save (~\.openclaw\logs\gateway-down).")
 
 $btnRestartGateway = New-Object System.Windows.Forms.Button
 $btnRestartGateway.Location = New-Object System.Drawing.Point(355, 178)
@@ -315,7 +333,7 @@ $toolTip.SetToolTip($btnClearCache, "npm cache clean --force, plus known-safe Op
 # "loud" buttons.
 foreach ($b in @($btnRefreshGateway, $btnToggleWatchdog, $btnClearBackups, $btnUpdatePlugins,
                  $btnRunDoctor, $btnViewLog, $btnViewCrashes, $btnRestartGateway, $btnRollback,
-                 $btnOpenPortal, $btnClearCache)) {
+                 $btnOpenPortal, $btnClearCache, $btnStopLockHolder)) {
     Set-FlatButtonStyle $b
 }
 Set-FlatButtonStyle $btnUpgrade -Primary $true
@@ -672,7 +690,7 @@ $btnViewLog.Add_Click({
 # files, by hand, for every gateway outage diagnosed this session and the many before it.
 function Show-CrashViewer {
     $crashForm = New-Object System.Windows.Forms.Form
-    $crashForm.Text = "OpenClaw Recent Crashes"
+    $crashForm.Text = "OpenClaw Recent Crashes and Outages"
     $crashForm.Size = New-Object System.Drawing.Size(820, 520)
     $crashForm.StartPosition = "CenterScreen"
     $crashForm.Font = New-Object System.Drawing.Font("Segoe UI", 9)
@@ -705,6 +723,12 @@ function Show-CrashViewer {
     $btnCopyDetail.Text = "Copy Details"
     $split.Panel2.Controls.Add($btnCopyDetail)
 
+    $btnOpenItem = New-Object System.Windows.Forms.Button
+    $btnOpenItem.Dock = "Bottom"
+    $btnOpenItem.Height = 28
+    $btnOpenItem.Text = "Open in Explorer"
+    $split.Panel2.Controls.Add($btnOpenItem)
+
     $detailBox = New-Object System.Windows.Forms.TextBox
     $detailBox.Multiline = $true
     $detailBox.ScrollBars = "Vertical"
@@ -714,6 +738,9 @@ function Show-CrashViewer {
     $detailBox.ForeColor = [System.Drawing.Color]::LightGray
     $detailBox.Font = New-Object System.Drawing.Font("Consolas", 9)
     $split.Panel2.Controls.Add($detailBox)
+    # Fill-docked controls must be docked last (front of the z-order), or they cover the
+    # bottom-docked buttons -- Copy Details was never visible before this.
+    $detailBox.BringToFront()
 
     $btnCopyDetail.Add_Click({
         try {
@@ -724,35 +751,69 @@ function Show-CrashViewer {
     }.GetNewClosure())
 
     $stabilityDir = "$env:USERPROFILE\.openclaw\logs\stability"
+    $snapshotDir = "$env:USERPROFILE\.openclaw\logs\gateway-down"
     # Parallel list, indexed the same as $listBox.Items -- simpler and collision-proof vs.
     # keying a hashtable by the display label, which isn't guaranteed unique to the minute.
+    # Holds a crash bundle's .json path or a gateway-down snapshot's folder path.
     $filePaths = New-Object 'System.Collections.Generic.List[string]'
 
     $loadList = {
         $listBox.Items.Clear()
         $filePaths.Clear()
         $detailBox.Text = ""
-        if (-not (Test-Path $stabilityDir)) {
-            $detailBox.Text = "No stability folder found at:`r`n$stabilityDir`r`n`r`nThat's a good sign -- it means no crash has ever been logged."
-            return
-        }
-        $files = Get-ChildItem $stabilityDir -Filter "*.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
-        if (-not $files -or $files.Count -eq 0) {
-            $detailBox.Text = "No crash bundles found in:`r`n$stabilityDir`r`n`r`nThat's a good sign."
-            return
-        }
-        foreach ($f in $files) {
+        $entries = New-Object System.Collections.ArrayList
+        foreach ($f in @(Get-ChildItem $stabilityDir -Filter "*.json" -ErrorAction SilentlyContinue)) {
             $reason = ($f.Name -replace '^openclaw-stability-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-', '') -replace '\.json$', ''
-            [void]$listBox.Items.Add("$($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))  $reason")
-            $filePaths.Add($f.FullName)
+            [void]$entries.Add([PSCustomObject]@{ Time = $f.LastWriteTime; Label = "crash  $reason"; Path = $f.FullName })
         }
-        $detailBox.Text = "$($files.Count) crash bundle(s) found. Select one on the left for details."
+        foreach ($d in @(Get-ChildItem $snapshotDir -Directory -ErrorAction SilentlyContinue)) {
+            [void]$entries.Add([PSCustomObject]@{ Time = $d.CreationTime; Label = "DOWN   gateway-down snapshot"; Path = $d.FullName })
+        }
+        if ($entries.Count -eq 0) {
+            $detailBox.Text = "No crash bundles in:`r`n$stabilityDir`r`n`r`nand no gateway-down snapshots in:`r`n$snapshotDir`r`n`r`nThat's a good sign."
+            return
+        }
+        foreach ($e in ($entries | Sort-Object Time -Descending)) {
+            [void]$listBox.Items.Add("$($e.Time.ToString('yyyy-MM-dd HH:mm'))  $($e.Label)")
+            $filePaths.Add($e.Path)
+        }
+        $detailBox.Text = "$($entries.Count) item(s). Select one on the left for details.`r`n`r`n" +
+            "crash = a bundle OpenClaw wrote itself when its gateway failed.`r`n" +
+            "DOWN  = a snapshot the watchdog (or this tool) saved when it found the gateway down: OpenClaw's log tail, who held the gateway lock, processes, task state, Windows errors."
     }.GetNewClosure()
+
+    $btnOpenItem.Add_Click({
+        try {
+            $idx = $listBox.SelectedIndex
+            $target = $(if ($idx -ge 0 -and $idx -lt $filePaths.Count) { $filePaths[$idx] } elseif (Test-Path $snapshotDir) { $snapshotDir } else { $stabilityDir })
+            if (Test-Path $target -PathType Container) { Start-Process explorer.exe "`"$target`"" }
+            elseif (Test-Path $target) { Start-Process explorer.exe "/select,`"$target`"" }
+        } catch { Log "OPEN ITEM ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
 
     $showDetail = {
         $idx = $listBox.SelectedIndex
         if ($idx -lt 0 -or $idx -ge $filePaths.Count) { return }
         $path = $filePaths[$idx]
+        if (Test-Path $path -PathType Container) {
+            try {
+                $text = New-Object 'System.Collections.Generic.List[string]'
+                $text.Add("Folder: $path")
+                $text.Add("")
+                $summary = Join-Path $path 'summary.txt'
+                if (Test-Path $summary) { foreach ($l in (Get-Content $summary)) { $text.Add($l) } }
+                $tail = Join-Path $path 'openclaw-log-tail.txt'
+                if (Test-Path $tail) {
+                    $text.Add("")
+                    $text.Add("== OpenClaw log, last 60 lines (full tail in openclaw-log-tail.txt) ==")
+                    foreach ($l in (Get-Content $tail -Tail 60)) { $text.Add($(if ($l.Length -gt 600) { $l.Substring(0, 600) + '...' } else { $l })) }
+                }
+                $detailBox.Text = ($text -join "`r`n")
+            } catch {
+                $detailBox.Text = "Could not read:`r`n$path`r`n`r`n$($_.Exception.Message)"
+            }
+            return
+        }
         try {
             $json = Get-Content $path -Raw | ConvertFrom-Json
             $lines = New-Object 'System.Collections.Generic.List[string]'
@@ -801,6 +862,9 @@ function Show-CrashViewer {
                 Get-ChildItem $stabilityDir -Filter "*.json" -ErrorAction SilentlyContinue |
                     Copy-Item -Destination $crashDest -ErrorAction SilentlyContinue
             }
+            if (Test-Path $snapshotDir) {
+                Copy-Item $snapshotDir -Destination (Join-Path $stageDir "gateway-down") -Recurse -ErrorAction SilentlyContinue
+            }
 
             $desktop = [Environment]::GetFolderPath("Desktop")
             $zipPath = Join-Path $desktop "openclaw-diagnostics-$stamp.zip"
@@ -808,14 +872,16 @@ function Show-CrashViewer {
             Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
             [System.Windows.Forms.MessageBox]::Show(
-                "Diagnostics bundle created:`n$zipPath`n`nContains: this month's watchdog log, this tool's own logs, and all crash bundles. Nothing from openclaw.json, credentials, or sessions is included.",
+                "Diagnostics bundle created:`n$zipPath`n`nContains: this month's watchdog log, this tool's own logs, all crash bundles, and the gateway-down snapshots. Nothing from openclaw.json, credentials, or sessions is included -- but the snapshots hold the tail of OpenClaw's own log, which can include message text. Look it over before sharing.",
                 "Export Diagnostics", "OK", "Information") | Out-Null
         } catch {
             Log "EXPORT DIAGNOSTICS ERROR: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Could not create the diagnostics bundle: $($_.Exception.Message)", "Export Diagnostics", "OK", "Error") | Out-Null
         }
     }.GetNewClosure())
-    $crashForm.Add_Shown({ $loadList.Invoke() }.GetNewClosure())
+    # Set once the window has its real size: set earlier, the splitter clamps against the
+    # container's default width and the details pane ends up a sliver.
+    $crashForm.Add_Shown({ $split.SplitterDistance = 330; $loadList.Invoke() }.GetNewClosure())
 
     $crashForm.Show() | Out-Null
 }
@@ -871,42 +937,177 @@ function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
     return $outTask.GetAwaiter().GetResult()
 }
 
-# Checks the GitHub repo's latest release tag against $toolVersion. Runs through Invoke-Silent
-# (its own process, bounded timeout) rather than a direct Invoke-RestMethod on the UI thread --
-# same reasoning as every other network/subprocess call in this file: a hung or slow network
-# call must never be able to freeze the window.
-function Test-ToolUpdateAvailable {
-    $cmd = "(Invoke-RestMethod -Uri 'https://api.github.com/repos/Cobra11Murderer/openclaw-upgrade-tool/releases/latest' -Headers @{'User-Agent'='OpenClawUpgradeTool'} -TimeoutSec 8).tag_name"
-    $raw = (Invoke-Silent $cmd 12).Trim()
-    if ($raw -match '^v?(\d+\.\d+\.\d+)$') {
-        return $Matches[1]
-    }
-    return $null
+# --- Tool self-update ------------------------------------------------------------------------
+# Checks this tool's GitHub releases in a Runspace (never on the UI thread -- a slow network
+# must not freeze the window). Once on launch, quietly: if something newer exists, the footer link
+# turns into "Update to vX". Clicking it (or "Check for updates") downloads the installer, checks
+# it against the SHA-256 GitHub publishes for the release asset, runs it silently once this
+# window has closed, and reopens the tool. Installing this way also moves a copy that was
+# installed from inside the Claude app's sandbox (where %LOCALAPPDATA% is redirected) to the real
+# %LOCALAPPDATA%\OpenClawUpgradeTool, because this process runs outside that sandbox.
+$toolReleaseScriptText = @'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+try {
+    $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/Cobra11Murderer/openclaw-upgrade-tool/releases/latest' -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool' } -TimeoutSec 10
+    $asset = @($r.assets | Where-Object { $_.name -match '^OpenClawUpgradeTool-Setup-[\d.]+\.exe$' })[0]
+    [PSCustomObject]@{ Tag = ("$($r.tag_name)" -replace '^v', ''); Page = $r.html_url; Url = $asset.browser_download_url
+                       Name = $asset.name; Size = [long]$asset.size; Digest = "$($asset.digest)" }
+} catch {
+    "__ERR__:$($_.Exception.Message)"
 }
+'@
+
+$toolDownloadScriptText = @'
+param($Url, $Name, $Size, $Digest)
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+try {
+    if ($Digest -notmatch '^sha256:([0-9a-fA-F]{64})$') { "__FAIL__:the release has no SHA-256 checksum to verify the download against"; return }
+    $expected = $Matches[1]
+    $dir = Join-Path $env:TEMP 'OpenClawUpgradeTool-update'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $dest = Join-Path $dir ($Name -replace '[^\w.\-]', '_')
+    Invoke-WebRequest -Uri $Url -OutFile $dest -UseBasicParsing -TimeoutSec 180 -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool' }
+    $len = (Get-Item $dest).Length
+    if ($Size -and $len -ne $Size) { Remove-Item $dest -Force; "__FAIL__:download was $len bytes, expected $Size"; return }
+    $hash = (Get-FileHash $dest -Algorithm SHA256).Hash
+    if ($hash -ne $expected.ToUpperInvariant()) { Remove-Item $dest -Force; "__FAIL__:checksum mismatch -- the download was deleted"; return }
+    "__OK__:$dest"
+} catch {
+    "__FAIL__:$($_.Exception.Message)"
+}
+'@
+
+$script:toolRelease = $null
+$script:toolUpdateRun = $null
+$script:toolUpdateMode = $null   # 'startup' (quiet), 'manual' (dialogs), 'download'
+$toolUpdateTimer = New-Object System.Windows.Forms.Timer
+$toolUpdateTimer.Interval = 300
+
+function Test-NewerToolVersion([string]$tag) {
+    try { return ([version]$tag -gt [version]$toolVersion) } catch { return $false }
+}
+
+function Set-UpdateLinkIdle {
+    $linkCheckUpdate.Enabled = $true
+    if ($script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) {
+        $linkCheckUpdate.Text = "Update to v$($script:toolRelease.Tag)"
+        $linkCheckUpdate.LinkColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
+        $linkCheckUpdate.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+        $toolTip.SetToolTip($linkCheckUpdate, "v$($script:toolRelease.Tag) is out (you have v$toolVersion). Click to download, verify, and install it.")
+    } else {
+        $linkCheckUpdate.Text = "Check for updates"
+        $linkCheckUpdate.LinkColor = [System.Drawing.Color]::FromArgb(255, 0, 0, 255)
+        $linkCheckUpdate.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+    }
+}
+
+function Start-ToolUpdateCheck([string]$Mode) {
+    if ($script:toolUpdateRun) { return }
+    $script:toolUpdateMode = $Mode
+    if ($Mode -eq 'manual') { $linkCheckUpdate.Enabled = $false; $linkCheckUpdate.Text = "Checking..." }
+    $script:toolUpdateRun = Start-BackgroundScript -ScriptText $toolReleaseScriptText -ArgumentList @()
+    $toolUpdateTimer.Start()
+}
+
+# Asks, then downloads. Returns without doing anything while a job is running: the installer
+# replaces this tool's files, so the window has to close first.
+function Request-ToolUpdateInstall {
+    $rel = $script:toolRelease
+    if ($script:bgRun) {
+        [System.Windows.Forms.MessageBox]::Show("Wait for the current job to finish first -- installing the update closes this window.", "Update OpenClaw Upgrade Tool", "OK", "Information") | Out-Null
+        return
+    }
+    if (-not $rel.Url) {
+        $open = [System.Windows.Forms.MessageBox]::Show("v$($rel.Tag) is out, but its release has no installer attached.`n`nOpen the release page?", "Update Available", "YesNo", "Information")
+        if ($open -eq [System.Windows.Forms.DialogResult]::Yes) { Start-Process $rel.Page }
+        return
+    }
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        "OpenClaw Upgrade Tool v$($rel.Tag) is available (you have v$toolVersion).`n`n" +
+        "Yes = download it ($([math]::Round($rel.Size / 1MB, 1)) MB), check its SHA-256 against the one GitHub publishes, then close this window, install it silently and reopen the tool.`n" +
+        "No = open the release page instead.",
+        "Update Available", "YesNoCancel", "Information")
+    if ($answer -eq [System.Windows.Forms.DialogResult]::No) { Start-Process $rel.Page; return }
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $linkCheckUpdate.Enabled = $false
+    $linkCheckUpdate.Text = "Downloading v$($rel.Tag)..."
+    $lblStatus.Text = "Downloading OpenClaw Upgrade Tool v$($rel.Tag)..."
+    $lblStatus.ForeColor = $colorText
+    $script:toolUpdateMode = 'download'
+    $script:toolUpdateRun = Start-BackgroundScript -ScriptText $toolDownloadScriptText -ArgumentList @($rel.Url, $rel.Name, $rel.Size, $rel.Digest)
+    $toolUpdateTimer.Start()
+}
+
+# Runs the verified installer from a separate hidden PowerShell that first waits for this process
+# to exit (its DLL and script are in use until then), then reopens the freshly installed tool.
+function Start-ToolInstallerAndExit([string]$Installer) {
+    $exe = Join-Path $env:LOCALAPPDATA 'OpenClawUpgradeTool\OpenClawUpgradeTool.exe'
+    $q = { param($t) "'" + ($t -replace "'", "''") + "'" }
+    $cmd = "Wait-Process -Id $PID -Timeout 60 -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; " +
+           "`$p = Start-Process -FilePath $(& $q $Installer) -ArgumentList '/SP-','/SILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait; " +
+           "if (`$p.ExitCode -eq 0 -and (Test-Path $(& $q $exe))) { Start-Process -FilePath $(& $q $exe) }"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cmd))
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    [System.Diagnostics.Process]::Start($psi) | Out-Null
+    Log "Self-update: installer $Installer scheduled; closing so it can replace files"
+    $form.Close()
+}
+
+$toolUpdateTimer.Add_Tick({
+  try {
+    if (-not $script:toolUpdateRun) { $toolUpdateTimer.Stop(); return }
+    if (-not $script:toolUpdateRun.Async.IsCompleted) { return }
+    $toolUpdateTimer.Stop()
+    $run = $script:toolUpdateRun
+    $script:toolUpdateRun = $null
+    try { $run.PS.EndInvoke($run.Async) | Out-Null } catch {}
+    $out = @($run.Output)
+    $run.PS.Dispose()
+    $mode = $script:toolUpdateMode
+    if ($mode -eq 'download') {
+        $line = "$($out | Select-Object -Last 1)"
+        if ($line -like "__OK__:*") {
+            $lblStatus.Text = "Update downloaded and verified -- installing..."
+            Start-ToolInstallerAndExit $line.Substring(7)
+        } else {
+            $why = $line -replace '^__FAIL__:', ''
+            Log "Self-update download failed: $why"
+            $lblStatus.Text = "Update download failed -- $why"
+            $lblStatus.ForeColor = [System.Drawing.Color]::Red
+            Set-UpdateLinkIdle
+        }
+        return
+    }
+    $rel = $out | Where-Object { $_ -isnot [string] -and $_.PSObject.Properties['Tag'] } | Select-Object -First 1
+    if ($rel) { $script:toolRelease = $rel }
+    Set-UpdateLinkIdle
+    if ($mode -ne 'manual') { return }
+    if (-not $rel) {
+        Log "Tool update check failed: $($out -join ' ')"
+        [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates (offline, or GitHub didn't respond in time).", "Check for Updates", "OK", "Warning") | Out-Null
+    } elseif (-not (Test-NewerToolVersion $rel.Tag)) {
+        [System.Windows.Forms.MessageBox]::Show("You're on the latest version (v$toolVersion).", "Check for Updates", "OK", "Information") | Out-Null
+    } else {
+        Request-ToolUpdateInstall
+    }
+  } catch {
+    Log "TOOL UPDATE TIMER ERROR: $($_.Exception.Message)"
+    $script:toolUpdateRun = $null
+    Set-UpdateLinkIdle
+  }
+})
 
 $linkCheckUpdate.Add_Click({
     try {
-        $linkCheckUpdate.Enabled = $false
-        $linkCheckUpdate.Text = "Checking..."
-        [System.Windows.Forms.Application]::DoEvents()
-        $latestTag = Test-ToolUpdateAvailable
-        if (-not $latestTag) {
-            [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates (offline, or GitHub didn't respond in time).", "Check for Updates", "OK", "Warning") | Out-Null
-        } elseif ($latestTag -eq $toolVersion) {
-            [System.Windows.Forms.MessageBox]::Show("You're on the latest version (v$toolVersion).", "Check for Updates", "OK", "Information") | Out-Null
-        } else {
-            $openIt = [System.Windows.Forms.MessageBox]::Show(
-                "A newer version is available: v$latestTag (you have v$toolVersion).`n`nOpen the release page to download it?",
-                "Update Available", "YesNo", "Information")
-            if ($openIt -eq [System.Windows.Forms.DialogResult]::Yes) {
-                Start-Process "https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest"
-            }
-        }
+        if ($script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) { Request-ToolUpdateInstall }
+        else { Start-ToolUpdateCheck 'manual' }
     } catch {
         Log "UPDATE CHECK ERROR: $($_.Exception.Message)"
-    } finally {
-        $linkCheckUpdate.Text = "Check for updates"
-        $linkCheckUpdate.Enabled = $true
+        Set-UpdateLinkIdle
     }
 })
 
@@ -941,6 +1142,9 @@ function Update-GatewayStatus {
     # handler's own STEP log lines around the call to this function are enough to localize any
     # future one-time hang to "inside Update-GatewayStatus" without this per-tick noise.
     $listening = Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800
+    $wasUp = $script:gatewayUp
+    $script:gatewayUp = $listening
+    try { Update-LockHolderCheck -JustWentDown ($wasUp -eq $true -and -not $listening) } catch { Log "LOCK CHECK ERROR: $($_.Exception.Message)" }
     if ($listening) {
         $lblGateway.Text = [char]0x25CF + "  Gateway: UP  (listening on 127.0.0.1:18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
@@ -967,6 +1171,168 @@ function Update-GatewayStatus {
         $lblWatchdog.Text = "Last watchdog event: (no watchdog log found)"
     }
 }
+
+# --- Gateway lock holder + gateway-down snapshots -----------------------------------------
+# The lookup enumerates every process (~1s, WMI-backed), so it always runs in a Runspace --
+# never on the UI thread, which is what froze this window in earlier versions. It only runs while
+# the gateway is down and no job is running (a job stops the gateway on purpose).
+$script:gatewayUp = $null
+$script:lockRun = $null
+$script:lockHolder = $null
+$script:lockRowShown = $false
+$script:lastSnapshotAt = [datetime]::MinValue
+$lockRowHeight = 36
+
+function Set-LockRow([bool]$show) {
+    if ($show -eq $script:lockRowShown) { return }
+    $delta = $(if ($show) { $lockRowHeight } else { -$lockRowHeight })
+    $form.SuspendLayout()
+    foreach ($c in @($form.Controls)) {
+        if ($c -eq $lblLockHolder -or $c -eq $btnStopLockHolder) { continue }
+        if ($c.Top -ge 58) { $c.Top += $delta }
+    }
+    $form.Height += $delta
+    $lblLockHolder.Visible = $show
+    if (-not $show) { $btnStopLockHolder.Visible = $false }
+    $script:lockRowShown = $show
+    $form.ResumeLayout()
+}
+
+# Saves a gateway-down snapshot (OpenClaw's log tail, the lock, processes, task state, event log)
+# via the watchdog script, which owns that code so snapshots look the same whoever takes them.
+function Start-GatewayDownSnapshot([string]$Reason, [switch]$Force) {
+    $wd = Join-Path $env:USERPROFILE '.openclaw\gateway-watchdog.ps1'
+    if (-not (Test-Path $wd)) { Log "No watchdog script at $wd -- snapshot skipped"; return }
+    if (-not $Force -and ((Get-Date) - $script:lastSnapshotAt).TotalMinutes -lt 2) { return }
+    $script:lastSnapshotAt = Get-Date
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$wd`" -SnapshotOnly -Reason `"$($Reason -replace '"', '')`"" + $(if ($Force) { " -Force" } else { "" })
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    [System.Diagnostics.Process]::Start($psi) | Out-Null
+    Log "Gateway-down snapshot requested: $Reason"
+}
+
+function Update-LockHolderCheck([bool]$JustWentDown) {
+    if ($script:gatewayUp -or $script:bgRun) { Set-LockRow $false; return }
+    if ($JustWentDown) { Start-GatewayDownSnapshot "gateway stopped answering (seen by the upgrade tool)" }
+    if ($script:lockRun) { return }
+    $script:lockRun = Start-BackgroundScript -ScriptText ($openClawProcSrc + "`r`nGet-GatewayLockHolder`r`n") -ArgumentList @()
+    $script:lockRun | Add-Member -NotePropertyName Mode -NotePropertyValue 'check'
+    $lockTimer.Start()
+}
+
+function Format-ShortTime($d) { if ($d) { ([datetime]$d).ToString('h:mm tt') } else { '?' } }
+
+function Show-LockHolder($h) {
+    $script:lockHolder = $h
+    if ($script:gatewayUp -or $script:bgRun -or -not $h) { Set-LockRow $false; return }
+    $btnStopLockHolder.Enabled = $true
+    switch ("$($h.State)") {
+        'blocker' {
+            $from = $(if ($h.Launcher) { " from $($h.Launcher)" } else { "" })
+            $text = [char]0x26A0 + " Blocked by openclaw $($h.Kind) (PID $($h.Pid))$from, since $(Format-ShortTime $h.Started)"
+            $tip = "$text`n`nWith the gateway down, OpenClaw commands run OpenClaw themselves and hold its state lock, so no gateway can start until they exit."
+            $lblLockHolder.ForeColor = [System.Drawing.Color]::DarkRed
+            $btnStopLockHolder.Visible = $true
+        }
+        'gateway' {
+            $text = "Gateway process (PID $($h.Pid)) holds the lock -- still starting up? Since $(Format-ShortTime $h.Started)"
+            $tip = "$text`n`nCold starts on this machine have taken several minutes. If it never comes up, use Restart Gateway."
+            $lblLockHolder.ForeColor = [System.Drawing.Color]::DimGray
+            $btnStopLockHolder.Visible = $false
+        }
+        default {
+            $text = "Nothing holds the gateway lock -- the gateway just isn't running."
+            $tip = "$text`n`nThe watchdog restarts it after 8 minutes down, or use Restart Gateway now."
+            $lblLockHolder.ForeColor = [System.Drawing.Color]::DimGray
+            $btnStopLockHolder.Visible = $false
+        }
+    }
+    $lblLockHolder.Text = $text
+    $toolTip.SetToolTip($lblLockHolder, $tip)
+    Set-LockRow $true
+}
+
+$lockTimer = New-Object System.Windows.Forms.Timer
+$lockTimer.Interval = 300
+$lockTimer.Add_Tick({
+  try {
+    if (-not $script:lockRun) { $lockTimer.Stop(); return }
+    if (-not $script:lockRun.Async.IsCompleted) { return }
+    $lockTimer.Stop()
+    $run = $script:lockRun
+    $script:lockRun = $null
+    try { $run.PS.EndInvoke($run.Async) | Out-Null } catch { Log "LOCK RUN ERROR: $($_.Exception.Message)" }
+    $holder = $null
+    foreach ($o in $run.Output) {
+        $s = "$o"
+        if ($s -like "__STOP__:*") {
+            $msg = $s.Substring(9)
+            Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Lock holder: $msg"
+            $lblStatus.Text = "Lock holder: $msg"
+            $lblStatus.ForeColor = $(if ($msg -like 'stopped*') { [System.Drawing.Color]::Green } else { [System.Drawing.Color]::DarkOrange })
+        } elseif ($s -like "__START__:*") {
+            Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Gateway: $($s.Substring(10))"
+        } elseif ($o -is [psobject] -and $o.PSObject.Properties['State']) {
+            $holder = $o
+        }
+    }
+    $run.PS.Dispose()
+    Show-LockHolder $holder
+  } catch {
+    Log "LOCK TIMER ERROR: $($_.Exception.Message)"
+    $script:lockRun = $null
+  }
+})
+
+$btnStopLockHolder.Add_Click({
+  try {
+    $h = $script:lockHolder
+    if (-not $h -or $h.State -ne 'blocker' -or $script:bgRun) { return }
+    if ($script:lockRun) {
+        if ($script:lockRun.Mode -eq 'stop') { return }
+        # A routine re-check is in flight -- drop it rather than ignoring the click.
+        $lockTimer.Stop()
+        try { $null = $script:lockRun.PS.BeginStop($null, $null) } catch {}
+        $script:lockRun = $null
+    }
+    $from = $(if ($h.Launcher) { ", started by $($h.Launcher)" } else { "" })
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        "Stop openclaw $($h.Kind) (PID $($h.Pid))$from, and start the gateway?`n`n" +
+        "While the gateway is down, OpenClaw commands like this one run OpenClaw themselves and hold its state lock, so the gateway can't start until they finish.`n`n" +
+        "Whatever it was doing (for example sending a message) is cancelled. The program that started it may try again once the gateway is up.",
+        "Stop the lock holder?", "YesNo", "Warning")
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $btnStopLockHolder.Enabled = $false
+    $lblStatus.Text = "Stopping PID $($h.Pid) and starting the gateway..."
+    $lblStatus.ForeColor = $colorText
+    Write-RunMarker "Stopping gateway lock holder: openclaw $($h.Kind) PID $($h.Pid)$from"
+    Start-GatewayDownSnapshot "before stopping lock holder openclaw $($h.Kind) PID $($h.Pid)" -Force
+    $stopScript = "param(`$ExpectedPid, `$TaskName)`r`n" + $openClawProcSrc + @'
+
+$r = Stop-GatewayLockHolder $ExpectedPid
+"__STOP__:$r"
+if ($r -like 'stopped*') {
+    try {
+        $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        if ($t.State -eq 'Disabled') { Enable-ScheduledTask -TaskName $TaskName | Out-Null }
+        if ($t.State -ne 'Running') { Start-ScheduledTask -TaskName $TaskName; "__START__:started task '$TaskName'" }
+        else { "__START__:task '$TaskName' already running -- its gateway can take the lock now" }
+    } catch { "__START__:could not start task '$TaskName': $($_.Exception.Message)" }
+}
+Start-Sleep -Seconds 2
+Get-GatewayLockHolder
+'@
+    $script:lockRun = Start-BackgroundScript -ScriptText $stopScript -ArgumentList @($h.Pid, $TaskName)
+    $script:lockRun | Add-Member -NotePropertyName Mode -NotePropertyValue 'stop'
+    $lockTimer.Start()
+  } catch {
+    Log "STOP LOCK HOLDER ERROR: $($_.Exception.Message)"
+    $btnStopLockHolder.Enabled = $true
+  }
+})
 
 # Deliberately NOT called from the 10s $statusTimer: Get-ScheduledTask is the same kind of
 # WMI-backed call that bit us with Get-NetTCPConnection earlier in this file. Only refreshed on
@@ -1098,6 +1464,152 @@ $statusTimer.Add_Tick({
     try { Update-GatewayStatus } catch { Log "STATUS TIMER ERROR: $($_.Exception.Message)" }
 })
 $statusTimer.Start()
+
+# Finds OpenClaw CLI/TUI processes this tool didn't start (e.g. an `openclaw tui` agent seat, a
+# `message send` from another script). Real incident: an agent seat's TUI, started before an
+# upgrade and relaunching itself every 30s, kept the old version holding OpenClaw's database --
+# npm couldn't replace its native module, doctor's migration stalled until it was killed at its
+# timeout, and the restarted gateway sat blocked for an hour. CLI entry points run openclaw.mjs;
+# the gateway itself runs dist\index.js and is never matched. Anything descended from this
+# process (version checks, the portal lookup, the job's own commands) is excluded. Defined once
+# as text so both the UI (dot-sourced below) and every job Runspace get the same copy.
+$openClawProcSrc = @'
+function Get-OpenClawCliProcesses {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $parent = @{}
+    foreach ($p in $all) { $parent[[int]$p.ProcessId] = [int]$p.ParentProcessId }
+    foreach ($p in $all) {
+        if ($p.Name -ne 'node.exe' -or "$($p.CommandLine)" -notmatch 'openclaw\.mjs') { continue }
+        $id = [int]$p.ProcessId
+        $ours = $false
+        for ($i = 0; $i -lt 40 -and $id; $i++) {
+            if ($id -eq $PID) { $ours = $true; break }
+            $next = $parent[$id]
+            if (-not $next -or $next -eq $id) { break }
+            $id = $next
+        }
+        if ($ours) { continue }
+        $kind = if ("$($p.CommandLine)" -match 'openclaw\.mjs"?\s+([\w-]+)') { $Matches[1] } else { 'command' }
+        [PSCustomObject]@{ Id = [int]$p.ProcessId; Kind = $kind; Started = $p.CreationDate }
+    }
+}
+function Stop-OpenClawCliProcesses {
+    foreach ($p in @(Get-OpenClawCliProcesses)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "'$($p.Kind)' (PID $($p.Id))" } catch {}
+    }
+}
+# Kills whatever an `openclaw ...` command left behind. Waiting for the cmd.exe wrapper to exit is
+# not enough: real incident, Open Portal's `openclaw dashboard` exited, but its node child kept
+# running OpenClaw locally ("agent-embedded", because the gateway had just died) and held the state
+# lock, so no gateway could start. Orphans still carry their dead parent's PID, so this walks down
+# from $RootId; anything created before $Since is skipped as an unrelated process that reused a PID.
+# A gateway process (and anything under it) is never touched -- `gateway restart` or doctor may
+# legitimately start the real gateway. Returns how many processes it stopped.
+function Stop-ProcessTreeSince([int]$RootId, [datetime]$Since) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $kids = @{}
+    foreach ($p in $all) {
+        $pp = [int]$p.ParentProcessId
+        if (-not $kids.ContainsKey($pp)) { $kids[$pp] = New-Object System.Collections.ArrayList }
+        [void]$kids[$pp].Add($p)
+    }
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($RootId)
+    $seen = @{}
+    $stopped = 0
+    while ($queue.Count) {
+        $id = [int]$queue.Dequeue()
+        if ($seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        if (-not $kids.ContainsKey($id)) { continue }
+        foreach ($c in $kids[$id]) {
+            if ([int]$c.ProcessId -eq $id) { continue }
+            if ($c.CreationDate -and $c.CreationDate -lt $Since.AddSeconds(-2)) { continue }
+            if ("$($c.CommandLine)" -match 'index\.js"?\s+gateway') { continue }
+            $queue.Enqueue([int]$c.ProcessId)
+            try { Stop-Process -Id $c.ProcessId -Force -ErrorAction Stop; $stopped++ } catch {}
+        }
+    }
+    try { Stop-Process -Id $RootId -Force -ErrorAction Stop } catch {}
+    $stopped
+}
+function Test-GatewayProcessAlive {
+    [bool](Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' })
+}
+# Who holds OpenClaw's gateway state lock (~\.openclaw\tmp\openclaw\gateway.state.lock). Real
+# incidents (2026-12-11, twice): with the gateway down, `openclaw message send` from a Command
+# Center alert and this tool's own Open Portal ran OpenClaw locally ("agent-embedded"), took the
+# lock, and no gateway could start until they were found by hand. State is one of:
+#   none     -- no lock file;            stale   -- the PID is gone (or was reused since)
+#   gateway  -- a gateway process holds it (normal, maybe still starting up)
+#   blocker  -- something else holds it;  unreadable -- couldn't parse the lock file
+# The holder is often a respawned child whose own command line is just `node --import data:...`,
+# so the OpenClaw command and the program that launched it are found by walking up its parents.
+# TopPid is the outermost OpenClaw process in that chain -- killing its tree removes the holder.
+function Get-GatewayLockHolder([string]$Path = (Join-Path $env:USERPROFILE '.openclaw\tmp\openclaw\gateway.state.lock')) {
+    $path = $Path
+    if (-not (Test-Path -LiteralPath $path)) { return [PSCustomObject]@{ State = 'none' } }
+    try {
+        $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        $lock = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
+    } catch {
+        return [PSCustomObject]@{ State = 'unreadable'; Error = $_.Exception.Message }
+    }
+    $lockedAt = $null
+    try {
+        $lockedAt = if ($lock.createdAt -is [datetime]) { $lock.createdAt.ToLocalTime() } else {
+            [datetime]::Parse("$($lock.createdAt)", [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime() }
+    } catch {}
+    $info = [ordered]@{ State = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Phase = "$($lock.startupPhase)"
+                        LockedAt = $lockedAt; Kind = $null; TopPid = 0; Started = $null; Launcher = $null }
+    $byId = @{}
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $byId[[int]$p.ProcessId] = $p }
+    $proc = $byId[$info.Pid]
+    if (-not $proc -or ($lockedAt -and $proc.CreationDate -and $proc.CreationDate -gt $lockedAt.AddSeconds(30))) {
+        $info.State = 'stale'
+        return [PSCustomObject]$info
+    }
+    $top = $proc; $launcher = $null; $cur = $proc
+    for ($i = 0; $i -lt 12 -and $cur; $i++) {
+        $cl = "$($cur.CommandLine)"
+        if ($cl -match 'index\.js"?\s+gateway') { if (-not $info.Kind) { $info.Kind = 'gateway' }; $top = $cur }
+        elseif ($cl -match 'openclaw\.mjs"?\s+([\w-]+)') { if (-not $info.Kind) { $info.Kind = $Matches[1] }; $top = $cur }
+        elseif ($cur.Name -in @('node.exe', 'cmd.exe', 'conhost.exe') -or
+                ($cur.Name -in @('powershell.exe', 'pwsh.exe') -and $cl -match 'openclaw')) { }
+        else { $launcher = $cur; break }
+        $parentId = [int]$cur.ParentProcessId
+        $parent = $byId[$parentId]
+        # A parent created after its "child" is an unrelated process that reused a dead parent's PID.
+        if (-not $parent -or $parentId -eq [int]$cur.ProcessId -or
+            ($parent.CreationDate -and $cur.CreationDate -and $parent.CreationDate -gt $cur.CreationDate)) { break }
+        $cur = $parent
+    }
+    if (-not $info.Kind) { $info.Kind = 'command' }
+    $info.TopPid = [int]$top.ProcessId
+    $info.Started = $top.CreationDate
+    if ($launcher) {
+        $scriptName = if ("$($launcher.CommandLine)" -match '([^\\/"\s]+\.(py|ps1|js|mjs|cjs|ts|sh|cmd|bat|vbs))\b') { " $($Matches[1])" } else { '' }
+        $info.Launcher = "$($launcher.Name -replace '\.exe$', '')$scriptName (PID $($launcher.ProcessId))"
+    }
+    $info.State = if ($info.Role -eq 'gateway' -or $info.Kind -eq 'gateway') { 'gateway' } else { 'blocker' }
+    [PSCustomObject]$info
+}
+# Stops the lock holder found by Get-GatewayLockHolder -- only if the same PID still holds the
+# lock and still isn't a gateway, so a stale click can never kill a gateway that just started.
+function Stop-GatewayLockHolder([int]$ExpectedPid) {
+    $h = Get-GatewayLockHolder
+    if ($h.State -ne 'blocker' -or $h.Pid -ne $ExpectedPid) { return "nothing to stop (lock is now: $($h.State))" }
+    $null = & taskkill.exe /T /F /PID $h.TopPid 2>&1
+    if ($h.TopPid -ne $h.Pid) { try { Stop-Process -Id $h.Pid -Force -ErrorAction Stop } catch {} }
+    Start-Sleep -Milliseconds 800
+    if (Get-Process -Id $h.Pid -ErrorAction SilentlyContinue) { return "FAILED: PID $($h.Pid) is still running" }
+    "stopped openclaw $($h.Kind) (PID $($h.Pid))"
+}
+'@
+. ([scriptblock]::Create($openClawProcSrc))
 
 # --- Version check on load ---------------------------------------------------------------
 # The whole body is wrapped in one try/catch: an exception thrown inside a WinForms event
@@ -1257,6 +1769,7 @@ $form.Add_Shown({
                 "Watchdog is off", "OK", "Warning") | Out-Null
         }
         Start-VersionCheck
+        try { Start-ToolUpdateCheck 'startup' } catch { Log "TOOL UPDATE CHECK START ERROR: $($_.Exception.Message)" }
         $btnUpgrade.Enabled = $true
         $btnUpdatePlugins.Enabled = $true
         $btnRunDoctor.Enabled = $true
@@ -1304,80 +1817,6 @@ function Start-BackgroundScript([string]$ScriptText, [object[]]$ArgumentList) {
     [PSCustomObject]@{ PS = $ps; Async = $asyncResult; Output = $outputCollection; NextIndex = 0 }
 }
 
-# Finds OpenClaw CLI/TUI processes this tool didn't start (e.g. an `openclaw tui` agent seat, a
-# `message send` from another script). Real incident: an agent seat's TUI, started before an
-# upgrade and relaunching itself every 30s, kept the old version holding OpenClaw's database --
-# npm couldn't replace its native module, doctor's migration stalled until it was killed at its
-# timeout, and the restarted gateway sat blocked for an hour. CLI entry points run openclaw.mjs;
-# the gateway itself runs dist\index.js and is never matched. Anything descended from this
-# process (version checks, the portal lookup, the job's own commands) is excluded. Defined once
-# as text so both the UI (dot-sourced below) and every job Runspace get the same copy.
-$openClawProcSrc = @'
-function Get-OpenClawCliProcesses {
-    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    $parent = @{}
-    foreach ($p in $all) { $parent[[int]$p.ProcessId] = [int]$p.ParentProcessId }
-    foreach ($p in $all) {
-        if ($p.Name -ne 'node.exe' -or "$($p.CommandLine)" -notmatch 'openclaw\.mjs') { continue }
-        $id = [int]$p.ProcessId
-        $ours = $false
-        for ($i = 0; $i -lt 40 -and $id; $i++) {
-            if ($id -eq $PID) { $ours = $true; break }
-            $next = $parent[$id]
-            if (-not $next -or $next -eq $id) { break }
-            $id = $next
-        }
-        if ($ours) { continue }
-        $kind = if ("$($p.CommandLine)" -match 'openclaw\.mjs"?\s+([\w-]+)') { $Matches[1] } else { 'command' }
-        [PSCustomObject]@{ Id = [int]$p.ProcessId; Kind = $kind; Started = $p.CreationDate }
-    }
-}
-function Stop-OpenClawCliProcesses {
-    foreach ($p in @(Get-OpenClawCliProcesses)) {
-        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "'$($p.Kind)' (PID $($p.Id))" } catch {}
-    }
-}
-# Kills whatever an `openclaw ...` command left behind. Waiting for the cmd.exe wrapper to exit is
-# not enough: real incident, Open Portal's `openclaw dashboard` exited, but its node child kept
-# running OpenClaw locally ("agent-embedded", because the gateway had just died) and held the state
-# lock, so no gateway could start. Orphans still carry their dead parent's PID, so this walks down
-# from $RootId; anything created before $Since is skipped as an unrelated process that reused a PID.
-# A gateway process (and anything under it) is never touched -- `gateway restart` or doctor may
-# legitimately start the real gateway. Returns how many processes it stopped.
-function Stop-ProcessTreeSince([int]$RootId, [datetime]$Since) {
-    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    $kids = @{}
-    foreach ($p in $all) {
-        $pp = [int]$p.ParentProcessId
-        if (-not $kids.ContainsKey($pp)) { $kids[$pp] = New-Object System.Collections.ArrayList }
-        [void]$kids[$pp].Add($p)
-    }
-    $queue = New-Object System.Collections.Queue
-    $queue.Enqueue($RootId)
-    $seen = @{}
-    $stopped = 0
-    while ($queue.Count) {
-        $id = [int]$queue.Dequeue()
-        if ($seen.ContainsKey($id)) { continue }
-        $seen[$id] = $true
-        if (-not $kids.ContainsKey($id)) { continue }
-        foreach ($c in $kids[$id]) {
-            if ([int]$c.ProcessId -eq $id) { continue }
-            if ($c.CreationDate -and $c.CreationDate -lt $Since.AddSeconds(-2)) { continue }
-            if ("$($c.CommandLine)" -match 'index\.js"?\s+gateway') { continue }
-            $queue.Enqueue([int]$c.ProcessId)
-            try { Stop-Process -Id $c.ProcessId -Force -ErrorAction Stop; $stopped++ } catch {}
-        }
-    }
-    try { Stop-Process -Id $RootId -Force -ErrorAction Stop } catch {}
-    $stopped
-}
-function Test-GatewayProcessAlive {
-    [bool](Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' })
-}
-'@
-. ([scriptblock]::Create($openClawProcSrc))
 
 # `openclaw ...` has a known bug all session: it prints its real output fine, then a node
 # grandchild keeps stdout open so the process never exits on its own, hanging a plain
@@ -1934,17 +2373,294 @@ function Confirm-OtherOpenClawProcesses([string]$Action) {
     return $null
 }
 
+# --- Pre-flight check (Upgrade / Rollback) ---------------------------------------------------
+# Shown before every upgrade or rollback: what the run will do step by step, then checks that
+# need the network or a process scan (so they run in a Runspace and stream in), then the target
+# version's release notes. Nothing changes until "Upgrade" is pressed there, so it's also the
+# dry run. It replaces the separate "close other OpenClaw programs?" prompt for these two jobs.
+# The version shown is the version installed: "latest" is resolved here and passed on pinned.
+$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + @'
+
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+function Get-Json([string]$url) { Invoke-RestMethod -Uri $url -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool' } -TimeoutSec 10 }
+function Get-PlainVersion([string]$v) { if ($v -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+# Enough of npm's range syntax for plugin peerDependencies: >=, <=, >, <, =, ^, ~, x/*,
+# space-separated AND, || OR.
+function Test-VersionRange([string]$range, [version]$v) {
+    if (-not $range -or $range.Trim() -in @('*', 'x', 'latest')) { return $true }
+    foreach ($alt in ($range -split '\|\|')) {
+        $ok = $true
+        foreach ($c in ($alt.Trim() -split '\s+' | Where-Object { $_ })) {
+            if ($c -notmatch '^(>=|<=|>|<|=|\^|~)?v?(\d+)\.(\d+)\.(\d+)') { continue }
+            $op = $Matches[1]; $b = [version]"$($Matches[2]).$($Matches[3]).$($Matches[4])"
+            $pass = switch ($op) {
+                '>=' { $v -ge $b } '<=' { $v -le $b } '>' { $v -gt $b } '<' { $v -lt $b }
+                '^'  { $v -ge $b -and $v.Major -eq $b.Major }
+                '~'  { $v -ge $b -and $v.Major -eq $b.Major -and $v.Minor -eq $b.Minor }
+                default { $v -eq $b }
+            }
+            if (-not $pass) { $ok = $false; break }
+        }
+        if ($ok) { return $true }
+    }
+    $false
+}
+$warn = 0
+function Warn([string]$m) { $script:warn++; "  ! $m" }
+
+$installed = $null
+try { $installed = "$((Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw | ConvertFrom-Json).version)" } catch {}
+$resolved = $Target
+if ($Target -eq 'latest') { try { $resolved = "$((Get-Json 'https://registry.npmjs.org/openclaw/latest').version)" } catch { $resolved = $null } }
+"__TARGET__:$resolved|$installed"
+$tv = Get-PlainVersion $resolved
+$iv = Get-PlainVersion $installed
+
+"CHECKS"
+if (-not $resolved) {
+    Warn "Couldn't reach npm to find the latest version -- the install step will probably fail too."
+} else {
+    try { $null = Get-Json "https://registry.npmjs.org/openclaw/$resolved"; "  ok  openclaw@$resolved is published on npm" }
+    catch { Warn "openclaw@$resolved wasn't found on npm ($($_.Exception.Message))" }
+}
+if ($tv -and $iv) {
+    if ($tv -gt $iv)     { "  ok  $installed -> $resolved is an upgrade" }
+    elseif ($tv -eq $iv) { "  --  $resolved is already installed; this reinstalls it" }
+    else                 { Warn "$installed -> $resolved is a DOWNGRADE. OpenClaw may refuse to run on a database a newer version already migrated." }
+}
+
+# Plugins installed from npm (bundled ones ship inside openclaw itself and move with it).
+$plugins = @{}
+foreach ($d in @(Get-ChildItem "$env:USERPROFILE\.openclaw\npm\projects" -Directory -ErrorAction SilentlyContinue)) {
+    try { $deps = (Get-Content (Join-Path $d.FullName 'package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).dependencies } catch { continue }
+    foreach ($prop in @($deps.PSObject.Properties)) {
+        if ($prop.Name -notmatch 'openclaw') { continue }
+        $have = Get-PlainVersion "$($prop.Value)"
+        if (-not $plugins.ContainsKey($prop.Name) -or ($have -and $have -gt $plugins[$prop.Name])) { $plugins[$prop.Name] = $have }
+    }
+}
+if ($plugins.Count -eq 0) { "  --  no npm-installed plugins (only bundled ones)" }
+foreach ($name in ($plugins.Keys | Sort-Object)) {
+    $enc = $name -replace '/', '%2f'
+    if (-not $tv) { "  --  plugin $name $($plugins[$name]) (couldn't check without a target version)"; continue }
+    try {
+        $null = Get-Json "https://registry.npmjs.org/$enc/$resolved"
+        "  ok  plugin $name has a matching $resolved release (installed: $($plugins[$name]))"
+    } catch {
+        try {
+            $latest = Get-Json "https://registry.npmjs.org/$enc/latest"
+            $range = "$($latest.peerDependencies.openclaw)"
+            if (Test-VersionRange $range $tv) { "  ok  plugin $name $($latest.version) supports openclaw $range" }
+            else { Warn "plugin $name has no $resolved release, and its newest ($($latest.version)) needs openclaw $range" }
+        } catch { Warn "couldn't look up plugin $name on npm: $($_.Exception.Message)" }
+    }
+}
+
+$others = @(Get-OpenClawCliProcesses)
+"__STRAYS__:$($others.Count)"
+if ($others.Count) {
+    Warn "$($others.Count) other OpenClaw program(s) running -- they can block the install and stall the migration:"
+    foreach ($o in $others) { "        openclaw $($o.Kind)  (PID $($o.Id), since $(if ($o.Started) { $o.Started.ToString('MMM d h:mm tt') } else { '?' }))" }
+} else { "  ok  no other OpenClaw programs running" }
+
+$h = Get-GatewayLockHolder
+switch ("$($h.State)") {
+    'blocker' { Warn "openclaw $($h.Kind) (PID $($h.Pid)) holds the gateway lock$(if ($h.Launcher) { ", started by $($h.Launcher)" })" }
+    'gateway' { "  ok  gateway lock held by the gateway (PID $($h.Pid))" }
+    default   { "  --  gateway lock: $($h.State)" }
+}
+
+foreach ($pair in @(@('npm global folder', $env:APPDATA), @('backup folder', $BackupDir))) {
+    try {
+        $root = [System.IO.Path]::GetPathRoot($pair[1])
+        $free = (New-Object System.IO.DriveInfo($root)).AvailableFreeSpace / 1GB
+        if ($free -lt 3) { Warn ("only {0:N1} GB free on {1} ({2})" -f $free, $root, $pair[0]) }
+        else { "  ok  {0:N0} GB free on {1} ({2})" -f $free, $root, $pair[0] }
+    } catch {}
+}
+$lastBackup = Get-ChildItem $BackupDir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($lastBackup) { "  --  last backup: {0:N0} MB, {1}" -f ($lastBackup.Length / 1MB), $lastBackup.LastWriteTime.ToString('MMM d h:mm tt') }
+
+try {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    if ($t.State -eq 'Disabled') { "  --  task '$TaskName' is Disabled -- the run re-enables it before starting the gateway" }
+    else { "  ok  task '$TaskName' exists ($($t.State))" }
+} catch { Warn "scheduled task '$TaskName' not found -- the gateway can't be restarted at the end" }
+try {
+    $w = Get-ScheduledTask -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction Stop
+    "  --  watchdog task: $($w.State)$(if ($w.State -ne 'Disabled') { ' (paused during the run, resumed after)' })"
+} catch {}
+"__WARN__:$warn"
+
+if ($resolved) {
+    ""
+    "RELEASE NOTES  (github.com/openclaw/openclaw, v$resolved)"
+    try {
+        $rel = Get-Json "https://api.github.com/repos/openclaw/openclaw/releases/tags/v$resolved"
+        $body = "$($rel.body)".Trim()
+        if (-not $body) { "  (the release has no notes)" }
+        else {
+            if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n... (cut -- full notes: $($rel.html_url))" }
+            $body = [regex]::Replace($body, '(?s)<!--.*?-->', '').Trim()
+            foreach ($l in ($body -split "`r?`n")) { "  $l" }
+        }
+    } catch { "  (no GitHub release found for v$resolved)" }
+}
+'@
+
+function Show-PreflightDialog([string]$Target, [string]$Action) {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Before you $($Action.ToLower()): pre-flight check"
+    $dlg.Size = New-Object System.Drawing.Size(720, 640)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(560, 420)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.MaximizeBox = $true
+    $dlg.MinimizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblHead = New-Object System.Windows.Forms.Label
+    $lblHead.Location = New-Object System.Drawing.Point(15, 12)
+    $lblHead.Size = New-Object System.Drawing.Size(675, 22)
+    $lblHead.Anchor = "Top, Left, Right"
+    $lblHead.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $lblHead.Text = "$Action OpenClaw to $Target -- checking..."
+    $dlg.Controls.Add($lblHead)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(15, 40)
+    $txt.Size = New-Object System.Drawing.Size(675, 470)
+    $txt.Anchor = "Top, Bottom, Left, Right"
+    $txt.Multiline = $true
+    $txt.ScrollBars = "Vertical"
+    $txt.ReadOnly = $true
+    $txt.BackColor = [System.Drawing.Color]::White
+    $txt.Font = New-Object System.Drawing.Font("Consolas", 9)
+    $dlg.Controls.Add($txt)
+
+    $chk = New-Object System.Windows.Forms.CheckBox
+    $chk.Location = New-Object System.Drawing.Point(15, 516)
+    $chk.Size = New-Object System.Drawing.Size(675, 22)
+    $chk.Anchor = "Bottom, Left, Right"
+    $chk.Text = "Close the other OpenClaw programs listed above first, and keep them closed during the run (recommended)"
+    $chk.Checked = $true
+    $chk.Visible = $false
+    $dlg.Controls.Add($chk)
+
+    $btnGo = New-Object System.Windows.Forms.Button
+    $btnGo.Location = New-Object System.Drawing.Point(480, 548)
+    $btnGo.Size = New-Object System.Drawing.Size(100, 30)
+    $btnGo.Anchor = "Bottom, Right"
+    $btnGo.Text = $Action
+    $btnGo.Enabled = $false
+    $btnGo.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    Set-FlatButtonStyle $btnGo -Primary $true
+    $dlg.Controls.Add($btnGo)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Location = New-Object System.Drawing.Point(590, 548)
+    $btnCancel.Size = New-Object System.Drawing.Size(100, 30)
+    $btnCancel.Anchor = "Bottom, Right"
+    $btnCancel.Text = "Cancel"
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    Set-FlatButtonStyle $btnCancel
+    $dlg.Controls.Add($btnCancel)
+    $dlg.CancelButton = $btnCancel
+
+    $nl = "`r`n"
+    $plan = @(
+        "WHAT THIS RUN WILL DO",
+        "  1. Pause the gateway watchdog so it can't restart the gateway mid-run",
+        "  2. Back up config, credentials, sessions and workspaces to $backupDir",
+        "     (openclaw backup create --verify), plus a copy of openclaw.json",
+        "  3. Stop the gateway (openclaw gateway stop --force) -- OpenClaw is offline from here",
+        "  4. Close other OpenClaw programs, if the box below is ticked",
+        "  5. npm install -g openclaw@<version>",
+        "  6. openclaw doctor --fix -- database migrations; usually minutes, stopped after 60",
+        "  7. Start task '$TaskName' and wait for port 18789 (up to 45 min while a gateway is alive)",
+        "  8. Resume the watchdog",
+        "")
+    $st = @{ Run = $null; Seen = 0; Lines = (New-Object System.Collections.Generic.List[string]); Resolved = $null; Strays = 0; Warn = -1; Started = (Get-Date) }
+    $st.Run = Start-BackgroundScript -ScriptText $preflightScriptText -ArgumentList @($Target, $backupDir, $TaskName)
+    $txt.Text = ($plan -join $nl) + "CHECKS$nl  ...running (needs npm and GitHub; a few seconds)"
+
+    $tick = New-Object System.Windows.Forms.Timer
+    $tick.Interval = 250
+    $tick.Add_Tick({
+      try {
+        $out = $st.Run.Output
+        $changed = $false
+        while ($st.Seen -lt $out.Count) {
+            $line = "$($out[$st.Seen])"; $st.Seen++
+            if ($line -like '__TARGET__:*') {
+                $parts = $line.Substring(11) -split '\|', 2
+                if ($parts[0]) { $st.Resolved = $parts[0] }
+                $from = $(if ($parts[1]) { "$($parts[1]) -> " } else { "" })
+                $lblHead.Text = "$Action OpenClaw: $from$(if ($st.Resolved) { $st.Resolved } else { $Target })"
+                for ($i = 0; $i -lt $plan.Count; $i++) {
+                    if ($plan[$i] -like '  5. npm install*') { $plan[$i] = "  5. npm install -g openclaw@$(if ($st.Resolved) { $st.Resolved } else { $Target })" }
+                }
+            } elseif ($line -like '__STRAYS__:*') {
+                $st.Strays = [int]$line.Substring(11)
+                $chk.Visible = ($st.Strays -gt 0)
+            } elseif ($line -like '__WARN__:*') {
+                $st.Warn = [int]$line.Substring(9)
+                $btnGo.Enabled = $true
+            } else { $st.Lines.Add($line) }
+            $changed = $true
+        }
+        $done = $st.Run.Async.IsCompleted
+        if ($changed -or $done) {
+            $tail = $(if ($done) { "" } else { "$nl  ...still checking" })
+            $txt.Text = ($plan -join $nl) + ($st.Lines -join $nl) + $tail
+        }
+        if ($done) {
+            $tick.Stop()
+            $btnGo.Enabled = $true
+            if ($st.Warn -gt 0) {
+                $lblHead.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
+                $lblHead.Text += "  ($($st.Warn) warning$(if ($st.Warn -ne 1) { 's' }) -- see '!' lines)"
+            } elseif ($st.Warn -eq 0) {
+                $lblHead.ForeColor = [System.Drawing.Color]::Green
+                $lblHead.Text += "  (all checks passed)"
+            }
+        } elseif (((Get-Date) - $st.Started).TotalSeconds -gt 30) {
+            $btnGo.Enabled = $true   # don't hold the run hostage to a slow network
+        }
+      } catch { Log "PREFLIGHT TICK ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $tick.Start()
+
+    $result = $dlg.ShowDialog($form)
+    $tick.Stop(); $tick.Dispose()
+    try {
+        if (-not $st.Run.Async.IsCompleted) { $null = $st.Run.PS.BeginStop($null, $null) } else { $st.Run.PS.Dispose() }
+    } catch {}
+    $dlg.Dispose()
+    if ($result -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+    Log "Pre-flight accepted: $Action to $(if ($st.Resolved) { $st.Resolved } else { $Target }), strays=$($st.Strays), warnings=$($st.Warn), stopOthers=$($chk.Checked)"
+    [PSCustomObject]@{
+        Target     = $(if ($st.Resolved) { $st.Resolved } else { $Target })
+        StopOthers = ($st.Strays -gt 0 -and $chk.Checked)
+    }
+}
+
 $btnUpgrade.Add_Click({
   try {
-    $stopOthers = Confirm-OtherOpenClawProcesses "the upgrade"
-    if ($null -eq $stopOthers) { return }
+    $pf = Show-PreflightDialog -Target $Version -Action "Upgrade"
+    if (-not $pf) { return }
+    $stopOthers = $pf.StopOthers
+    $target = $pf.Target
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30
     $lblStatus.Text = "Upgrading..."
     $script:jobKind = "upgrade"
-    Write-RunMarker "==== Upgrade Now started (target: $Version) ===="
-    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Version, $TaskName, $backupDir, $stopOthers)
+    Write-RunMarker "==== Upgrade Now started (target: $target) ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($target, $TaskName, $backupDir, $stopOthers)
     $timer.Start()
   } catch {
     Log "UPGRADE CLICK ERROR: $($_.Exception.Message)"
@@ -2101,14 +2817,14 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
 
 $btnRollback.Add_Click({
   try {
-    $target = Show-RollbackDialog -CurrentVersionText $lblCurrent.Text
-    if (-not $target) { return }
-    $confirm = [System.Windows.Forms.MessageBox]::Show(
-        "Install openclaw@$target over the current version?`n`nThis runs the same backup + stop + install + doctor --fix + restart sequence as Upgrade Now, just targeting $target instead of latest.",
-        "Confirm Rollback", "YesNo", "Warning")
-    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-    $stopOthers = Confirm-OtherOpenClawProcesses "the rollback"
-    if ($null -eq $stopOthers) { return }
+    $picked = Show-RollbackDialog -CurrentVersionText $lblCurrent.Text
+    if (-not $picked) { return }
+    # The pre-flight window is the confirmation: it spells out the backup + stop + install +
+    # doctor --fix + restart sequence, and warns when the target is a downgrade.
+    $pf = Show-PreflightDialog -Target $picked -Action "Rollback"
+    if (-not $pf) { return }
+    $target = $pf.Target
+    $stopOthers = $pf.StopOthers
     Disable-ActionButtons
     $txtLog.Clear()
     $progress.MarqueeAnimationSpeed = 30

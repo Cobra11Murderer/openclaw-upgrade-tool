@@ -95,6 +95,10 @@ try {
 Log "Loading WinForms assemblies"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# Without visual styles WinForms draws with the old common-controls look, where a Marquee
+# progress bar never animates -- the progress bar did nothing during every job until this was
+# added. Must run before the first window or control is created.
+[System.Windows.Forms.Application]::EnableVisualStyles()
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
@@ -341,9 +345,22 @@ Set-FlatButtonStyle $btnUpgrade -Primary $true
 $progress = New-Object System.Windows.Forms.ProgressBar
 $progress.Location = New-Object System.Drawing.Point(15, 254)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
-$progress.Style = "Marquee"
-$progress.MarqueeAnimationSpeed = 0
+$progress.Style = "Blocks"
+$progress.Value = 0
 $form.Controls.Add($progress)
+
+# Busy = a moving marquee; idle = an empty bar. Switching Style rather than only setting the
+# marquee speed to 0, which under visual styles leaves a frozen stripe that looks like progress.
+function Set-Busy([bool]$on) {
+    if ($on) {
+        $progress.Style = "Marquee"
+        $progress.MarqueeAnimationSpeed = 30
+    } else {
+        $progress.MarqueeAnimationSpeed = 0
+        $progress.Style = "Blocks"
+        $progress.Value = 0
+    }
+}
 
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Location = New-Object System.Drawing.Point(15, 284)
@@ -1341,11 +1358,13 @@ function Update-WatchdogButton {
     try {
         $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
         if ($t.State -eq "Disabled") {
-            $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: OFF (enable)"
+            $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: OFF"
+            $toolTip.SetToolTip($btnToggleWatchdog, "The auto-restart watchdog is OFF -- click to turn it back on. If the gateway goes down, nothing restarts it while it's off.")
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkRed
             $script:watchdogDisabled = $true
         } else {
-            $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: ON (disable)"
+            $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: ON"
+            $toolTip.SetToolTip($btnToggleWatchdog, "The auto-restart watchdog is ON -- click to turn it off. Every action below pauses and resumes it automatically; turn it off only to leave it off on purpose.")
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkGreen
             $script:watchdogDisabled = $false
         }
@@ -1765,7 +1784,7 @@ $form.Add_Shown({
             # orange gateway-label warning is persistent, but a popup right on launch is the one
             # thing hard enough to miss that it's worth interrupting for.
             [System.Windows.Forms.MessageBox]::Show(
-                "The OpenClaw Gateway Watchdog is currently disabled.`n`nIf the gateway goes down, nothing will automatically bring it back up.`n`nClick 'Watchdog: OFF (enable)' to turn it back on, unless you're leaving it off on purpose.",
+                "The OpenClaw Gateway Watchdog is currently disabled.`n`nIf the gateway goes down, nothing will automatically bring it back up.`n`nClick 'Watchdog: OFF' to turn it back on, unless you're leaving it off on purpose.",
                 "Watchdog is off", "OK", "Warning") | Out-Null
         }
         Start-VersionCheck
@@ -2656,7 +2675,7 @@ $btnUpgrade.Add_Click({
     $target = $pf.Target
     Disable-ActionButtons
     $txtLog.Clear()
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $lblStatus.Text = "Upgrading..."
     $script:jobKind = "upgrade"
     Write-RunMarker "==== Upgrade Now started (target: $target) ===="
@@ -2664,7 +2683,7 @@ $btnUpgrade.Add_Click({
     $timer.Start()
   } catch {
     Log "UPGRADE CLICK ERROR: $($_.Exception.Message)"
-    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    Set-Busy $false; Enable-ActionButtons
     $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
   }
 })
@@ -2673,7 +2692,7 @@ $btnUpdatePlugins.Add_Click({
   try {
     Disable-ActionButtons
     $txtLog.Clear()
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $lblStatus.Text = "Updating plugins..."
     $script:jobKind = "plugins"
     Write-RunMarker "==== Update Plugins started ===="
@@ -2681,7 +2700,7 @@ $btnUpdatePlugins.Add_Click({
     $timer.Start()
   } catch {
     Log "PLUGINS CLICK ERROR: $($_.Exception.Message)"
-    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    Set-Busy $false; Enable-ActionButtons
     $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
   }
 })
@@ -2692,7 +2711,7 @@ $btnRunDoctor.Add_Click({
     if ($null -eq $stopOthers) { return }
     Disable-ActionButtons
     $txtLog.Clear()
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $lblStatus.Text = "Running doctor..."
     $script:jobKind = "doctor"
     Write-RunMarker "==== Run Doctor started ===="
@@ -2700,7 +2719,7 @@ $btnRunDoctor.Add_Click({
     $timer.Start()
   } catch {
     Log "DOCTOR CLICK ERROR: $($_.Exception.Message)"
-    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    Set-Busy $false; Enable-ActionButtons
     $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
   }
 })
@@ -2709,7 +2728,7 @@ $btnRestartGateway.Add_Click({
   try {
     Disable-ActionButtons
     $txtLog.Clear()
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $lblStatus.Text = "Restarting gateway..."
     $script:jobKind = "restart"
     Write-RunMarker "==== Restart Gateway started ===="
@@ -2717,7 +2736,7 @@ $btnRestartGateway.Add_Click({
     $timer.Start()
   } catch {
     Log "RESTART CLICK ERROR: $($_.Exception.Message)"
-    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    Set-Busy $false; Enable-ActionButtons
     $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
   }
 })
@@ -2827,7 +2846,7 @@ $btnRollback.Add_Click({
     $stopOthers = $pf.StopOthers
     Disable-ActionButtons
     $txtLog.Clear()
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $lblStatus.Text = "Rolling back to $target..."
     $script:jobKind = "rollback"
     Write-RunMarker "==== Rollback to $target started ===="
@@ -2835,7 +2854,7 @@ $btnRollback.Add_Click({
     $timer.Start()
   } catch {
     Log "ROLLBACK CLICK ERROR: $($_.Exception.Message)"
-    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    Set-Busy $false; Enable-ActionButtons
     $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
   }
 })
@@ -2887,7 +2906,7 @@ $portalTimer.Add_Tick({
         return
     }
     $portalTimer.Stop()
-    if (-not $script:bgRun) { $progress.MarqueeAnimationSpeed = 0 }
+    if (-not $script:bgRun) { Set-Busy $false }
     $result = ""
     try { $script:portalRun.PS.EndInvoke($script:portalRun.Async) | Out-Null } catch {}
     foreach ($o in $script:portalRun.Output) { if ("$o" -like "__PORTAL__:*") { $result = "$o" } }
@@ -2911,7 +2930,7 @@ $portalTimer.Add_Tick({
     $lblStatus.ForeColor = [System.Drawing.Color]::Red
     $script:portalRun = $null
     $portalTimer.Stop()
-    if (-not $script:bgRun) { $progress.MarqueeAnimationSpeed = 0 }
+    if (-not $script:bgRun) { Set-Busy $false }
   }
   if (-not $script:bgRun) { $btnOpenPortal.Enabled = $true }
 })
@@ -2930,7 +2949,7 @@ $btnOpenPortal.Add_Click({
     $btnOpenPortal.Enabled = $false
     $lblStatus.Text = "Opening portal..."
     $lblStatus.ForeColor = [System.Drawing.Color]::Black
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $script:portalStarted = Get-Date
     $script:portalRun = Start-BackgroundScript -ScriptText $portalScriptText -ArgumentList @()
     $portalTimer.Start()
@@ -2951,7 +2970,7 @@ $btnClearCache.Add_Click({
     if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     Disable-ActionButtons
     $txtLog.Clear()
-    $progress.MarqueeAnimationSpeed = 30
+    Set-Busy $true
     $lblStatus.Text = "Clearing cache..."
     $script:jobKind = "cache"
     Write-RunMarker "==== Clear Cache started ===="
@@ -2959,7 +2978,7 @@ $btnClearCache.Add_Click({
     $timer.Start()
   } catch {
     Log "CLEAR CACHE CLICK ERROR: $($_.Exception.Message)"
-    $progress.MarqueeAnimationSpeed = 0; Enable-ActionButtons
+    Set-Busy $false; Enable-ActionButtons
     $lblStatus.Text = "Could not start -- see log."; $lblStatus.ForeColor = [System.Drawing.Color]::Red
   }
 })
@@ -3007,7 +3026,7 @@ $timer.Add_Tick({
         }
         $script:bgRun.PS.Dispose()
         $timer.Stop()
-        $progress.MarqueeAnimationSpeed = 0
+        Set-Busy $false
         $script:bgRun = $null
         Enable-ActionButtons
         if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*") {
@@ -3026,7 +3045,7 @@ $timer.Add_Tick({
     Log "$($_.ScriptStackTrace)"
     # Recover rather than leave the UI stuck mid-job with buttons disabled forever.
     $timer.Stop()
-    $progress.MarqueeAnimationSpeed = 0
+    Set-Busy $false
     if ($script:bgRun) { try { $script:bgRun.PS.Dispose() } catch {} }
     $script:bgRun = $null
     Enable-ActionButtons

@@ -20,6 +20,9 @@ Behavior:
   the gateway go down, or before it stops a lock holder.
 - Each DOWN line also says who holds the gateway state lock -- an OpenClaw command running
   locally while the gateway is down keeps any new gateway from starting.
+- Once the gateway has been down 8+ minutes, if an OpenClaw command (not a gateway) has held
+  the gateway state lock for 10+ minutes, stops it (after a snapshot) before restarting -- the
+  restarted gateway would otherwise just wait on the lock. -UnblockAfterMin 0 turns this off.
 - Twice a day while the gateway is up, checks npm for a newer OpenClaw and notifies once per
   new version.
 
@@ -37,7 +40,11 @@ param(
     # snapshot is skipped when another was taken in the last 10 minutes (same outage).
     [switch]$SnapshotOnly,
     [string]$Reason = "requested",
-    [switch]$Force
+    [switch]$Force,
+    # Auto-unblock: once the gateway has been down long enough to restart it, an OpenClaw
+    # command (not a gateway) that has held the gateway state lock for this many minutes is
+    # stopped first -- otherwise the restarted gateway just waits on the lock. 0 turns it off.
+    [int]$UnblockAfterMin = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,25 +54,52 @@ $snapRoot = "$logDir\gateway-down"
 $lockPath = "$env:USERPROFILE\.openclaw\tmp\openclaw\gateway.state.lock"
 $snapKeep = 30
 
-# One line on who holds OpenClaw's gateway state lock. Same idea as Get-GatewayLockHolder in
-# upgrade-gui.ps1 (kept separate: this script must run on its own from Task Scheduler).
-function Get-LockHolderText {
-    if (-not (Test-Path -LiteralPath $lockPath)) { return "no lock file" }
+# Who holds OpenClaw's gateway state lock. Same idea as Get-GatewayLockHolder in upgrade-gui.ps1
+# (kept separate: this script must run on its own from Task Scheduler). The holder is often a
+# respawned child whose own command line is just `node --import data:...`, so the OpenClaw
+# command and the program that launched it come from walking up its parents. TopPid is the
+# outermost OpenClaw process -- killing its tree removes the holder. Kind is $null when the
+# command lines can't be read (an elevated process seen from this non-elevated task).
+function Get-LockHolder {
+    if (-not (Test-Path -LiteralPath $lockPath)) { return [pscustomobject]@{ State = 'none'; Text = 'no lock file' } }
     try {
         $fs = [System.IO.File]::Open($lockPath, 'Open', 'Read', 'ReadWrite, Delete')
         try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         $lock = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
-    } catch { return "lock file unreadable: $($_.Exception.Message)" }
-    $lockPid = [int]$lock.pid
-    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$lockPid" -ErrorAction SilentlyContinue
-    if (-not $p) { return "role=$($lock.role) PID $lockPid (not running -- stale)" }
-    $cmd = "$($p.CommandLine)"
-    $kind = if ($cmd -match 'index\.js"?\s+gateway') { 'gateway' } elseif ($cmd -match 'openclaw\.mjs"?\s+([\w-]+)') { $Matches[1] } else { $null }
-    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$p.ParentProcessId)" -ErrorAction SilentlyContinue
-    if (-not $kind -and $parent -and "$($parent.CommandLine)" -match 'openclaw\.mjs"?\s+([\w-]+)') { $kind = $Matches[1] }
-    $by = if ($parent) { ", parent $($parent.Name) PID $($parent.ProcessId)" } else { "" }
-    "role=$($lock.role) PID $lockPid ($(if ($kind) { "openclaw $kind" } else { $p.Name }), started $($p.CreationDate)$by)"
+    } catch { return [pscustomobject]@{ State = 'unreadable'; Text = "lock file unreadable: $($_.Exception.Message)" } }
+    $h = [ordered]@{ State = ''; Text = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Kind = $null; TopPid = 0; Started = $null; Launcher = $null }
+    $byId = @{}
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $byId[[int]$p.ProcessId] = $p }
+    $proc = $byId[$h.Pid]
+    if (-not $proc) {
+        $h.State = 'stale'; $h.Text = "role=$($h.Role) PID $($h.Pid) (not running -- stale)"
+        return [pscustomobject]$h
+    }
+    $top = $proc; $cur = $proc
+    for ($i = 0; $i -lt 12 -and $cur; $i++) {
+        $cl = "$($cur.CommandLine)"
+        if ($cl -match 'index\.js"?\s+gateway') { if (-not $h.Kind) { $h.Kind = 'gateway' }; $top = $cur }
+        elseif ($cl -match 'openclaw\.mjs"?\s+([\w-]+)') { if (-not $h.Kind) { $h.Kind = $Matches[1] }; $top = $cur }
+        elseif ($cur.Name -in @('node.exe', 'cmd.exe', 'conhost.exe') -or ($cur.Name -in @('powershell.exe', 'pwsh.exe') -and $cl -match 'openclaw')) { }
+        else {
+            $script_ = if ($cl -match '([^\\/"\s]+\.(py|ps1|js|mjs|cjs|ts|sh|cmd|bat|vbs))\b') { " $($Matches[1])" } else { '' }
+            $h.Launcher = "$($cur.Name -replace '\.exe$', '')$script_ (PID $($cur.ProcessId))"
+            break
+        }
+        $parent = $byId[[int]$cur.ParentProcessId]
+        if (-not $parent -or [int]$parent.ProcessId -eq [int]$cur.ProcessId -or
+            ($parent.CreationDate -and $cur.CreationDate -and $parent.CreationDate -gt $cur.CreationDate)) { break }
+        $cur = $parent
+    }
+    $h.TopPid = [int]$top.ProcessId
+    $h.Started = $top.CreationDate
+    $h.State = if ($h.Role -eq 'gateway' -or $h.Kind -eq 'gateway') { 'gateway' } else { 'blocker' }
+    $what = if ($h.Kind) { "openclaw $($h.Kind)" } else { "$($proc.Name), command line unreadable" }
+    $from = if ($h.Launcher) { ", from $($h.Launcher)" } else { '' }
+    $h.Text = "role=$($h.Role) PID $($h.Pid) ($what, started $($h.Started)$from)"
+    [pscustomobject]$h
 }
+function Get-LockHolderText { (Get-LockHolder).Text }
 
 function Test-GatewayPortOpen {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -296,11 +330,37 @@ if ($up) {
         if ($sinceLastRestart -lt $restartCooldownMin) { $canRestart = $false }
     }
 
+    # Auto-unblock (real incidents 2026-12-11, twice): with the gateway down, OpenClaw commands
+    # run OpenClaw themselves and take its state lock, and every restart then waits behind them.
+    # Only ever stops a confirmed non-gateway OpenClaw command, never one whose command line
+    # can't be read, and only after it has held on for $UnblockAfterMin minutes.
+    if ($UnblockAfterMin -gt 0 -and $downMin -ge $restartAfterMin) {
+        try {
+            $h = Get-LockHolder
+            $heldMin = if ($h.Started) { ($now - $h.Started).TotalMinutes } else { 0 }
+            if ($h.State -eq 'blocker' -and $h.Kind -and $heldMin -ge $UnblockAfterMin) {
+                $snap = New-GatewaySnapshot "before auto-unblock of openclaw $($h.Kind) PID $($h.Pid)" $true
+                $null = & taskkill.exe /T /F /PID $h.TopPid 2>&1
+                if ($h.TopPid -ne $h.Pid) { try { Stop-Process -Id $h.Pid -Force -ErrorAction Stop } catch {} }
+                Start-Sleep -Seconds 1
+                if (Get-Process -Id $h.Pid -ErrorAction SilentlyContinue) {
+                    Write-Log ("UNBLOCK FAILED: couldn't stop {0} (held the lock {1:N0} min). Snapshot: {2}" -f $h.Text, $heldMin, $snap)
+                } else {
+                    Write-Log ("UNBLOCK: stopped {0} -- it held the gateway lock for {1:N0} min. Snapshot: {2}" -f $h.Text, $heldMin, $snap)
+                    Send-Toast 'OpenClaw gateway unblocked' ("Stopped openclaw {0} (PID {1}), which had kept the gateway from starting for {2:N0} min." -f $h.Kind, $h.Pid, $heldMin)
+                    $canRestart = $true   # the last restart attempt was waiting on that lock
+                }
+            } elseif ($h.State -eq 'blocker' -and -not $h.Kind) {
+                Write-Log "Lock holder PID $($h.Pid) not stopped: its command line can't be read (elevated?), so it can't be confirmed as an OpenClaw command."
+            }
+        } catch { Write-Log "auto-unblock failed: $($_.Exception.Message)" }
+    }
+
     if ($downMin -ge $restartAfterMin -and $canRestart) {
         Write-Log "Attempting automatic restart via '$GatewayTaskName' scheduled task (non-blocking)."
         Send-Toast 'OpenClaw gateway' 'Attempting automatic restart...'
         try {
-            Start-ScheduledTask -TaskName $GatewayTaskName
+            Start-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop
         } catch {
             Write-Log "restart invocation failed: $_"
         }

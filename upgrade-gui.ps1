@@ -42,6 +42,19 @@ try {
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Log "isAdmin=$isAdmin"
+
+# Single instance. With tray mode the tool is often already running with its window hidden, so a
+# second launch asks that copy to show itself and exits. The running copy creates this event with
+# access for the current user, so even a non-elevated launch can signal it -- no UAC prompt.
+$showEventName = 'Local\OpenClawUpgradeTool.Show'
+try {
+    $existing = [System.Threading.EventWaitHandle]::OpenExisting($showEventName)
+    [void]$existing.Set()
+    $existing.Dispose()
+    Log "Already running -- asked the running copy to show its window; exiting"
+    exit
+} catch {}
+
 if (-not $isAdmin) {
     Log "Not elevated -- requesting UAC relaunch"
     # Elevate via elevate-hidden.vbs (ShellExecute "runas" + hidden window style) rather than
@@ -84,6 +97,22 @@ try {
 } catch {
     Log "Could not hide console: $($_.Exception.Message)"
 }
+try {
+    $evSec = New-Object System.Security.AccessControl.EventWaitHandleSecurity
+    $evSec.AddAccessRule((New-Object System.Security.AccessControl.EventWaitHandleAccessRule(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+        [System.Security.AccessControl.EventWaitHandleRights]'Synchronize, Modify', 'Allow')))
+    $evCreated = $false
+    $script:showEvent = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', $showEventName, [ref]$evCreated, $evSec)
+    if (-not $evCreated) {
+        [void]$script:showEvent.Set()
+        Log "Another copy started at the same moment -- asked it to show; exiting"
+        exit
+    }
+} catch {
+    Log "Could not create the single-instance event: $($_.Exception.Message)"
+    $script:showEvent = $null
+}
 # Without its own AppUserModelID this process is grouped under powershell.exe on the taskbar,
 # which shows PowerShell's icon instead of the window's own app.ico. Must run before any window.
 try {
@@ -102,7 +131,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.6.0"
+$toolVersion = "1.7.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -158,6 +187,9 @@ try {
 # saved position would be off-screen (e.g. a monitor was unplugged since last run).
 $prefsFile = "$PSScriptRoot\upgrade-gui-prefs.json"
 $script:tourShownBefore = $false
+# Tray mode (default on): closing the window keeps the tool running in the notification area.
+$script:trayMode = $true
+$script:reallyExit = $false
 try {
     if (Test-Path $prefsFile) {
         $prefs = Get-Content $prefsFile -Raw | ConvertFrom-Json
@@ -168,11 +200,14 @@ try {
             $form.Location = $pt
         }
         if ($prefs.tourShown) { $script:tourShownBefore = $true }
+        if ($null -ne $prefs.trayMode) { $script:trayMode = [bool]$prefs.trayMode }
+        $script:trayHintShown = [bool]$prefs.trayHintShown
     }
 } catch { Log "Could not restore window position: $($_.Exception.Message)" }
 $form.Add_FormClosing({
     try {
-        [PSCustomObject]@{ x = $form.Location.X; y = $form.Location.Y; tourShown = $true } | ConvertTo-Json | Set-Content -Path $prefsFile
+        [PSCustomObject]@{ x = $form.Location.X; y = $form.Location.Y; tourShown = $true
+                           trayMode = $script:trayMode; trayHintShown = [bool]$script:trayHintShown } | ConvertTo-Json | Set-Content -Path $prefsFile
     } catch {}
 }.GetNewClosure())
 
@@ -407,6 +442,14 @@ $linkTour.Text = "Take a Tour"
 $linkTour.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkTour)
 
+$linkUptime = New-Object System.Windows.Forms.LinkLabel
+$linkUptime.Location = New-Object System.Drawing.Point(220, 585)
+$linkUptime.Size = New-Object System.Drawing.Size(135, 20)
+$linkUptime.Text = "Uptime history"
+$linkUptime.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($linkUptime)
+$toolTip.SetToolTip($linkUptime, "Gateway uptime and every outage the watchdog has logged, with what caused it.")
+
 $linkCheckUpdate = New-Object System.Windows.Forms.LinkLabel
 $linkCheckUpdate.Location = New-Object System.Drawing.Point(355, 585)
 $linkCheckUpdate.Size = New-Object System.Drawing.Size(180, 20)
@@ -417,7 +460,7 @@ $form.Controls.Add($linkCheckUpdate)
 
 $linkAbout.Add_Click({
     [System.Windows.Forms.MessageBox]::Show(
-        "OpenClaw Upgrade Tool`nVersion $toolVersion`n`nA one-click upgrade/maintenance GUI for a local OpenClaw gateway on Windows.`n`nhttps://github.com/Cobra11Murderer/openclaw-upgrade-tool`n`nPress F5 to refresh status, Esc to close.",
+        "OpenClaw Upgrade Tool`nVersion $toolVersion`n`nA one-click upgrade/maintenance GUI for a local OpenClaw gateway on Windows.`n`nhttps://github.com/Cobra11Murderer/openclaw-upgrade-tool`n`nPress F5 to refresh status, Esc to close (or hide to the tray).",
         "About OpenClaw Upgrade Tool", "OK", "Information") | Out-Null
 }.GetNewClosure())
 
@@ -903,6 +946,252 @@ function Show-CrashViewer {
     $crashForm.Show() | Out-Null
 }
 
+# --- Uptime history -----------------------------------------------------------------------------
+# Built from the watchdog's own monthly logs (~\.openclaw\logs\watchdog-yyyy-MM.log): an outage
+# runs from a RECOVERED line's "down since" (or the first DOWN line's time minus its "down for")
+# to that RECOVERED line. The watchdog probes every 5 minutes, so starts and ends are +-5 min.
+# Stretches with no watchdog line for 15+ minutes inside an outage mean the watchdog itself wasn't
+# running (PC asleep or off) and are reported as "not observed" instead of counted as downtime.
+# Jobs this tool runs pause the watchdog, so planned downtime (upgrades) isn't counted either.
+$uptimeSrc = @'
+function Get-OutageHistory {
+    $logDir = "$env:USERPROFILE\.openclaw\logs"
+    $crashes = @(Get-ChildItem "$logDir\stability" -Filter *.json -ErrorAction SilentlyContinue | ForEach-Object {
+        [PSCustomObject]@{ Time = $_.LastWriteTime; Reason = (($_.Name -replace '^openclaw-stability-.*?Z-\d+-', '') -replace '\.json$', '') } })
+    $snaps = @(Get-ChildItem "$logDir\gateway-down" -Directory -ErrorAction SilentlyContinue)
+    $outages = New-Object System.Collections.ArrayList
+    $open = $null
+    $prevTime = $null
+    $firstSeen = $null
+    $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+    foreach ($f in @(Get-ChildItem $logDir -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        foreach ($line in [System.IO.File]::ReadAllLines($f.FullName)) {
+            if ($line -notmatch '^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.*)$') { continue }
+            $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $culture)
+            $msg = $Matches[2]
+            if (-not $firstSeen) { $firstSeen = $t }
+            if ($open -and $prevTime -and ($t - $prevTime).TotalMinutes -gt 15) { $open.Unobserved += ($t - $prevTime).TotalMinutes - 5 }
+            if ($msg -match '^DOWN: .*down for ([\d,.]+) min') {
+                if (-not $open) {
+                    $mins = [double]($Matches[1] -replace ',', '')
+                    $open = [PSCustomObject]@{ Start = $t.AddMinutes(-$mins); End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Unobserved = 0.0; Probes = 0 }
+                }
+                $open.Probes++
+                if ($msg -match 'Lock: (role=(?!gateway)\S+ PID \d+ \((openclaw [\w-]+)[^)]*\)?.*)$' -and -not $open.Lock) { $open.Lock = $Matches[2] + ($(if ($msg -match 'from ([^()]+?) \(PID') { " from $($Matches[1])" } else { "" })) }
+            } elseif ($msg -match '^Attempting automatic') {
+                if ($open) { $open.Restarts++ }
+            } elseif ($msg -match '^UNBLOCK: stopped .*?\((openclaw [\w-]+)') {
+                if ($open) { $open.Unblocked = $Matches[1] }
+            } elseif ($msg -match '^RECOVERED: .*down since (.+?)\)\.?$') {
+                $since = $null
+                try { $since = [datetime]::Parse($Matches[1], $culture) } catch {}
+                if (-not $open) { $open = [PSCustomObject]@{ Start = $since; End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Unobserved = 0.0; Probes = 0 } }
+                if ($since -and $since -lt $open.Start) { $open.Start = $since }
+                if (-not $open.Start) { $open.Start = $t }
+                $open.End = $t
+                [void]$outages.Add($open)
+                $open = $null
+            }
+            $prevTime = $t
+        }
+    }
+    if ($open) {
+        $now = Get-Date
+        if (($now - $prevTime).TotalMinutes -gt 15) { $open.Unobserved += ($now - $prevTime).TotalMinutes - 5 }
+        [void]$outages.Add($open)
+    }
+    foreach ($o in $outages) {
+        $end = $(if ($o.End) { $o.End } else { Get-Date })
+        $total = ($end - $o.Start).TotalMinutes
+        $o | Add-Member -NotePropertyName Minutes -NotePropertyValue ([math]::Max(0.0, $total - $o.Unobserved))
+        # Plain loops, not Where-Object: this runs per outage and the pipeline version took ~1s.
+        $crash = $null; $snap = $null
+        foreach ($c in $crashes) { if ($c.Time -ge $o.Start.AddMinutes(-10) -and $c.Time -le $end) { $crash = $c; break } }
+        foreach ($d in $snaps) { if ($d.CreationTime -ge $o.Start.AddMinutes(-1) -and $d.CreationTime -le $end.AddMinutes(1) -and (-not $snap -or $d.CreationTime -lt $snap.CreationTime)) { $snap = $d } }
+        $cause = $(if (-not $o.End) { "ongoing" }
+                   elseif ($o.Unblocked) { "auto-unblocked: $($o.Unblocked) held the lock" }
+                   elseif ($o.Lock) { "blocked by $($o.Lock)" }
+                   elseif ($crash) { "crash: $($crash.Reason)" }
+                   elseif ($o.Restarts) { "restarted by the watchdog" }
+                   else { "came back on its own" })
+        $o | Add-Member -NotePropertyName Cause -NotePropertyValue $cause
+        $o | Add-Member -NotePropertyName Snapshot -NotePropertyValue $(if ($snap) { $snap.FullName } else { $null })
+    }
+    [PSCustomObject]@{ Outages = $outages; Since = $firstSeen }
+}
+
+function Get-UptimePercent($history, [double]$days) {
+    $now = Get-Date
+    $from = $now.AddDays(-$days)
+    if ($history.Since -and $history.Since -gt $from) { $from = $history.Since }
+    $span = ($now - $from).TotalMinutes
+    if ($span -le 0) { return $null }
+    $down = 0.0; $count = 0
+    foreach ($o in $history.Outages) {
+        $end = $(if ($o.End) { $o.End } else { $now })
+        if ($end -le $from) { continue }
+        $start = $(if ($o.Start -lt $from) { $from } else { $o.Start })
+        $part = ($end - $start).TotalMinutes
+        $full = ($end - $o.Start).TotalMinutes
+        # Scale out the unobserved share so the PC being asleep isn't counted as downtime.
+        if ($full -gt 0) { $part *= $o.Minutes / $full }
+        $down += $part; $count++
+    }
+    # 0.0, not 0: [math]::Max(0, <double>) picks the int overload and rounds the percentage.
+    [PSCustomObject]@{ Percent = [math]::Max(0.0, 100 * (1 - $down / $span)); DownMinutes = $down; Count = $count }
+}
+
+function Format-Minutes([double]$m) {
+    if ($m -lt 1) { return "<1 min" }
+    if ($m -lt 90) { return "{0:N0} min" -f $m }
+    if ($m -lt 2880) { return "{0:N1} h" -f ($m / 60) }
+    "{0:N1} days" -f ($m / 1440)
+}
+'@
+. ([scriptblock]::Create($uptimeSrc))
+
+# The footer figure is computed in a Runspace (reading months of logs takes a moment) and
+# filled in when ready -- never on the UI thread at startup.
+$script:uptimeRun = $null
+$uptimeTimer = New-Object System.Windows.Forms.Timer
+$uptimeTimer.Interval = 300
+$uptimeTimer.Add_Tick({
+  try {
+    if (-not $script:uptimeRun -or -not $script:uptimeRun.Async.IsCompleted) { return }
+    $uptimeTimer.Stop()
+    $run = $script:uptimeRun; $script:uptimeRun = $null
+    try { $run.PS.EndInvoke($run.Async) | Out-Null } catch {}
+    $u = @($run.Output) | Where-Object { $_ -isnot [string] } | Select-Object -Last 1
+    $run.PS.Dispose()
+    if ($u) {
+        $linkUptime.Text = "Uptime 7d: {0:N1}%" -f $u.Percent
+        $linkUptime.LinkColor = $(if ($u.Percent -ge 99) { [System.Drawing.Color]::Green } elseif ($u.Percent -ge 95) { [System.Drawing.Color]::FromArgb(255, 200, 100, 0) } else { [System.Drawing.Color]::DarkRed })
+        $toolTip.SetToolTip($linkUptime, ("Gateway uptime over the last 7 days: {0:N2}%, {1} outage(s), {2} down. Click for the full history." -f $u.Percent, $u.Count, (Format-Minutes $u.DownMinutes)))
+    }
+  } catch { Log "UPTIME LINK ERROR: $($_.Exception.Message)"; $script:uptimeRun = $null }
+})
+function Update-UptimeLink {
+    if ($script:uptimeRun) { return }
+    $script:uptimeRun = Start-BackgroundScript -ScriptText ($uptimeSrc + "`r`nGet-UptimePercent (Get-OutageHistory) 7`r`n") -ArgumentList @()
+    $uptimeTimer.Start()
+}
+
+function Show-UptimeHistory {
+    $hist = Get-OutageHistory
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Gateway Uptime"
+    $dlg.Size = New-Object System.Drawing.Size(860, 560)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(640, 400)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $parts = foreach ($w in @(@('24 hours', 1), @('7 days', 7), @('30 days', 30))) {
+        $u = Get-UptimePercent $hist $w[1]
+        if ($u) { "{0}: {1:N2}%  ({2} outage{3}, {4})" -f $w[0], $u.Percent, $u.Count, $(if ($u.Count -ne 1) { 's' } else { '' }), (Format-Minutes $u.DownMinutes) }
+    }
+    $lblSum = New-Object System.Windows.Forms.Label
+    $lblSum.Location = New-Object System.Drawing.Point(15, 12)
+    $lblSum.Size = New-Object System.Drawing.Size(815, 20)
+    $lblSum.Anchor = "Top, Left, Right"
+    $lblSum.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblSum.Text = $(if ($parts) { $parts -join ("   " + [char]0x00B7 + "   ") } else { "No watchdog log yet." })
+    $dlg.Controls.Add($lblSum)
+
+    # Last 7 days as a strip: green = up, red = down, gray = not observed (before logging began).
+    $strip = New-Object System.Windows.Forms.Panel
+    $strip.Location = New-Object System.Drawing.Point(15, 38)
+    $strip.Size = New-Object System.Drawing.Size(815, 46)
+    $strip.Anchor = "Top, Left, Right"
+    $dlg.Controls.Add($strip)
+    $strip.Add_Paint({
+        param($sender, $e)
+        try {
+            $g = $e.Graphics
+            $w = $sender.Width; $barH = 22
+            $now = Get-Date; $from = $now.AddDays(-7); $span = 7 * 1440.0
+            $xOf = { param($t) [int](($t - $from).TotalMinutes / $span * ($w - 1)) }
+            $g.FillRectangle([System.Drawing.Brushes]::MediumSeaGreen, 0, 0, $w, $barH)
+            if ($hist.Since -and $hist.Since -gt $from) { $g.FillRectangle([System.Drawing.Brushes]::Gainsboro, 0, 0, (& $xOf $hist.Since), $barH) }
+            foreach ($o in $hist.Outages) {
+                $end = $(if ($o.End) { $o.End } else { $now })
+                if ($end -le $from) { continue }
+                $x1 = & $xOf $(if ($o.Start -lt $from) { $from } else { $o.Start })
+                $x2 = & $xOf $end
+                $g.FillRectangle([System.Drawing.Brushes]::Firebrick, $x1, 0, [math]::Max(2, $x2 - $x1), $barH)
+            }
+            $font = New-Object System.Drawing.Font("Segoe UI", 7.5)
+            for ($d = 0; $d -le 7; $d++) {
+                $t = $now.Date.AddDays(-$d)
+                if ($t -lt $from) { continue }
+                $x = & $xOf $t
+                $g.DrawLine([System.Drawing.Pens]::White, $x, 0, $x, $barH)
+                $g.DrawString($t.ToString('ddd d'), $font, [System.Drawing.Brushes]::DimGray, $x + 2, $barH + 4)
+            }
+            $font.Dispose()
+        } catch {}
+    }.GetNewClosure())
+    $strip.Add_Resize({ $strip.Invalidate() }.GetNewClosure())
+
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Location = New-Object System.Drawing.Point(15, 90)
+    $list.Size = New-Object System.Drawing.Size(815, 380)
+    $list.Anchor = "Top, Bottom, Left, Right"
+    $list.View = "Details"
+    $list.FullRowSelect = $true
+    $list.GridLines = $true
+    [void]$list.Columns.Add("Started", 130)
+    [void]$list.Columns.Add("Down", 70)
+    [void]$list.Columns.Add("Cause", 330)
+    [void]$list.Columns.Add("Notes", 260)
+    foreach ($o in ($hist.Outages | Sort-Object Start -Descending)) {
+        $item = New-Object System.Windows.Forms.ListViewItem($o.Start.ToString('yyyy-MM-dd HH:mm'))
+        [void]$item.SubItems.Add((Format-Minutes $o.Minutes))
+        [void]$item.SubItems.Add($o.Cause)
+        $notes = @()
+        if ($o.Restarts) { $notes += "$($o.Restarts) restart attempt$(if ($o.Restarts -ne 1) { 's' })" }
+        if ($o.Unobserved -ge 15) { $notes += "$(Format-Minutes $o.Unobserved) unobserved (PC off?)" }
+        if ($o.Snapshot) { $notes += "snapshot -- double-click" }
+        [void]$item.SubItems.Add(($notes -join "; "))
+        $item.Tag = $o.Snapshot
+        if (-not $o.End) { $item.ForeColor = [System.Drawing.Color]::DarkRed }
+        elseif ($o.Cause -like 'blocked*' -or $o.Cause -like 'auto-unblocked*' -or $o.Cause -like 'crash*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
+        [void]$list.Items.Add($item)
+    }
+    $list.Add_DoubleClick({
+        try {
+            $sel = $list.SelectedItems
+            if ($sel.Count -and $sel[0].Tag) { Start-Process explorer.exe "`"$($sel[0].Tag)`"" }
+        } catch {}
+    }.GetNewClosure())
+    $dlg.Controls.Add($list)
+
+    $lblNote = New-Object System.Windows.Forms.Label
+    $lblNote.Location = New-Object System.Drawing.Point(15, 476)
+    $lblNote.Size = New-Object System.Drawing.Size(690, 32)
+    $lblNote.Anchor = "Bottom, Left, Right"
+    $lblNote.ForeColor = [System.Drawing.Color]::DimGray
+    $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }), so times are +-5 min. Upgrades and other jobs pause the watchdog and aren't counted. Time with no checks at all (PC asleep or off) isn't counted as downtime."
+    $dlg.Controls.Add($lblNote)
+
+    $btnLog = New-Object System.Windows.Forms.Button
+    $btnLog.Location = New-Object System.Drawing.Point(715, 478)
+    $btnLog.Size = New-Object System.Drawing.Size(115, 28)
+    $btnLog.Anchor = "Bottom, Right"
+    $btnLog.Text = "Watchdog Logs"
+    Set-FlatButtonStyle $btnLog
+    $btnLog.Add_Click({ Start-Process explorer.exe "`"$env:USERPROFILE\.openclaw\logs`"" })
+    $dlg.Controls.Add($btnLog)
+
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+$linkUptime.Add_Click({
+    try { Show-UptimeHistory; Update-UptimeLink } catch { Log "UPTIME HISTORY ERROR: $($_.Exception.Message)" }
+})
+
 $btnViewCrashes.Add_Click({
     try { Show-CrashViewer } catch { Log "VIEW CRASHES ERROR: $($_.Exception.Message)" }
 })
@@ -1071,6 +1360,7 @@ function Start-ToolInstallerAndExit([string]$Installer) {
     $psi.CreateNoWindow = $true
     [System.Diagnostics.Process]::Start($psi) | Out-Null
     Log "Self-update: installer $Installer scheduled; closing so it can replace files"
+    $script:reallyExit = $true
     $form.Close()
 }
 
@@ -1179,6 +1469,7 @@ function Update-GatewayStatus {
         $lblGateway.Text += "   |   WATCHDOG OFF -- won't auto-recover"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkOrange
     }
+    Update-TrayStatus
 
     $watchdogPath = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
     if (Test-Path $watchdogPath) {
@@ -1270,6 +1561,7 @@ function Show-LockHolder($h) {
     $lblLockHolder.Text = $text
     $toolTip.SetToolTip($lblLockHolder, $tip)
     Set-LockRow $true
+    Update-TrayStatus
 }
 
 $lockTimer = New-Object System.Windows.Forms.Timer
@@ -1738,28 +2030,198 @@ $versionTimer.Add_Tick({
   }
 })
 
-# Upgrades and rollbacks run for minutes, so a Windows notification says when one ends -- only
-# when this window isn't the one in front, since otherwise the status line already shows it.
+# --- Tray icon -------------------------------------------------------------------------------
+# In tray mode (default) the icon is always there: the app icon with a status dot (green up, red
+# down, orange blocked / watchdog off), a right-click menu of quick actions, and closing the
+# window just hides it. While the window is hidden or in the background, a notification says when
+# the gateway goes down, gets blocked, or comes back. With tray mode off, the icon only appears
+# briefly for "job finished" notifications, as before.
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $notifyIcon.Text = "OpenClaw Upgrade Tool"
-$notifyIcon.Icon = $(if ($form.Icon) { $form.Icon } else { [System.Drawing.SystemIcons]::Application })
-$notifyIcon.Add_BalloonTipClicked({
-    $notifyIcon.Visible = $false
+$baseIcon = $(if ($form.Icon) { $form.Icon } else { [System.Drawing.SystemIcons]::Application })
+$notifyIcon.Icon = $baseIcon
+$script:trayIcons = @{}
+$script:trayState = $null
+$script:trayHintShown = [bool]$script:trayHintShown
+
+# app.ico's frames are all PNG-compressed, which .NET Framework's Icon class can't decode -- it
+# renders them as random noise (Windows' own drawing, e.g. the title bar, is fine). So read the
+# frame straight out of the .ico file: the smallest one at least $size px, loaded as an image.
+function Get-IconFrameBitmap([string]$path, [int]$size) {
+    try {
+        $b = [System.IO.File]::ReadAllBytes($path)
+        $count = [BitConverter]::ToUInt16($b, 4)
+        $best = $null
+        for ($i = 0; $i -lt $count; $i++) {
+            $e = 6 + 16 * $i
+            $w = $(if ($b[$e] -eq 0) { 256 } else { [int]$b[$e] })
+            $len = [BitConverter]::ToInt32($b, $e + 8); $off = [BitConverter]::ToInt32($b, $e + 12)
+            $isPng = ($b[$off] -eq 0x89 -and $b[$off + 1] -eq 0x50)
+            if ($isPng -and $w -ge $size -and (-not $best -or $w -lt $best.W)) { $best = @{ W = $w; Off = $off; Len = $len } }
+        }
+        if ($best) {
+            # Copied into a standalone Bitmap: one read from a stream needs that stream kept alive.
+            $ms = New-Object System.IO.MemoryStream($b, $best.Off, $best.Len)
+            $img = [System.Drawing.Image]::FromStream($ms)
+            $copy = New-Object System.Drawing.Bitmap($img)
+            $img.Dispose(); $ms.Dispose()
+            return $copy
+        }
+    } catch { Log "ICON FRAME ERROR: $($_.Exception.Message)" }
+    $null
+}
+$script:trayBaseBitmap = $(if (Test-Path "$PSScriptRoot\app.ico") { Get-IconFrameBitmap "$PSScriptRoot\app.ico" 32 })
+
+# The app icon with a colored dot in the corner, built once per color (GetHicon handles aren't
+# freed by Icon.FromHandle, so they're cached rather than rebuilt every 10s).
+function Get-TrayIcon([string]$state) {
+    if ($script:trayIcons.ContainsKey($state)) { return $script:trayIcons[$state] }
+    $color = switch ($state) {
+        'up'      { [System.Drawing.Color]::FromArgb(255, 34, 160, 70) }
+        'down'    { [System.Drawing.Color]::FromArgb(255, 210, 40, 40) }
+        default   { [System.Drawing.Color]::FromArgb(255, 235, 140, 0) }
+    }
+    $bmp = New-Object System.Drawing.Bitmap(32, 32)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'
+    $g.InterpolationMode = 'HighQualityBicubic'
+    if ($script:trayBaseBitmap) { $g.DrawImage($script:trayBaseBitmap, 0, 0, 32, 32) }
+    else { $g.DrawIcon((New-Object System.Drawing.Icon($baseIcon, 32, 32)), (New-Object System.Drawing.Rectangle(0, 0, 32, 32))) }
+    $g.FillEllipse([System.Drawing.Brushes]::White, 15, 15, 17, 17)
+    $brush = New-Object System.Drawing.SolidBrush($color)
+    $g.FillEllipse($brush, 17, 17, 13, 13)
+    $brush.Dispose(); $g.Dispose()
+    $icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    $script:trayIcons[$state] = $icon
+    $icon
+}
+
+function Test-WindowInFront { $form.Visible -and [System.Windows.Forms.Form]::ActiveForm -eq $form }
+
+function Show-TrayBalloon([string]$title, [string]$text, [System.Windows.Forms.ToolTipIcon]$icon) {
+    try {
+        $notifyIcon.Visible = $true
+        $notifyIcon.ShowBalloonTip(8000, $title, $text, $icon)
+    } catch { Log "NOTIFY ERROR: $($_.Exception.Message)" }
+}
+
+# Called from Update-GatewayStatus and Show-LockHolder. States: up, down, blocked, watchdog-off.
+function Update-TrayStatus {
+    try {
+        $h = $script:lockHolder
+        $state = $(if ($script:gatewayUp) { $(if ($script:watchdogDisabled) { 'watchdog-off' } else { 'up' }) }
+                   elseif ($h -and $h.State -eq 'blocker') { 'blocked' } else { 'down' })
+        $tip = switch ($state) {
+            'up'           { "OpenClaw gateway: up" }
+            'watchdog-off' { "OpenClaw gateway: up (watchdog OFF)" }
+            'blocked'      { "OpenClaw gateway: BLOCKED by openclaw $($h.Kind)" }
+            default        { "OpenClaw gateway: DOWN" }
+        }
+        if ($script:bgRun) { $tip = "OpenClaw: job running -- $($lblStatus.Text)" }
+        $notifyIcon.Text = $(if ($tip.Length -gt 63) { $tip.Substring(0, 60) + "..." } else { $tip })
+        $notifyIcon.Icon = Get-TrayIcon $state
+        $prev = $script:trayState
+        $script:trayState = $state
+        if ($script:trayMode) { $notifyIcon.Visible = $true }
+        # Only on a real change, never on the first reading, never while a job is running (jobs
+        # take the gateway down on purpose), and only when the window isn't what you're looking at.
+        if ($prev -and $prev -ne $state -and -not $script:bgRun -and -not (Test-WindowInFront)) {
+            $warn = [System.Windows.Forms.ToolTipIcon]::Warning
+            switch ($state) {
+                'down'    { if ($prev -in 'up', 'watchdog-off') { Show-TrayBalloon "OpenClaw gateway is down" "It stopped answering on port 18789. The watchdog restarts it after 8 minutes; click to open the tool." $warn } }
+                'blocked' { Show-TrayBalloon "OpenClaw gateway is blocked" "openclaw $($h.Kind) (PID $($h.Pid))$(if ($h.Launcher) { " from $($h.Launcher)" }) holds the gateway lock. Click to open the tool and stop it." $warn }
+                'up'      { if ($prev -in 'down', 'blocked') { Show-TrayBalloon "OpenClaw gateway is back up" "Listening on port 18789 again." ([System.Windows.Forms.ToolTipIcon]::Info) } }
+            }
+        }
+    } catch { Log "TRAY STATUS ERROR: $($_.Exception.Message)" }
+}
+
+function Show-MainWindow {
+    if (-not $form.Visible) { $form.Show() }
     if ($form.WindowState -eq "Minimized") { $form.WindowState = "Normal" }
     $form.Activate()
+}
+
+function Exit-Tool {
+    if ($script:bgRun) {
+        $a = [System.Windows.Forms.MessageBox]::Show(
+            "A job is still running ($($lblStatus.Text)).`n`nIt runs inside this tool, so exiting now stops it partway -- for an upgrade that can leave OpenClaw half-installed or the gateway stopped.`n`nExit anyway?",
+            "Exit OpenClaw Upgrade?", "YesNo", "Warning")
+        if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    }
+    $script:reallyExit = $true
+    $form.Close()
+}
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miOpen = $trayMenu.Items.Add("Open OpenClaw Upgrade")
+$miOpen.Font = New-Object System.Drawing.Font($miOpen.Font, [System.Drawing.FontStyle]::Bold)
+$miOpen.Add_Click({ Show-MainWindow })
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$miPortal = $trayMenu.Items.Add("Open Portal")
+$miPortal.Add_Click({ try { $btnOpenPortal.PerformClick() } catch { Log "TRAY PORTAL ERROR: $($_.Exception.Message)" } })
+$miRestart = $trayMenu.Items.Add("Restart Gateway")
+$miRestart.Add_Click({ try { Show-MainWindow; $btnRestartGateway.PerformClick() } catch { Log "TRAY RESTART ERROR: $($_.Exception.Message)" } })
+$miUnblock = $trayMenu.Items.Add("Stop lock holder and start gateway...")
+$miUnblock.Add_Click({ try { $btnStopLockHolder.PerformClick() } catch { Log "TRAY UNBLOCK ERROR: $($_.Exception.Message)" } })
+$miUptime = $trayMenu.Items.Add("Uptime history")
+$miUptime.Add_Click({ try { Show-UptimeHistory; Update-UptimeLink } catch { Log "TRAY UPTIME ERROR: $($_.Exception.Message)" } })
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$miTrayMode = New-Object System.Windows.Forms.ToolStripMenuItem("Keep running in the tray when closed")
+$miTrayMode.CheckOnClick = $true
+$miTrayMode.Add_Click({ $script:trayMode = $miTrayMode.Checked; if (-not $script:trayMode -and $form.Visible) { $notifyIcon.Visible = $false } })
+[void]$trayMenu.Items.Add($miTrayMode)
+$miExit = $trayMenu.Items.Add("Exit")
+$miExit.Add_Click({ Exit-Tool })
+$trayMenu.Add_Opening({
+    $miTrayMode.Checked = $script:trayMode
+    $miPortal.Enabled = $btnOpenPortal.Enabled
+    $miRestart.Enabled = $btnRestartGateway.Enabled
+    $miUnblock.Visible = ($script:lockHolder -and $script:lockHolder.State -eq 'blocker' -and -not $script:gatewayUp)
 })
-$notifyIcon.Add_BalloonTipClosed({ $notifyIcon.Visible = $false })
+$notifyIcon.ContextMenuStrip = $trayMenu
+$notifyIcon.Add_MouseDoubleClick({ Show-MainWindow })
+$notifyIcon.Add_BalloonTipClicked({ Show-MainWindow })
+$notifyIcon.Add_BalloonTipClosed({ if (-not $script:trayMode) { $notifyIcon.Visible = $false } })
+
+# Closing the window: hide to the tray in tray mode; otherwise (or via Exit) really close, asking
+# first if a job is running. Shutdown/logoff closes are never blocked.
+$form.Add_FormClosing({
+    param($sender, $e)
+    try {
+        if ($e.CloseReason -ne [System.Windows.Forms.CloseReason]::UserClosing) { return }
+        if ($script:trayMode -and -not $script:reallyExit) {
+            $e.Cancel = $true
+            $form.Hide()
+            $notifyIcon.Visible = $true
+            if (-not $script:trayHintShown) {
+                $script:trayHintShown = $true
+                Show-TrayBalloon "Still running in the tray" "OpenClaw Upgrade keeps watching the gateway. Right-click the icon for quick actions or Exit; untick 'Keep running in the tray' there to close normally." ([System.Windows.Forms.ToolTipIcon]::Info)
+            }
+            return
+        }
+        if ($script:bgRun -and -not $script:reallyExit) {
+            $a = [System.Windows.Forms.MessageBox]::Show(
+                "A job is still running ($($lblStatus.Text)).`n`nIt runs inside this tool, so closing now stops it partway -- for an upgrade that can leave OpenClaw half-installed or the gateway stopped.`n`nClose anyway?",
+                "Close OpenClaw Upgrade?", "YesNo", "Warning")
+            if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { $e.Cancel = $true }
+        }
+    } catch { Log "FORM CLOSING ERROR: $($_.Exception.Message)" }
+})
 $form.Add_FormClosed({ $notifyIcon.Visible = $false; $notifyIcon.Dispose() })
 
+# A second launch (shortcut, launcher exe, vbs) sets the show event instead of starting a copy.
+$instanceTimer = New-Object System.Windows.Forms.Timer
+$instanceTimer.Interval = 400
+$instanceTimer.Add_Tick({
+    try { if ($script:showEvent -and $script:showEvent.WaitOne(0)) { Show-MainWindow } } catch {}
+})
+$instanceTimer.Start()
+
 function Show-JobFinishedNotice([string]$verb, [string]$statusText, [bool]$ok) {
-    try {
-        if ([System.Windows.Forms.Form]::ActiveForm -eq $form) { return }
-        $notifyIcon.Visible = $true
-        $tipIcon = $(if ($ok) { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning })
-        $notifyIcon.ShowBalloonTip(8000, "OpenClaw: $verb finished", $statusText, $tipIcon)
-    } catch {
-        Log "NOTIFY ERROR: $($_.Exception.Message)"
-    }
+    if (Test-WindowInFront) { return }
+    $tipIcon = $(if ($ok) { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning })
+    Show-TrayBalloon "OpenClaw: $verb finished" $statusText $tipIcon
 }
 
 $linkWhatsNew.Add_Click({
@@ -1777,6 +2239,7 @@ $form.Add_Shown({
         Log "STEP: calling Update-BackupStats"
         Update-BackupStats
         Log "STEP: Update-BackupStats returned"
+        Update-UptimeLink
         Update-WatchdogButton
         if ($script:watchdogDisabled) {
             # The exact scenario that caused a real 144-minute outage: the watchdog got manually
@@ -3034,6 +3497,7 @@ $timer.Add_Tick({
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }
         Write-RunMarker "==== $verb finished: $($lblStatus.Text) ===="
+        Update-UptimeLink
         Update-GatewayStatus
         Update-BackupStats
         Update-WatchdogButton

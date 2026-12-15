@@ -23,6 +23,9 @@ Behavior:
 - Once the gateway has been down 8+ minutes, if an OpenClaw command (not a gateway) has held
   the gateway state lock for 10+ minutes, stops it (after a snapshot) before restarting -- the
   restarted gateway would otherwise just wait on the lock. -UnblockAfterMin 0 turns this off.
+- If the gateway process itself is alive but hasn't answered for 15+ minutes (and has been
+  running at least that long), stops it (after a snapshot) and starts the task again -- a gateway
+  hung in "starting" otherwise blocks every restart. -StuckAfterMin 0 turns this off.
 - Twice a day while the gateway is up, checks npm for a newer OpenClaw and notifies once per
   new version.
 
@@ -44,7 +47,11 @@ param(
     # Auto-unblock: once the gateway has been down long enough to restart it, an OpenClaw
     # command (not a gateway) that has held the gateway state lock for this many minutes is
     # stopped first -- otherwise the restarted gateway just waits on the lock. 0 turns it off.
-    [int]$UnblockAfterMin = 10
+    [int]$UnblockAfterMin = 10,
+    # Stuck gateway: a gateway process that has been running this many minutes while the gateway
+    # has been unreachable for as long is restarted -- starting the gateway task again does
+    # nothing while it's alive. 0 turns it off.
+    [int]$StuckAfterMin = 15
 )
 
 $ErrorActionPreference = 'Stop'
@@ -67,7 +74,7 @@ function Get-LockHolder {
         try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         $lock = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
     } catch { return [pscustomobject]@{ State = 'unreadable'; Text = "lock file unreadable: $($_.Exception.Message)" } }
-    $h = [ordered]@{ State = ''; Text = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Kind = $null; TopPid = 0; Started = $null; Launcher = $null }
+    $h = [ordered]@{ State = ''; Text = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Phase = "$($lock.startupPhase)"; Kind = $null; TopPid = 0; Started = $null; Launcher = $null }
     $byId = @{}
     foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $byId[[int]$p.ProcessId] = $p }
     $proc = $byId[$h.Pid]
@@ -96,7 +103,8 @@ function Get-LockHolder {
     $h.State = if ($h.Role -eq 'gateway' -or $h.Kind -eq 'gateway') { 'gateway' } else { 'blocker' }
     $what = if ($h.Kind) { "openclaw $($h.Kind)" } else { "$($proc.Name), command line unreadable" }
     $from = if ($h.Launcher) { ", from $($h.Launcher)" } else { '' }
-    $h.Text = "role=$($h.Role) PID $($h.Pid) ($what, started $($h.Started)$from)"
+    $phase = if ($h.Phase) { ", phase $($h.Phase)" } else { '' }
+    $h.Text = "role=$($h.Role) PID $($h.Pid) ($what, started $($h.Started)$from$phase)"
     [pscustomobject]$h
 }
 function Get-LockHolderText { (Get-LockHolder).Text }
@@ -354,6 +362,37 @@ if ($up) {
                 Write-Log "Lock holder PID $($h.Pid) not stopped: its command line can't be read (elevated?), so it can't be confirmed as an OpenClaw command."
             }
         } catch { Write-Log "auto-unblock failed: $($_.Exception.Message)" }
+    }
+
+    # Stuck gateway (real incident 2026-12-15): after an upgrade the gateway process sat in
+    # startupPhase "starting" for ~30 min with its main thread stalled, never listening. The
+    # restart at 8 min did nothing -- the task's gateway was still alive -- so the outage lasted
+    # until the process died on its own. Restart only a process that has been alive at least
+    # $StuckAfterMin minutes, so a freshly (re)started gateway always gets that long to come up.
+    if ($StuckAfterMin -gt 0 -and $downMin -ge $StuckAfterMin) {
+        try {
+            $h = Get-LockHolder
+            $aliveMin = if ($h.Started) { ($now - $h.Started).TotalMinutes } else { 0 }
+            if ($h.State -eq 'gateway' -and $aliveMin -ge $StuckAfterMin) {
+                $snap = New-GatewaySnapshot "before restarting stuck gateway PID $($h.Pid)" $true
+                $null = & taskkill.exe /T /F /PID $h.TopPid 2>&1
+                if ($h.TopPid -ne $h.Pid) { try { Stop-Process -Id $h.Pid -Force -ErrorAction Stop } catch {} }
+                Start-Sleep -Seconds 2
+                if (Get-Process -Id $h.Pid -ErrorAction SilentlyContinue) {
+                    Write-Log ("STUCK RESTART FAILED: couldn't stop {0}. Snapshot: {1}" -f $h.Text, $snap)
+                } else {
+                    Write-Log ("STUCK: stopped {0} -- alive {1:N0} min, gateway unreachable {2:N0} min. Snapshot: {3}" -f $h.Text, $aliveMin, $downMin, $snap)
+                    Send-Toast 'OpenClaw gateway restarted' ("The gateway process (PID {0}) was stuck and hadn't answered for {1:N0} min, so the watchdog restarted it." -f $h.Pid, $downMin)
+                    # If the gateway task still counts as running, a start request would be ignored.
+                    try {
+                        if ((Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop).State -eq 'Running') {
+                            Stop-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop
+                        }
+                    } catch { Write-Log "stop gateway task failed: $($_.Exception.Message)" }
+                    $canRestart = $true
+                }
+            }
+        } catch { Write-Log "stuck-gateway check failed: $($_.Exception.Message)" }
     }
 
     if ($downMin -ge $restartAfterMin -and $canRestart) {

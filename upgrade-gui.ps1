@@ -131,7 +131,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.7.0"
+$toolVersion = "1.8.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -190,6 +190,11 @@ $script:tourShownBefore = $false
 # Tray mode (default on): closing the window keeps the tool running in the notification area.
 $script:trayMode = $true
 $script:reallyExit = $false
+# Update notifications: the newest OpenClaw / tool version a notification was already shown for,
+# so each release is announced once.
+$script:updateNotify = $true
+$script:notifiedOpenClaw = ''
+$script:notifiedTool = ''
 try {
     if (Test-Path $prefsFile) {
         $prefs = Get-Content $prefsFile -Raw | ConvertFrom-Json
@@ -202,14 +207,20 @@ try {
         if ($prefs.tourShown) { $script:tourShownBefore = $true }
         if ($null -ne $prefs.trayMode) { $script:trayMode = [bool]$prefs.trayMode }
         $script:trayHintShown = [bool]$prefs.trayHintShown
+        if ($null -ne $prefs.updateNotify) { $script:updateNotify = [bool]$prefs.updateNotify }
+        if ($prefs.notifiedOpenClaw) { $script:notifiedOpenClaw = "$($prefs.notifiedOpenClaw)" }
+        if ($prefs.notifiedTool) { $script:notifiedTool = "$($prefs.notifiedTool)" }
     }
 } catch { Log "Could not restore window position: $($_.Exception.Message)" }
-$form.Add_FormClosing({
+function Save-Prefs {
     try {
         [PSCustomObject]@{ x = $form.Location.X; y = $form.Location.Y; tourShown = $true
-                           trayMode = $script:trayMode; trayHintShown = [bool]$script:trayHintShown } | ConvertTo-Json | Set-Content -Path $prefsFile
-    } catch {}
-}.GetNewClosure())
+                           trayMode = $script:trayMode; trayHintShown = [bool]$script:trayHintShown
+                           updateNotify = $script:updateNotify; notifiedOpenClaw = $script:notifiedOpenClaw
+                           notifiedTool = $script:notifiedTool } | ConvertTo-Json | Set-Content -Path $prefsFile
+    } catch { Log "Could not save prefs: $($_.Exception.Message)" }
+}
+$form.Add_FormClosing({ Save-Prefs })
 
 $toolTip = New-Object System.Windows.Forms.ToolTip
 $toolTip.AutoPopDelay = 15000
@@ -1286,7 +1297,7 @@ try {
 
 $script:toolRelease = $null
 $script:toolUpdateRun = $null
-$script:toolUpdateMode = $null   # 'startup' (quiet), 'manual' (dialogs), 'download'
+$script:toolUpdateMode = $null   # 'startup' / 'poll' (quiet; tray notice if newer), 'manual' (dialogs), 'download'
 $toolUpdateTimer = New-Object System.Windows.Forms.Timer
 $toolUpdateTimer.Interval = 300
 
@@ -1392,6 +1403,7 @@ $toolUpdateTimer.Add_Tick({
     $rel = $out | Where-Object { $_ -isnot [string] -and $_.PSObject.Properties['Tag'] } | Select-Object -First 1
     if ($rel) { $script:toolRelease = $rel }
     Set-UpdateLinkIdle
+    if ($rel -and $mode -ne 'manual' -and (Test-NewerToolVersion $rel.Tag)) { Send-UpdateNotice 'tool' "$($rel.Tag)" $toolVersion }
     if ($mode -ne 'manual') { return }
     if (-not $rel) {
         Log "Tool update check failed: $($out -join ' ')"
@@ -2024,6 +2036,7 @@ $versionTimer.Add_Tick({
     $lblCurrent.Text = $(if ($cur) { "Current version: $cur" } else { "Current version: (could not detect -- is openclaw on PATH?)" })
     $lblLatest.Text = $(if ($latest) { "Latest on npm: $latest" } else { "Latest on npm: (could not check -- offline?)" })
     Update-UpdateBanner $cur $latest
+    if ($script:latestVersion) { Send-UpdateNotice 'openclaw' $script:latestVersion (ConvertTo-PlainVersion $cur) }
   } catch {
     Log "VERSION CHECK ERROR: $($_.Exception.Message)"
     $script:versionRun = $null
@@ -2100,10 +2113,86 @@ function Test-WindowInFront { $form.Visible -and [System.Windows.Forms.Form]::Ac
 
 function Show-TrayBalloon([string]$title, [string]$text, [System.Windows.Forms.ToolTipIcon]$icon) {
     try {
+        $script:balloonAction = $null
         $notifyIcon.Visible = $true
         $notifyIcon.ShowBalloonTip(8000, $title, $text, $icon)
     } catch { Log "NOTIFY ERROR: $($_.Exception.Message)" }
 }
+
+# --- New-version notifications ----------------------------------------------------------------
+# The version checks run at startup and then every few hours while the tool sits in the tray.
+# Each new OpenClaw or tool release is announced once. The watchdog also announces new OpenClaw
+# releases (as a Windows toast, every 12 hours), so both share watchdog-state.json's
+# lastNotifiedVersion: whichever notices first tells you, and the other stays quiet.
+$watchdogStateFile = Join-Path $env:USERPROFILE '.openclaw\watchdog-state.json'
+$script:balloonAction = $null
+
+function Get-WatchdogNotifiedVersion {
+    try {
+        if (-not (Test-Path $watchdogStateFile)) { return '' }
+        $s = Get-Content $watchdogStateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($s.PSObject.Properties['lastNotifiedVersion']) { return "$($s.lastNotifiedVersion)" }
+    } catch {}
+    return ''
+}
+
+# Takes the watchdog's own mutex so a watchdog run can't read and rewrite the file in between.
+function Set-WatchdogNotifiedVersion([string]$ver) {
+    if (-not (Test-Path $watchdogStateFile)) { return }
+    $m = $null; $owned = $false
+    try {
+        $m = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog')
+        try { $owned = $m.WaitOne(3000) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { Log "Update notice: watchdog busy, its state not updated"; return }
+        $s = Get-Content $watchdogStateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        $s | Add-Member -NotePropertyName 'lastNotifiedVersion' -NotePropertyValue $ver -Force
+        $s | ConvertTo-Json | Set-Content -Path $watchdogStateFile
+    } catch { Log "Update notice: could not update watchdog state: $($_.Exception.Message)" }
+    finally { if ($owned) { try { $m.ReleaseMutex() } catch {} }; if ($m) { $m.Dispose() } }
+}
+
+# $kind: 'openclaw' or 'tool'. Called whenever a check finds a newer version than installed.
+function Send-UpdateNotice([string]$kind, [string]$latest, [string]$installed) {
+    try {
+        $seen = $(if ($kind -eq 'openclaw') { $script:notifiedOpenClaw } else { $script:notifiedTool })
+        if ($seen -eq $latest) { return }
+        $already = ($kind -eq 'openclaw' -and (Get-WatchdogNotifiedVersion) -eq $latest)
+        if ($already) {
+            Log "Update notice: OpenClaw $latest already announced by the watchdog"
+        } elseif (Test-WindowInFront) {
+            # The window's own banner / orange link is already showing it.
+            Log "Update notice: $kind $latest shown in the open window"
+        } elseif ($script:updateNotify) {
+            if ($kind -eq 'openclaw') {
+                Show-TrayBalloon "OpenClaw $latest is out" "You have $installed. Click to open OpenClaw Upgrade, check what's new and upgrade." ([System.Windows.Forms.ToolTipIcon]::Info)
+                $script:balloonAction = 'openclaw-update'
+            } else {
+                Show-TrayBalloon "OpenClaw Upgrade v$latest is out" "You have v$installed. Click to download and install it." ([System.Windows.Forms.ToolTipIcon]::Info)
+                $script:balloonAction = 'tool-update'
+            }
+            Log "Update notice: notified about $kind $latest"
+        } else {
+            return   # notifications off: leave it unannounced in case they're turned back on
+        }
+        if ($kind -eq 'openclaw') {
+            $script:notifiedOpenClaw = $latest
+            if (-not $already) { Set-WatchdogNotifiedVersion $latest }
+        } else { $script:notifiedTool = $latest }
+        Save-Prefs
+    } catch { Log "UPDATE NOTICE ERROR: $($_.Exception.Message)" }
+}
+
+# Re-check every 3 hours while running (window hidden or not); skipped while a job is running.
+$updatePollTimer = New-Object System.Windows.Forms.Timer
+$updatePollTimer.Interval = 3 * 60 * 60 * 1000
+$updatePollTimer.Add_Tick({
+    try {
+        if ($script:bgRun) { Log "Update poll: skipped, a job is running"; return }
+        Log "Update poll: checking for new versions"
+        Start-VersionCheck
+        Start-ToolUpdateCheck 'poll'
+    } catch { Log "UPDATE POLL ERROR: $($_.Exception.Message)" }
+})
 
 # Called from Update-GatewayStatus and Show-LockHolder. States: up, down, blocked, watchdog-off.
 function Update-TrayStatus {
@@ -2166,7 +2255,20 @@ $miUnblock = $trayMenu.Items.Add("Stop lock holder and start gateway...")
 $miUnblock.Add_Click({ try { $btnStopLockHolder.PerformClick() } catch { Log "TRAY UNBLOCK ERROR: $($_.Exception.Message)" } })
 $miUptime = $trayMenu.Items.Add("Uptime history")
 $miUptime.Add_Click({ try { Show-UptimeHistory; Update-UptimeLink } catch { Log "TRAY UPTIME ERROR: $($_.Exception.Message)" } })
+$miCheckUpdates = $trayMenu.Items.Add("Check for updates now")
+$miCheckUpdates.Add_Click({
+    try {
+        Show-MainWindow
+        if ($script:bgRun) { return }
+        Start-VersionCheck
+        Start-ToolUpdateCheck 'manual'
+    } catch { Log "TRAY UPDATE CHECK ERROR: $($_.Exception.Message)" }
+})
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$miUpdateNotify = New-Object System.Windows.Forms.ToolStripMenuItem("Notify me about new versions")
+$miUpdateNotify.CheckOnClick = $true
+$miUpdateNotify.Add_Click({ $script:updateNotify = $miUpdateNotify.Checked; Save-Prefs })
+[void]$trayMenu.Items.Add($miUpdateNotify)
 $miTrayMode = New-Object System.Windows.Forms.ToolStripMenuItem("Keep running in the tray when closed")
 $miTrayMode.CheckOnClick = $true
 $miTrayMode.Add_Click({ $script:trayMode = $miTrayMode.Checked; if (-not $script:trayMode -and $form.Visible) { $notifyIcon.Visible = $false } })
@@ -2175,13 +2277,22 @@ $miExit = $trayMenu.Items.Add("Exit")
 $miExit.Add_Click({ Exit-Tool })
 $trayMenu.Add_Opening({
     $miTrayMode.Checked = $script:trayMode
+    $miUpdateNotify.Checked = $script:updateNotify
+    $miCheckUpdates.Enabled = -not $script:bgRun
     $miPortal.Enabled = $btnOpenPortal.Enabled
     $miRestart.Enabled = $btnRestartGateway.Enabled
     $miUnblock.Visible = ($script:lockHolder -and $script:lockHolder.State -eq 'blocker' -and -not $script:gatewayUp)
 })
 $notifyIcon.ContextMenuStrip = $trayMenu
 $notifyIcon.Add_MouseDoubleClick({ Show-MainWindow })
-$notifyIcon.Add_BalloonTipClicked({ Show-MainWindow })
+$notifyIcon.Add_BalloonTipClicked({
+    try {
+        $action = $script:balloonAction
+        $script:balloonAction = $null
+        Show-MainWindow
+        if ($action -eq 'tool-update' -and $script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) { Request-ToolUpdateInstall }
+    } catch { Log "BALLOON CLICK ERROR: $($_.Exception.Message)" }
+})
 $notifyIcon.Add_BalloonTipClosed({ if (-not $script:trayMode) { $notifyIcon.Visible = $false } })
 
 # Closing the window: hide to the tray in tray mode; otherwise (or via Exit) really close, asking
@@ -2252,6 +2363,7 @@ $form.Add_Shown({
         }
         Start-VersionCheck
         try { Start-ToolUpdateCheck 'startup' } catch { Log "TOOL UPDATE CHECK START ERROR: $($_.Exception.Message)" }
+        $updatePollTimer.Start()
         $btnUpgrade.Enabled = $true
         $btnUpdatePlugins.Enabled = $true
         $btnRunDoctor.Enabled = $true

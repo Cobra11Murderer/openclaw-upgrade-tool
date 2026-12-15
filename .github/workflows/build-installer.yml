@@ -58,8 +58,37 @@ jobs:
           name: installer
           path: dist/*.exe
 
+      - name: Prepare release notes
+        # Releases v1.5.0-v1.7.0 went out with empty descriptions because this step didn't
+        # exist and notes were written by hand. Now every tag needs release-notes/<tag>.md
+        # ("# Title" line, then the notes), falling back to that version's README changelog
+        # entry -- and the release fails rather than going out with no notes at all.
+        if: startsWith(github.ref, 'refs/tags/')
+        id: notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $file = "release-notes/$tag.md"
+          $title = ''
+          if (Test-Path $file) {
+            $lines = @(Get-Content $file -Encoding utf8)
+            $title = ($lines[0] -replace '^#\s*', '').Trim()
+            $body = ($lines | Select-Object -Skip 1) -join "`n"
+          } else {
+            $m = Select-String -Path README.md -Encoding utf8 -Pattern ('^- \*\*' + [regex]::Escape($tag) + '\*\* \p{Pd} (.+)$') | Select-Object -First 1
+            if (-not $m) { Write-Host "::error::No release notes for ${tag}: add release-notes/$tag.md or a README changelog entry"; exit 1 }
+            $body = $m.Matches[0].Groups[1].Value
+          }
+          if (-not $body.Trim()) { Write-Host "::error::Release notes for $tag are empty"; exit 1 }
+          Set-Content -Path release-body.md -Value $body.Trim() -Encoding utf8
+          $name = if ($title) { "$tag - $title" } else { $tag }
+          "name=$name" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release: $name"
+
       - name: Attach installer to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ steps.notes.outputs.name }}
+          body_path: release-body.md
           files: dist/*.exe

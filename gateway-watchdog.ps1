@@ -28,6 +28,10 @@ Behavior:
   hung in "starting" otherwise blocks every restart. -StuckAfterMin 0 turns this off.
 - Twice a day while the gateway is up, checks npm for a newer OpenClaw and notifies once per
   new version.
+- While the gateway is up, warns once per episode when OpenClaw's own log shows its main thread
+  frozen $StallWarnSec+ seconds of the last 10 minutes ("struggling"). -StallWarnSec 0 turns it off.
+- Logs VERSION lines when the installed OpenClaw changes.
+- If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
 
 Toast notifications use the BurntToast module if it's installed, otherwise Windows' own toast
 API through Windows PowerShell (always present), so they work on a fresh install too.
@@ -51,7 +55,10 @@ param(
     # Stuck gateway: a gateway process that has been running this many minutes while the gateway
     # has been unreachable for as long is restarted -- starting the gateway task again does
     # nothing while it's alive. 0 turns it off.
-    [int]$StuckAfterMin = 15
+    [int]$StuckAfterMin = 15,
+    # Early warning: seconds of main-thread stalls within 10 minutes (or one stall of 60+ s) that
+    # count as "struggling" while the gateway still answers. 0 turns it off.
+    [int]$StallWarnSec = 240
 )
 
 $ErrorActionPreference = 'Stop'
@@ -248,6 +255,45 @@ function Send-Toast($title, $text) {
     }
 }
 
+# Phone alerts: a Discord webhook set up in the upgrade tool's Settings. The URL is stored
+# DPAPI-encrypted for this Windows user (ConvertFrom-SecureString), so only this account can read
+# it. Never logged. Same format as the copy in upgrade-gui.ps1 ($alertSrc) -- keep them in step.
+$alertConfigFile = "$env:USERPROFILE\.openclaw\upgrade-tool-alerts.json"
+function Send-Alert([string]$event, [string]$title, [string]$text) {
+    try {
+        if (-not (Test-Path $alertConfigFile)) { return }
+        $cfg = Get-Content $alertConfigFile -Raw | ConvertFrom-Json
+        if (-not $cfg.webhook) { return }
+        if ($cfg.events -and $cfg.events.PSObject.Properties[$event] -and -not $cfg.events.$event) { return }
+        $url = (New-Object System.Net.NetworkCredential('', (ConvertTo-SecureString "$($cfg.webhook)"))).Password
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $body = @{ username = 'OpenClaw Watchdog'; content = "**$title** ($env:COMPUTERNAME)`n$text" } | ConvertTo-Json -Compress
+        $null = Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 10
+        Write-Log "alert sent ($event): $title"
+    } catch { Write-Log "alert failed ($event): $($_.Exception.Message)" }
+}
+
+# Main-thread stalls in OpenClaw's own log over the last $Minutes minutes. Short stalls (1-3 s)
+# are routine -- over a thousand a day on this machine -- but before the 2026-12-16 11:14 outage
+# the gateway was frozen 413 s out of 10 minutes.
+function Get-StallStats([int]$Minutes) {
+    $r = [pscustomobject]@{ TotalSec = 0.0; LongestSec = 0.0; Count = 0 }
+    $f = Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $f) { return $r }
+    $cutoff = (Get-Date).ToUniversalTime().AddMinutes(-$Minutes)
+    foreach ($line in @(Get-Content $f.FullName -Tail 4000 -ErrorAction SilentlyContinue)) {
+        if ($line -notmatch 'main-thread stall: elapsedMs=(\d+)') { continue }
+        $ms = [double]$Matches[1]
+        if ($line -notmatch '"date":"([^"]+)"') { continue }
+        try { $t = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal') } catch { continue }
+        if ($t -lt $cutoff) { continue }
+        $r.TotalSec += $ms / 1000; $r.Count++
+        if ($ms / 1000 -gt $r.LongestSec) { $r.LongestSec = $ms / 1000 }
+    }
+    $r
+}
+
 # New state fields are added on the fly, so a watchdog-state.json from an older version still loads.
 function Set-StateValue($name, $value) {
     $state | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
@@ -282,7 +328,51 @@ if ($up) {
     if ($state.lastKnownUp -eq $false) {
         Write-Log "RECOVERED: gateway responding again (was down since $($state.downSince))."
         Send-Toast 'OpenClaw gateway' 'Back up and responding normally.'
+        # Only outages long enough to have sent a down alert get a "back up" message.
+        if ($state.lastAlertSent) {
+            $mins = try { ($now - [datetime]$state.downSince).TotalMinutes } catch { 0 }
+            Send-Alert 'recovered' 'OpenClaw gateway is back up' ("Responding again after about {0:N0} min down." -f $mins)
+        }
     }
+
+    # Record OpenClaw version changes however they happened (this tool, npm by hand, OpenClaw's
+    # own updater) -- the weekly report lists them.
+    try {
+        $pkgFile = "$env:APPDATA\npm\node_modules\openclaw\package.json"
+        if (Test-Path $pkgFile) {
+            $ver = "$((Get-Content $pkgFile -Raw | ConvertFrom-Json).version)"
+            $known = if ($state.PSObject.Properties['installedVersion']) { "$($state.installedVersion)" } else { '' }
+            if ($ver -and $ver -ne $known) {
+                if ($known) { Write-Log "VERSION: OpenClaw $known -> $ver" }
+                Set-StateValue 'installedVersion' $ver
+            }
+        }
+    } catch {}
+
+    # Early warning: the gateway answers, but its main thread is frozen a large share of the time.
+    # One notice per episode; an episode ends after 30 minutes without heavy stalling.
+    try {
+        $st = Get-StallStats 10
+        Set-StateValue 'stallSec10' ([math]::Round($st.TotalSec))
+        $heavy = ($st.TotalSec -ge $StallWarnSec -or $st.LongestSec -ge 60)
+        $since = if ($state.PSObject.Properties['struggleSince']) { $state.struggleSince } else { $null }
+        if ($StallWarnSec -gt 0 -and $heavy) {
+            Set-StateValue 'lastStruggleAt' $now.ToString('o')
+            if (-not $since) {
+                Set-StateValue 'struggleSince' $now.ToString('o')
+                $msg = "Gateway main thread frozen {0:N0} s of the last 10 min (longest {1:N0} s, {2} stalls). It still answers, but replies will be slow, and stretches like this have come before outages." -f $st.TotalSec, $st.LongestSec, $st.Count
+                Write-Log "STRUGGLING: $msg"
+                Send-Toast 'OpenClaw gateway is struggling' $msg
+                Send-Alert 'struggling' 'OpenClaw gateway is struggling' $msg
+            }
+        } elseif ($since) {
+            $last = try { [datetime]$state.lastStruggleAt } catch { $null }
+            if (-not $last -or ($now - $last).TotalMinutes -ge 30) {
+                Write-Log ("STRUGGLING ENDED: calm for 30 min (started {0})." -f $since)
+                Set-StateValue 'struggleSince' $null
+            }
+        }
+    } catch { Write-Log "stall check failed: $($_.Exception.Message)" }
     $state.lastKnownUp = $true
     $state.downSince = $null
     $state.lastRestartAttempt = $null
@@ -303,6 +393,7 @@ if ($up) {
                 ([version]($latest -replace '[^\d.].*$', '')) -gt ([version]($installed -replace '[^\d.].*$', ''))) {
                 Write-Log "UPDATE: OpenClaw $latest is available (installed: $installed)."
                 Send-Toast 'OpenClaw update available' "Version $latest is out (you have $installed). Open OpenClaw Upgrade to see what's new and install it."
+                Send-Alert 'upgrades' "OpenClaw $latest is out" "You have $installed."
                 Set-StateValue 'lastNotifiedVersion' $latest
             }
         } catch {
@@ -329,6 +420,7 @@ if ($up) {
     if ($downMin -ge $alertAfterMin -and -not $state.lastAlertSent) {
         Write-Log "Sending down-alert toast."
         Send-Toast 'OpenClaw gateway DOWN' ("Unreachable for {0:N0}+ min. Watchdog will attempt an automatic restart shortly." -f $downMin)
+        Send-Alert 'down' 'OpenClaw gateway is DOWN' ("Unreachable for {0:N0}+ min. The watchdog restarts it at {1} min. Lock: {2}" -f $downMin, $restartAfterMin, $holder)
         $state.lastAlertSent = $now.ToString('o')
     }
 
@@ -356,6 +448,7 @@ if ($up) {
                 } else {
                     Write-Log ("UNBLOCK: stopped {0} -- it held the gateway lock for {1:N0} min. Snapshot: {2}" -f $h.Text, $heldMin, $snap)
                     Send-Toast 'OpenClaw gateway unblocked' ("Stopped openclaw {0} (PID {1}), which had kept the gateway from starting for {2:N0} min." -f $h.Kind, $h.Pid, $heldMin)
+                    Send-Alert 'autofix' 'OpenClaw gateway unblocked' ("Stopped openclaw {0} (PID {1}), which had kept the gateway from starting for {2:N0} min. Restarting the gateway now." -f $h.Kind, $h.Pid, $heldMin)
                     $canRestart = $true   # the last restart attempt was waiting on that lock
                 }
             } elseif ($h.State -eq 'blocker' -and -not $h.Kind) {
@@ -383,6 +476,7 @@ if ($up) {
                 } else {
                     Write-Log ("STUCK: stopped {0} -- alive {1:N0} min, gateway unreachable {2:N0} min. Snapshot: {3}" -f $h.Text, $aliveMin, $downMin, $snap)
                     Send-Toast 'OpenClaw gateway restarted' ("The gateway process (PID {0}) was stuck and hadn't answered for {1:N0} min, so the watchdog restarted it." -f $h.Pid, $downMin)
+                    Send-Alert 'autofix' 'OpenClaw gateway was stuck -- restarted' ("The gateway process (PID {0}) hadn't answered for {1:N0} min{2}, so the watchdog stopped it and is starting it again." -f $h.Pid, $downMin, $(if ($h.Phase) { " (phase: $($h.Phase))" } else { '' }))
                     # If the gateway task still counts as running, a start request would be ignored.
                     try {
                         if ((Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop).State -eq 'Running') {

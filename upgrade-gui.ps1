@@ -133,7 +133,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.9.0"
+$toolVersion = "1.10.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -995,6 +995,7 @@ function Get-OutageHistory {
     $open = $null
     $prevTime = $null
     $firstSeen = $null
+    $preemptAt = $null   # a PREEMPT line: the outage that follows was the watchdog's own restart
     $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
     foreach ($f in @(Get-ChildItem $logDir -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue | Sort-Object Name)) {
         foreach ($line in [System.IO.File]::ReadAllLines($f.FullName)) {
@@ -1006,7 +1007,9 @@ function Get-OutageHistory {
             if ($msg -match '^DOWN: .*down for ([\d,.]+) min') {
                 if (-not $open) {
                     $mins = [double]($Matches[1] -replace ',', '')
-                    $open = [PSCustomObject]@{ Start = $t.AddMinutes(-$mins); End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0 }
+                    $open = [PSCustomObject]@{ Start = $t.AddMinutes(-$mins); End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0; Preempt = $false }
+                    if ($preemptAt -and ($t - $preemptAt).TotalMinutes -le 15) { $open.Preempt = $true }
+                    $preemptAt = $null
                 }
                 $open.Probes++
                 if ($msg -match 'Lock: (role=(?!gateway)\S+ PID \d+ \((openclaw [\w-]+)[^)]*\)?.*)$' -and -not $open.Lock) { $open.Lock = $Matches[2] + ($(if ($msg -match 'from ([^()]+?) \(PID') { " from $($Matches[1])" } else { "" })) }
@@ -1014,12 +1017,14 @@ function Get-OutageHistory {
                 if ($open) { $open.Restarts++ }
             } elseif ($msg -match '^STUCK: stopped ') {
                 if ($open) { $open.Stuck = $true }
+            } elseif ($msg -match '^PREEMPT: stopped ') {
+                $preemptAt = $t
             } elseif ($msg -match '^UNBLOCK: stopped .*?\((openclaw [\w-]+)') {
                 if ($open) { $open.Unblocked = $Matches[1] }
             } elseif ($msg -match '^RECOVERED: .*down since (.+?)\)\.?$') {
                 $since = $null
                 try { $since = [datetime]::Parse($Matches[1], $culture) } catch {}
-                if (-not $open) { $open = [PSCustomObject]@{ Start = $since; End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0 } }
+                if (-not $open) { $open = [PSCustomObject]@{ Start = $since; End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0; Preempt = $false } }
                 if ($since -and $since -lt $open.Start) { $open.Start = $since }
                 if (-not $open.Start) { $open.Start = $t }
                 $open.End = $t
@@ -1045,6 +1050,7 @@ function Get-OutageHistory {
         $cause = $(if (-not $o.End) { "ongoing" }
                    elseif ($o.Unblocked) { "auto-unblocked: $($o.Unblocked) held the lock" }
                    elseif ($o.Lock) { "blocked by $($o.Lock)" }
+                   elseif ($o.Preempt) { "early restart -- the gateway was struggling" }
                    elseif ($o.Stuck) { "gateway stuck starting -- restarted by the watchdog" }
                    elseif ($crash) { "crash: $($crash.Reason)" }
                    elseif ($o.Restarts) { "restarted by the watchdog" }
@@ -1115,8 +1121,8 @@ function Show-UptimeHistory {
     $hist = Get-OutageHistory
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "OpenClaw Gateway Uptime"
-    $dlg.Size = New-Object System.Drawing.Size(860, 560)
-    $dlg.MinimumSize = New-Object System.Drawing.Size(640, 400)
+    $dlg.Size = New-Object System.Drawing.Size(860, 740)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(700, 580)
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $dlg.BackColor = $colorBg
@@ -1169,9 +1175,127 @@ function Show-UptimeHistory {
     }.GetNewClosure())
     $strip.Add_Resize({ $strip.Invalidate() }.GetNewClosure())
 
+    # Charts: downtime per day (14 days) and main-thread stalls by hour (7 days, from the
+    # watchdog's stall-history.csv -- OpenClaw itself keeps only today's log).
+    $nowC = Get-Date
+    $dayDown = @(); $dayPct = @(); $dayKnown = @()
+    for ($d = 13; $d -ge 0; $d--) {
+        $a = $nowC.Date.AddDays(-$d); $b = $a.AddDays(1); if ($b -gt $nowC) { $b = $nowC }
+        $known = -not ($hist.Since -and $hist.Since -ge $b)
+        $start = $(if ($hist.Since -and $hist.Since -gt $a) { $hist.Since } else { $a })
+        $down = 0.0
+        foreach ($o in $hist.Outages) {
+            $end = $(if ($o.End) { $o.End } else { $nowC })
+            if ($end -le $start -or $o.Start -ge $b) { continue }
+            $s1 = $(if ($o.Start -lt $start) { $start } else { $o.Start }); $e1 = $(if ($end -gt $b) { $b } else { $end })
+            $full = ($end - $o.Start).TotalMinutes; $part = ($e1 - $s1).TotalMinutes
+            if ($full -gt 0) { $part *= $o.Minutes / $full }
+            $down += $part
+        }
+        $span = ($b - $start).TotalMinutes
+        $dayDown += $down; $dayKnown += $known
+        $dayPct += $(if ($known -and $span -gt 0) { [math]::Max(0.0, 100 * (1 - $down / $span)) } else { $null })
+    }
+    $heat = @{}; $heatSeen = @{}
+    try {
+        $cutH = $nowC.Date.AddDays(-6)
+        foreach ($line in [System.IO.File]::ReadAllLines("$env:USERPROFILE\.openclaw\logs\stall-history.csv")) {
+            if ($line -notmatch '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}),(\d+)') { continue }
+            $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm', [Globalization.CultureInfo]::InvariantCulture).AddMinutes(-1)
+            if ($t -lt $cutH) { continue }
+            $k = "{0}|{1}" -f [int]($t.Date - $cutH).TotalDays, $t.Hour
+            $heat[$k] = [double]$heat[$k] + [double]$Matches[2]; $heatSeen[$k] = $true
+        }
+    } catch {}
+
+    $charts = New-Object System.Windows.Forms.Panel
+    $charts.Location = New-Object System.Drawing.Point(15, 92)
+    $charts.Size = New-Object System.Drawing.Size(815, 172)
+    $charts.Anchor = "Top, Left, Right"
+    $charts.BackColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($charts)
+    $toolTipC = New-Object System.Windows.Forms.ToolTip
+    $charts.Add_Paint({
+        param($sender, $e)
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = 'None'
+            $fT = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+            $fS = New-Object System.Drawing.Font("Segoe UI", 7)
+            $W = $sender.Width; $half = [int]($W * 0.42)
+
+            # Left: downtime per day.
+            $g.DrawString("Downtime per day (last 14 days)", $fT, [System.Drawing.Brushes]::Black, 6, 4)
+            $top = 40; $bottom = 140; $h = $bottom - $top
+            $max = [math]::Max(60.0, ($dayDown | Measure-Object -Maximum).Maximum)
+            $bw = [int](($half - 20) / 14)
+            for ($i = 0; $i -lt 14; $i++) {
+                $x = 8 + $i * $bw
+                $day = $nowC.Date.AddDays($i - 13)
+                if (-not $dayKnown[$i]) {
+                    $g.FillRectangle([System.Drawing.Brushes]::Gainsboro, $x + 2, $bottom - 3, $bw - 4, 3)
+                } else {
+                    $bh = [int]([math]::Min(1.0, $dayDown[$i] / $max) * $h)
+                    $brush = $(if ($dayDown[$i] -lt 1) { [System.Drawing.Brushes]::MediumSeaGreen } elseif ($dayPct[$i] -ge 99) { [System.Drawing.Brushes]::Goldenrod } else { [System.Drawing.Brushes]::Firebrick })
+                    if ($bh -lt 3) { $bh = 3 }
+                    $g.FillRectangle($brush, $x + 2, $bottom - $bh, $bw - 4, $bh)
+                    if ($dayDown[$i] -ge 1) { $g.DrawString(((Format-Minutes $dayDown[$i]) -replace ' min', 'm'), $fS, [System.Drawing.Brushes]::DimGray, $x, $bottom - $bh - 13) }
+                }
+                $g.DrawString($day.ToString('dd'), $fS, [System.Drawing.Brushes]::DimGray, $x + 3, $bottom + 3)
+                if ($day.DayOfWeek -eq 'Monday') { $g.DrawString('Mon', $fS, [System.Drawing.Brushes]::Gray, $x + 1, $bottom + 15) }
+            }
+            $g.DrawLine([System.Drawing.Pens]::Silver, 6, $bottom, 8 + 14 * $bw, $bottom)
+
+            # Right: stalls by hour.
+            $x0 = $half + 40
+            $g.DrawString("Main thread frozen, by hour (last 7 days)", $fT, [System.Drawing.Brushes]::Black, $half + 6, 4)
+            $cw = [math]::Max(8, [int](($W - $x0 - 10) / 24)); $ch = 15; $y0 = 26
+            for ($r = 0; $r -lt 7; $r++) {
+                $day = $nowC.Date.AddDays($r - 6)
+                $g.DrawString($day.ToString('ddd d'), $fS, [System.Drawing.Brushes]::DimGray, $half + 6, $y0 + $r * $ch + 1)
+                for ($c = 0; $c -lt 24; $c++) {
+                    $k = "$r|$c"
+                    $rect = New-Object System.Drawing.Rectangle(($x0 + $c * $cw), ($y0 + $r * $ch), ($cw - 1), ($ch - 1))
+                    if (-not $heatSeen[$k]) { $g.FillRectangle([System.Drawing.Brushes]::WhiteSmoke, $rect); continue }
+                    # 0 s = pale green; 10 min frozen in the hour (or more) = deep red.
+                    $v = [math]::Min(1.0, [double]$heat[$k] / 600)
+                    $col = $(if ($v -lt 0.5) { [System.Drawing.Color]::FromArgb(255, [int](200 + 110 * $v), [int](230 - 40 * $v), [int](190 - 220 * $v)) }
+                             else { [System.Drawing.Color]::FromArgb(255, [int](255 - 80 * ($v - 0.5)), [int](210 - 340 * ($v - 0.5)), [int](80 - 120 * ($v - 0.5))) })
+                    $br = New-Object System.Drawing.SolidBrush($col); $g.FillRectangle($br, $rect); $br.Dispose()
+                }
+            }
+            for ($c = 0; $c -lt 24; $c += 3) { $g.DrawString(("{0:00}" -f $c), $fS, [System.Drawing.Brushes]::DimGray, $x0 + $c * $cw, $y0 + 7 * $ch + 2) }
+            $g.DrawString("pale = calm, red = frozen 10+ min that hour, gray = no data (hover for details)", $fS, [System.Drawing.Brushes]::Gray, $half + 6, $y0 + 7 * $ch + 18)
+            $fT.Dispose(); $fS.Dispose()
+        } catch { if (-not $sender.Tag) { $sender.Tag = 'logged'; Log "UPTIME CHART ERROR: $($_.Exception.Message)" } }
+    }.GetNewClosure())
+    $charts.Add_Resize({ $charts.Invalidate() }.GetNewClosure())
+    $charts.Add_MouseMove({
+        param($sender, $e)
+        try {
+            $W = $sender.Width; $half = [int]($W * 0.42); $x0 = $half + 40
+            $cw = [math]::Max(8, [int](($W - $x0 - 10) / 24)); $ch = 15; $y0 = 26
+            $tip = ''
+            if ($e.X -ge $x0 -and $e.Y -ge $y0 -and $e.Y -lt $y0 + 7 * $ch) {
+                $c = [int][math]::Floor(($e.X - $x0) / $cw); $r = [int][math]::Floor(($e.Y - $y0) / $ch)
+                if ($c -ge 0 -and $c -lt 24) {
+                    $k = "$r|$c"; $day = $nowC.Date.AddDays($r - 6)
+                    $tip = $(if ($heatSeen[$k]) { "{0} {1:00}:00-{1:00}:59 -- frozen {2:N0} s" -f $day.ToString('ddd MMM d'), $c, [double]$heat[$k] } else { "{0} {1:00}:00 -- no data" -f $day.ToString('ddd MMM d'), $c })
+                }
+            } elseif ($e.X -lt $half -and $e.Y -ge 30 -and $e.Y -le 160) {
+                $bw = [int](($half - 20) / 14); $i = [int][math]::Floor(($e.X - 8) / $bw)
+                if ($i -ge 0 -and $i -lt 14) {
+                    $day = $nowC.Date.AddDays($i - 13)
+                    $tip = $(if ($dayKnown[$i]) { "{0}: down {1}, uptime {2:N2}%" -f $day.ToString('ddd MMM d'), (Format-Minutes $dayDown[$i]), $dayPct[$i] } else { "{0}: before the watchdog log began" -f $day.ToString('ddd MMM d') })
+                }
+            }
+            if ($toolTipC.GetToolTip($sender) -ne $tip) { $toolTipC.SetToolTip($sender, $tip) }
+        } catch {}
+    }.GetNewClosure())
+
     $list = New-Object System.Windows.Forms.ListView
-    $list.Location = New-Object System.Drawing.Point(15, 90)
-    $list.Size = New-Object System.Drawing.Size(815, 380)
+    $list.Location = New-Object System.Drawing.Point(15, 272)
+    $list.Size = New-Object System.Drawing.Size(815, 378)
     $list.Anchor = "Top, Bottom, Left, Right"
     $list.View = "Details"
     $list.FullRowSelect = $true
@@ -1191,6 +1315,7 @@ function Show-UptimeHistory {
         [void]$item.SubItems.Add(($notes -join "; "))
         $item.Tag = $o.Snapshot
         if (-not $o.End) { $item.ForeColor = [System.Drawing.Color]::DarkRed }
+        elseif ($o.Cause -like 'early restart*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 30, 90, 160) }
         elseif ($o.Cause -like 'blocked*' -or $o.Cause -like 'auto-unblocked*' -or $o.Cause -like 'crash*' -or $o.Cause -like 'gateway stuck*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
         [void]$list.Items.Add($item)
     }
@@ -1203,7 +1328,7 @@ function Show-UptimeHistory {
     $dlg.Controls.Add($list)
 
     $lblNote = New-Object System.Windows.Forms.Label
-    $lblNote.Location = New-Object System.Drawing.Point(15, 476)
+    $lblNote.Location = New-Object System.Drawing.Point(15, 656)
     $lblNote.Size = New-Object System.Drawing.Size(690, 32)
     $lblNote.Anchor = "Bottom, Left, Right"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
@@ -1211,7 +1336,7 @@ function Show-UptimeHistory {
     $dlg.Controls.Add($lblNote)
 
     $btnLog = New-Object System.Windows.Forms.Button
-    $btnLog.Location = New-Object System.Drawing.Point(715, 478)
+    $btnLog.Location = New-Object System.Drawing.Point(715, 658)
     $btnLog.Size = New-Object System.Drawing.Size(115, 28)
     $btnLog.Anchor = "Bottom, Right"
     $btnLog.Text = "Watchdog Logs"
@@ -2698,7 +2823,7 @@ $week = Get-WindowStats $from $now
 $prev = Get-WindowStats $from.AddDays(-7) $from
 
 # Watchdog events in the window.
-$ev = @{ restarts = 0; unblocks = 0; stuck = 0; struggling = 0 }
+$ev = @{ restarts = 0; unblocks = 0; stuck = 0; struggling = 0; preempt = 0 }
 $versions = New-Object System.Collections.Generic.List[string]
 $releases = New-Object System.Collections.Generic.List[string]
 foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs" -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 2)) {
@@ -2709,6 +2834,7 @@ foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs" -Filter 'watchd
         if ($m -like 'Attempting automatic restart*') { $ev.restarts++ }
         elseif ($m -like 'UNBLOCK: stopped*') { $ev.unblocks++ }
         elseif ($m -like 'STUCK: stopped*') { $ev.stuck++ }
+        elseif ($m -like 'PREEMPT: stopped*') { $ev.preempt++ }
         elseif ($m -like 'STRUGGLING: *') { $ev.struggling++ }
         elseif ($m -match '^VERSION: OpenClaw (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): $($Matches[1]) -> $($Matches[2])") }
         elseif ($m -match '^UPDATE: OpenClaw (\S+) is available' -and -not ($releases | Where-Object { $_ -like "$($Matches[1]) *" })) { $releases.Add("$($Matches[1]) (noticed $($t.ToString('ddd MMM d')))") }
@@ -2731,7 +2857,7 @@ $pct = { param($p) if ($null -eq $p) { 'n/a' } else { '{0:N2}%' -f $p } }
 $n = $week.Outages.Count
 $summary = "Uptime {0} ({1} outage{2}, {3} down)" -f (& $pct $week.Percent), $n, $(if ($n -ne 1) { 's' } else { '' }), (Format-Minutes $week.Down)
 if ($null -ne $prev.Percent) { $summary += "; the week before: $(& $pct $prev.Percent)" }
-$fixes = $ev.restarts + $ev.unblocks + $ev.stuck
+$fixes = $ev.restarts + $ev.unblocks + $ev.stuck + $ev.preempt
 $md = New-Object System.Collections.Generic.List[string]
 $md.Add("# OpenClaw weekly report: $($from.ToString('MMM d')) - $($now.ToString('MMM d, yyyy'))")
 $md.Add("")
@@ -2740,8 +2866,22 @@ if ($n) {
     $longest = $week.Outages | Sort-Object Minutes -Descending | Select-Object -First 1
     $md.Add("- **Longest outage:** $(Format-Minutes $longest.Minutes), $($longest.Start.ToString('ddd MMM d h:mm tt')) -- $($longest.Cause)")
 }
-$md.Add("- **Watchdog fixes:** $($ev.restarts) restart attempt$(if ($ev.restarts -ne 1) { 's' }), $($ev.stuck) stuck-gateway restart$(if ($ev.stuck -ne 1) { 's' }), $($ev.unblocks) lock-holder unblock$(if ($ev.unblocks -ne 1) { 's' })")
+$md.Add("- **Watchdog fixes:** $($ev.restarts) restart attempt$(if ($ev.restarts -ne 1) { 's' }), $($ev.stuck) stuck-gateway restart$(if ($ev.stuck -ne 1) { 's' }), $($ev.unblocks) lock-holder unblock$(if ($ev.unblocks -ne 1) { 's' }), $($ev.preempt) early restart$(if ($ev.preempt -ne 1) { 's' }) of a struggling gateway")
 $md.Add("- **Struggling episodes** (gateway up but frozen much of the time): $($ev.struggling)")
+# Heaviest hours of the day for main-thread stalls, from the watchdog's stall history.
+try {
+    $byHour = @{}; $stallTotal = 0.0
+    foreach ($line in [System.IO.File]::ReadAllLines("$env:USERPROFILE\.openclaw\logs\stall-history.csv")) {
+        if ($line -notmatch '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}),(\d+)') { continue }
+        $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm', $culture)
+        if ($t -lt $from) { continue }
+        $h = $t.AddMinutes(-1).Hour; $byHour[$h] = [double]$byHour[$h] + [double]$Matches[2]; $stallTotal += [double]$Matches[2]
+    }
+    if ($stallTotal -gt 0) {
+        $top = @($byHour.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { "{0:00}:00 ({1})" -f $_.Key, (Format-Minutes ($_.Value / 60)) })
+        $md.Add("- **Main thread frozen:** $(Format-Minutes ($stallTotal / 60)) in all; heaviest hours $($top -join ', ')")
+    }
+} catch {}
 $md.Add("- **OpenClaw now:** $(if ($installedNow) { $installedNow } else { 'unknown' })")
 if ($n) {
     $md.Add(""); $md.Add("## Causes"); $md.Add("")
@@ -2834,10 +2974,20 @@ $scheduleTimer.Add_Tick({
 })
 
 # --- Settings window -------------------------------------------------------------------------------
+# Watchdog options the tool sets (the watchdog reads this file each run; -PreemptAfterMin on its
+# task command line overrides it).
+$watchdogPrefsFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-watchdog.json'
+function Get-WatchdogPrefs {
+    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20 }
+    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin } } catch {}
+    $p
+}
+function Save-WatchdogPrefs($p) { ($p | ConvertTo-Json) | Set-Content -Path $watchdogPrefsFile -Encoding ASCII }
+
 function Show-SettingsDialog {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "OpenClaw Upgrade - Settings"
-    $dlg.Size = New-Object System.Drawing.Size(600, 700)
+    $dlg.Size = New-Object System.Drawing.Size(600, 790)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
@@ -2936,8 +3086,21 @@ function Show-SettingsDialog {
     $lblRepNote.ForeColor = $gray; $lblRepNote.Font = $small
     $chkReport.Checked = [bool]$script:cfg.weeklyReport
 
-    $btnSave = & $mk Button $dlg 372 626 95 28 "Save"
-    $btnCancel = & $mk Button $dlg 477 626 95 28 "Cancel"
+    # Gateway watchdog
+    $wdPrefs = Get-WatchdogPrefs
+    $g5 = & $mk GroupBox $dlg 12 622 560 82 "Gateway watchdog"
+    $chkPreempt = & $mk CheckBox $g5 12 22 352 22 "Restart the gateway early when it has been struggling for"
+    $numPreempt = & $mk NumericUpDown $g5 366 22 50 22 $null
+    $numPreempt.Minimum = 10; $numPreempt.Maximum = 120; $numPreempt.Increment = 5; $numPreempt.Value = [int]$wdPrefs.preemptAfterMin
+    $lblPreMin = & $mk Label $g5 421 24 60 20 "minutes"
+    $lblPreNote = & $mk Label $g5 12 48 540 30 "Struggling = frozen 4+ minutes out of 10. At most once every 6 hours, never within 45 minutes of a start. The gateway is offline while it starts again (often 10+ minutes here)."
+    $lblPreNote.ForeColor = $gray; $lblPreNote.Font = $small
+    $chkPreempt.Checked = [bool]$wdPrefs.preemptRestart
+    $syncPre = { foreach ($c in @($numPreempt, $lblPreMin)) { $c.Enabled = $chkPreempt.Checked } }.GetNewClosure()
+    $chkPreempt.Add_CheckedChanged($syncPre); & $syncPre
+
+    $btnSave = & $mk Button $dlg 372 714 95 28 "Save"
+    $btnCancel = & $mk Button $dlg 477 714 95 28 "Cancel"
     Set-FlatButtonStyle $btnSave $true; Set-FlatButtonStyle $btnCancel
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnCancel
@@ -3013,8 +3176,9 @@ function Show-SettingsDialog {
             $hook = $(if ($txtHook.Text.Trim()) { Protect-Webhook $txtHook.Text.Trim() } elseif ($btnRemove.Tag -eq 'remove') { '' } else { $alertCfg.Webhook })
             Save-AlertConfig $hook $events
             if ($chkStartup.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStartup.Checked }
+            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value })
             if ($script:trayMode) { $notifyIcon.Visible = $true }
-            Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook))"
+            Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min)"
         } catch {
             Log "SETTINGS SAVE ERROR: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Couldn't save every setting:`n`n$($_.Exception.Message)", "Settings", "OK", "Warning") | Out-Null
@@ -3793,6 +3957,62 @@ try {
     $w = Get-ScheduledTask -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction Stop
     "  --  watchdog task: $($w.State)$(if ($w.State -ne 'Disabled') { ' (paused during the run, resumed after)' })"
 } catch {}
+
+# Release risk: what's changed between the installed version and the target, and whether people
+# are already reporting problems with the target. Several bad upgrades here (schema migrations,
+# Windows-only startup hangs) were visible in the notes or issues before they were installed.
+if ($tv -and (-not $iv -or $tv -gt $iv)) {
+    ""
+    "RELEASE RISK  (GitHub: releases $(if ($installed) { "after $installed " })up to $resolved, and open issues)"
+    try {
+        # Assign first: in PowerShell 5.1 a JSON array from Invoke-RestMethod goes down a pipeline
+        # as ONE object unless it's unrolled from a variable.
+        $raw = Get-Json 'https://api.github.com/repos/openclaw/openclaw/releases?per_page=50'
+        $rels = @($raw | ForEach-Object { $_ } | Where-Object { -not $_.prerelease -and -not $_.draft })
+        $targetRel = @($rels | Where-Object { "$($_.tag_name)" -eq "v$resolved" }) | Select-Object -First 1
+        if ($targetRel -and $targetRel.published_at) { $script:targetPublished = ([datetime]$targetRel.published_at).ToUniversalTime() }
+        $span = @($rels | Where-Object { $rv = Get-PlainVersion "$($_.tag_name)"; $rv -and $rv -le $tv -and (-not $iv -or $rv -gt $iv) } | Sort-Object { Get-PlainVersion "$($_.tag_name)" })
+        if (-not $span) { "  --  no GitHub releases found in that range" }
+        foreach ($r in $span) {
+            $breaking = @(); $notable = @(); $inBreaking = $false
+            foreach ($l in ("$($r.body)" -split "`r?`n")) {
+                $t = $l.Trim()
+                if ($t -match '^#{1,6}\s') { $inBreaking = ($t -match '(?i)breaking'); continue }
+                if (-not $t) { continue }
+                $item = ($t -replace '^[-*]\s+', '') -replace '\s*\(#\d+\).*$', ''
+                if ($item.Length -gt 150) { $item = $item.Substring(0, 147) + '...' }
+                if ($inBreaking -or $t -match '(?i)\bbreaking\b') { $breaking += $item }
+                elseif ($t -match '(?i)\bwindows\b|\bmigrat|\bschema\b|\bnode\s*(\d+|version)|requires\b') { $notable += $item }
+            }
+            if ($breaking.Count) {
+                Warn ("$($r.tag_name) lists $($breaking.Count) breaking change$(if ($breaking.Count -ne 1) { 's' }) -- read the notes first:")
+                foreach ($b in ($breaking | Select-Object -First 4)) { "        $b" }
+            } elseif ($notable.Count) {
+                "  --  $($r.tag_name) mentions Windows / migrations / requirements:"
+            } else {
+                "  ok  $($r.tag_name): nothing about breaking changes, Windows or migrations"
+            }
+            foreach ($n in ($notable | Select-Object -First 3)) { "        $n" }
+        }
+    } catch { "  --  couldn't read GitHub releases: $($_.Exception.Message)" }
+    try {
+        # Only issues opened since the release came out: reports against this release, not old
+        # issues that merely mention the number.
+        $since = $(if ($script:targetPublished) { " created:>=" + $script:targetPublished.ToString('yyyy-MM-dd') } else { "" })
+        $q = [uri]::EscapeDataString("repo:openclaw/openclaw is:issue is:open `"$resolved`"$since")
+        $res = Get-Json "https://api.github.com/search/issues?q=$q&per_page=50"
+        $items = @($res.items | ForEach-Object { $_ })
+        $win = @($items | Where-Object { "$($_.title) $($_.body)" -match '(?i)\bwindows\b|win32|powershell|\.cmd\b' })
+        $regr = @($items | Where-Object { ($_.labels.name -join ' ') -match '(?i)regression' })
+        $what = "open GitHub issue(s) mention $resolved$(if ($since) { ' since its release' })"
+        if ($win.Count -ge 3 -or $regr.Count -ge 1) {
+            Warn ("$($res.total_count) $what -- $($win.Count) about Windows, $($regr.Count) labelled regression:")
+        } elseif ($res.total_count -gt 0) {
+            "  --  $($res.total_count) $what ($($win.Count) about Windows):"
+        } else { "  ok  no $what" }
+        $shown = @{}; foreach ($i in (@($regr) + @($win) + @($items))) { if ($shown.Count -ge 3 -or $shown.ContainsKey("$($i.number)")) { continue }; $shown["$($i.number)"] = 1; "        #$($i.number) $($i.title)" }
+    } catch { "  --  couldn't search GitHub issues: $($_.Exception.Message)" }
+}
 "__WARN__:$warn"
 
 if ($resolved) {

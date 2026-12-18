@@ -30,6 +30,10 @@ Behavior:
   new version.
 - While the gateway is up, warns once per episode when OpenClaw's own log shows its main thread
   frozen $StallWarnSec+ seconds of the last 10 minutes ("struggling"). -StallWarnSec 0 turns it off.
+- Optional pre-emptive restart (off by default; the upgrade tool's Settings or -PreemptAfterMin):
+  a gateway that has been struggling for 20+ minutes in a row, and has been running at least
+  45 minutes (start-up itself stalls heavily), is restarted -- at most once every 6 hours.
+- Records each run's stall seconds in logs\stall-history.csv (the tool's stall heatmap).
 - Logs VERSION lines when the installed OpenClaw changes.
 - If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
 
@@ -58,7 +62,11 @@ param(
     [int]$StuckAfterMin = 15,
     # Early warning: seconds of main-thread stalls within 10 minutes (or one stall of 60+ s) that
     # count as "struggling" while the gateway still answers. 0 turns it off.
-    [int]$StallWarnSec = 240
+    [int]$StallWarnSec = 240,
+    # Pre-emptive restart: restart a gateway that has been "struggling" this many minutes in a row
+    # (see -StallWarnSec), before it falls over by itself. -1 = use the upgrade tool's Settings
+    # (upgrade-tool-watchdog.json; off unless switched on there), 0 = off.
+    [int]$PreemptAfterMin = -1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -277,21 +285,70 @@ function Send-Alert([string]$event, [string]$title, [string]$text) {
 # are routine -- over a thousand a day on this machine -- but before the 2026-12-16 11:14 outage
 # the gateway was frozen 413 s out of 10 minutes.
 function Get-StallStats([int]$Minutes) {
-    $r = [pscustomobject]@{ TotalSec = 0.0; LongestSec = 0.0; Count = 0 }
+    $r = [pscustomobject]@{ TotalSec = 0.0; LongestSec = 0.0; Count = 0; Last5Sec = 0.0 }
     $f = Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $f) { return $r }
-    $cutoff = (Get-Date).ToUniversalTime().AddMinutes(-$Minutes)
+    $nowUtc = (Get-Date).ToUniversalTime()
+    $cutoff = $nowUtc.AddMinutes(-$Minutes)
+    $cutoff5 = $nowUtc.AddMinutes(-5)
     foreach ($line in @(Get-Content $f.FullName -Tail 4000 -ErrorAction SilentlyContinue)) {
         if ($line -notmatch 'main-thread stall: elapsedMs=(\d+)') { continue }
         $ms = [double]$Matches[1]
         if ($line -notmatch '"date":"([^"]+)"') { continue }
         try { $t = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal') } catch { continue }
+        if ($t -ge $cutoff5) { $r.Last5Sec += $ms / 1000 }
         if ($t -lt $cutoff) { continue }
         $r.TotalSec += $ms / 1000; $r.Count++
         if ($ms / 1000 -gt $r.LongestSec) { $r.LongestSec = $ms / 1000 }
     }
     $r
+}
+
+# Stall history for the tool's heatmap: one "yyyy-MM-ddTHH:mm,<seconds frozen in the last 5 min>"
+# line per run while the gateway is up (local time). OpenClaw keeps only the current day's log, so
+# this is the only record of older days. The first time, it's backfilled from the current log.
+$stallHistoryFile = "$logDir\stall-history.csv"
+function Add-StallHistory([double]$Sec) {
+    try {
+        if (-not (Test-Path $stallHistoryFile)) {
+            $buckets = @{}
+            $f = Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($f) {
+                foreach ($line in [System.IO.File]::ReadLines($f.FullName)) {
+                    if ($line -notmatch 'main-thread stall: elapsedMs=(\d+)') { continue }
+                    $ms = [double]$Matches[1]
+                    if ($line -notmatch '"date":"([^"]+)"') { continue }
+                    try { $t = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal').ToLocalTime() } catch { continue }
+                    $k = $t.Date.AddMinutes([math]::Floor($t.TimeOfDay.TotalMinutes / 5) * 5 + 5).ToString('yyyy-MM-ddTHH:mm')
+                    $buckets[$k] = [double]$buckets[$k] + $ms / 1000
+                }
+            }
+            $cur = (Get-Date).ToString('yyyy-MM-ddTHH:mm')
+            $lines = @($buckets.Keys | Where-Object { $_ -lt $cur } | Sort-Object | ForEach-Object { "{0},{1}" -f $_, [math]::Round($buckets[$_]) })
+            Set-Content -Path $stallHistoryFile -Value (@('time,stallSec5') + $lines) -Encoding ASCII
+        }
+        Add-Content -Path $stallHistoryFile -Value ("{0},{1}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm'), [math]::Round($Sec)) -Encoding ASCII
+        # About 6 KB a day; keep roughly the last 60 days.
+        if ((Get-Item $stallHistoryFile).Length -gt 400KB) {
+            $all = [System.IO.File]::ReadAllLines($stallHistoryFile)
+            Set-Content -Path $stallHistoryFile -Value (@('time,stallSec5') + @($all | Select-Object -Skip 1 | Select-Object -Last 17000)) -Encoding ASCII
+        }
+    } catch { Write-Log "stall history failed: $($_.Exception.Message)" }
+}
+
+# Pre-emptive restart setting: -PreemptAfterMin wins; otherwise the upgrade tool's Settings.
+function Get-PreemptAfterMin {
+    if ($PreemptAfterMin -ge 0) { return $PreemptAfterMin }
+    try {
+        $f = "$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json"
+        if (Test-Path $f) {
+            $c = Get-Content $f -Raw | ConvertFrom-Json
+            if ($c.preemptRestart) { return [math]::Max(10, [int]$c.preemptAfterMin) }
+        }
+    } catch {}
+    0
 }
 
 # New state fields are added on the fly, so a watchdog-state.json from an older version still loads.
@@ -351,19 +408,32 @@ if ($up) {
 
     # Early warning: the gateway answers, but its main thread is frozen a large share of the time.
     # One notice per episode; an episode ends after 30 minutes without heavy stalling.
+    $heavy = $false; $st = $null
     try {
         $st = Get-StallStats 10
+        Add-StallHistory $st.Last5Sec
         Set-StateValue 'stallSec10' ([math]::Round($st.TotalSec))
-        $heavy = ($st.TotalSec -ge $StallWarnSec -or $st.LongestSec -ge 60)
+        $heavy = ($StallWarnSec -gt 0 -and ($st.TotalSec -ge $StallWarnSec -or $st.LongestSec -ge 60))
+        # Consecutive heavy runs (5 min apart) -- what the pre-emptive restart goes by.
+        $prevRuns = if ($state.PSObject.Properties['heavyRuns']) { [int]$state.heavyRuns } else { 0 }
+        Set-StateValue 'heavyRuns' $(if ($heavy) { $prevRuns + 1 } else { 0 })
         $since = if ($state.PSObject.Properties['struggleSince']) { $state.struggleSince } else { $null }
         if ($StallWarnSec -gt 0 -and $heavy) {
             Set-StateValue 'lastStruggleAt' $now.ToString('o')
             if (-not $since) {
                 Set-StateValue 'struggleSince' $now.ToString('o')
                 $msg = "Gateway main thread frozen {0:N0} s of the last 10 min (longest {1:N0} s, {2} stalls). It still answers, but replies will be slow, and stretches like this have come before outages." -f $st.TotalSec, $st.LongestSec, $st.Count
-                Write-Log "STRUGGLING: $msg"
-                Send-Toast 'OpenClaw gateway is struggling' $msg
-                Send-Alert 'struggling' 'OpenClaw gateway is struggling' $msg
+                # A gateway's first ~45 minutes stall heavily anyway (plugin loading; 2026-12-17 07:10-08:10),
+                # so an episode then is logged but not announced.
+                $ageMin = $null
+                try { $lh = Get-LockHolder; if ($lh.State -eq 'gateway' -and $lh.Started) { $ageMin = ($now - $lh.Started).TotalMinutes } } catch {}
+                if ($null -ne $ageMin -and $ageMin -lt 45) {
+                    Write-Log ("STRUGGLING: $msg (gateway started {0:N0} min ago -- start-up stalls, no notification)" -f $ageMin)
+                } else {
+                    Write-Log "STRUGGLING: $msg"
+                    Send-Toast 'OpenClaw gateway is struggling' $msg
+                    Send-Alert 'struggling' 'OpenClaw gateway is struggling' $msg
+                }
             }
         } elseif ($since) {
             $last = try { [datetime]$state.lastStruggleAt } catch { $null }
@@ -377,6 +447,49 @@ if ($up) {
     $state.downSince = $null
     $state.lastRestartAttempt = $null
     $state.lastAlertSent = $null
+
+    # Pre-emptive restart (opt-in): a gateway that has been struggling for $preempt minutes in a row
+    # has usually gone on to hang or die (2026-12-16 11:14), and then it's down for 15+ minutes
+    # before the stuck-gateway restart even starts. Restarting it first trades that for one start.
+    # Never within 45 min of the gateway starting (start-up itself stalls for minutes), at most
+    # once every 6 hours.
+    $preempt = Get-PreemptAfterMin
+    if ($preempt -gt 0 -and $heavy -and ([int]$state.heavyRuns * 5) -ge $preempt) {
+        try {
+            $lastPre = $null
+            if ($state.PSObject.Properties['lastPreemptAt'] -and $state.lastPreemptAt) { try { $lastPre = [datetime]$state.lastPreemptAt } catch {} }
+            $h = Get-LockHolder
+            $aliveMin = if ($h.Started) { ($now - $h.Started).TotalMinutes } else { 0 }
+            if ($lastPre -and ($now - $lastPre).TotalHours -lt 6) {
+                if ([int]$state.heavyRuns * 5 -eq $preempt) { Write-Log ("PREEMPT skipped: struggling {0} min, but the last pre-emptive restart was at {1:HH:mm}." -f ([int]$state.heavyRuns * 5), $lastPre) }
+            } elseif ($h.State -ne 'gateway' -or $aliveMin -lt 45) {
+                Write-Log ("PREEMPT skipped: struggling {0} min, but the gateway {1}." -f ([int]$state.heavyRuns * 5), $(if ($h.State -ne 'gateway') { "lock isn't held by a gateway ($($h.State))" } else { "started only {0:N0} min ago" -f $aliveMin }))
+            } else {
+                $snap = New-GatewaySnapshot "before pre-emptive restart of struggling gateway PID $($h.Pid)" $true
+                $null = & taskkill.exe /T /F /PID $h.TopPid 2>&1
+                if ($h.TopPid -ne $h.Pid) { try { Stop-Process -Id $h.Pid -Force -ErrorAction Stop } catch {} }
+                Start-Sleep -Seconds 2
+                if (Get-Process -Id $h.Pid -ErrorAction SilentlyContinue) {
+                    Write-Log ("PREEMPT FAILED: couldn't stop {0}. Snapshot: {1}" -f $h.Text, $snap)
+                } else {
+                    $msg = "The gateway had been struggling for {0} min (frozen {1:N0} s of the last 10 min), so the watchdog restarted it before it fell over." -f ([int]$state.heavyRuns * 5), $st.TotalSec
+                    Write-Log ("PREEMPT: stopped {0} -- struggling {1} min, frozen {2:N0} s of the last 10 min, running {3:N0} min. Snapshot: {4}" -f $h.Text, ([int]$state.heavyRuns * 5), $st.TotalSec, $aliveMin, $snap)
+                    try {
+                        if ((Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop).State -eq 'Running') { Stop-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop }
+                    } catch { Write-Log "stop gateway task failed: $($_.Exception.Message)" }
+                    try { Start-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop } catch { Write-Log "restart invocation failed: $($_.Exception.Message)" }
+                    Send-Toast 'OpenClaw gateway restarted early' $msg
+                    Send-Alert 'autofix' 'OpenClaw gateway restarted early (struggling)' "$msg It'll be offline while it starts."
+                    Set-StateValue 'lastPreemptAt' $now.ToString('o')
+                    Set-StateValue 'heavyRuns' 0
+                    Set-StateValue 'struggleSince' $null
+                    # The next runs will see it down: count this as the restart attempt so the normal
+                    # down path doesn't start it a second time while it's still coming up.
+                    $state.lastRestartAttempt = $now.ToString('o')
+                }
+            }
+        } catch { Write-Log "pre-emptive restart failed: $($_.Exception.Message)" }
+    }
 
     # New OpenClaw release check, at most every 12 hours, only while the gateway is healthy.
     $lastCheck = $null
@@ -405,6 +518,7 @@ if ($up) {
     if ($firstFailure) {
         $state.downSince = $now.ToString('o')
     }
+    Set-StateValue 'heavyRuns' 0
     $downSince = [datetime]$state.downSince
     $downMin = ($now - $downSince).TotalMinutes
 

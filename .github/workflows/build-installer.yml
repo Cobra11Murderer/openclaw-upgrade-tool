@@ -72,7 +72,7 @@ jobs:
           $title = ''
           if (Test-Path $file) {
             $lines = @(Get-Content $file -Encoding utf8)
-            $title = ($lines[0] -replace '^#\s*', '').Trim()
+            $title = ($lines[0] -replace '^#+\s*', '').Trim()
             $body = ($lines | Select-Object -Skip 1) -join "`n"
           } else {
             $m = Select-String -Path README.md -Encoding utf8 -Pattern ('^- \*\*' + [regex]::Escape($tag) + '\*\* \p{Pd} (.+)$') | Select-Object -First 1

@@ -133,7 +133,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.10.0"
+$toolVersion = "1.11.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -1293,9 +1293,43 @@ function Show-UptimeHistory {
         } catch {}
     }.GetNewClosure())
 
+    # Start-up times, from the watchdog's startup-history.csv (time from process start to "ready").
+    $lblStart = New-Object System.Windows.Forms.Label
+    $lblStart.Location = New-Object System.Drawing.Point(15, 270)
+    $lblStart.Size = New-Object System.Drawing.Size(815, 20)
+    $lblStart.Anchor = "Top, Left, Right"
+    $lblStart.Text = "Start-ups: none recorded yet (the watchdog records each one from OpenClaw's log)."
+    try {
+        $sf = "$env:USERPROFILE\.openclaw\logs\startup-history.csv"
+        if (Test-Path $sf) {
+            $su = @([System.IO.File]::ReadAllLines($sf) | Select-Object -Skip 1 | Where-Object { $_ -match '^\d{4}-' } | ForEach-Object {
+                $c = $_ -split ','
+                [pscustomobject]@{ Ready = [datetime]::ParseExact($c[0], 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); Sec = [int]$c[1]; Plugins = "$($c[2])" -replace '\+', ', '; PluginSec = "$($c[3])" }
+            } | Sort-Object Ready)
+            if ($su) {
+                $fmt = { param($s) "{0}m {1:00}s" -f [math]::Floor($s / 60), ($s % 60) }
+                $lastS = $su[-1]
+                $recent = @($su | Select-Object -Last 10 | ForEach-Object { $_.Sec } | Sort-Object)
+                $median = $recent[[math]::Floor(($recent.Count - 1) / 2)]
+                $txt = "Start-ups: last ready in $(& $fmt $lastS.Sec) ($($lastS.Ready.ToString('MMM d HH:mm'))"
+                if ($lastS.Plugins) { $txt += "; slowest: $($lastS.Plugins), $($lastS.PluginSec) s" }
+                $txt += ")"
+                if ($recent.Count -gt 1) { $txt += "   $([char]0x00B7)   median of last $($recent.Count): $(& $fmt $median)" }
+                $lblStart.Text = $txt
+                if ($lastS.Sec -ge 600) { $lblStart.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
+                $tipLines = @($su | Select-Object -Last 12 | Sort-Object Ready -Descending | ForEach-Object {
+                    "{0}  {1}{2}" -f $_.Ready.ToString('ddd MMM d HH:mm'), (& $fmt $_.Sec), $(if ($_.Plugins) { "   ($($_.Plugins), $($_.PluginSec) s)" } else { '' }) })
+                $tipS = New-Object System.Windows.Forms.ToolTip
+                $tipS.AutoPopDelay = 20000
+                $tipS.SetToolTip($lblStart, ("Recent start-ups (process start to ready):`n" + ($tipLines -join "`n")))
+            }
+        }
+    } catch { Log "UPTIME STARTUP ERROR: $($_.Exception.Message)" }
+    $dlg.Controls.Add($lblStart)
+
     $list = New-Object System.Windows.Forms.ListView
-    $list.Location = New-Object System.Drawing.Point(15, 272)
-    $list.Size = New-Object System.Drawing.Size(815, 378)
+    $list.Location = New-Object System.Drawing.Point(15, 294)
+    $list.Size = New-Object System.Drawing.Size(815, 356)
     $list.Anchor = "Top, Bottom, Left, Right"
     $list.View = "Details"
     $list.FullRowSelect = $true
@@ -1329,7 +1363,7 @@ function Show-UptimeHistory {
 
     $lblNote = New-Object System.Windows.Forms.Label
     $lblNote.Location = New-Object System.Drawing.Point(15, 656)
-    $lblNote.Size = New-Object System.Drawing.Size(690, 32)
+    $lblNote.Size = New-Object System.Drawing.Size(570, 32)
     $lblNote.Anchor = "Bottom, Left, Right"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
     $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }), so times are +-5 min. Upgrades and other jobs pause the watchdog and aren't counted. Time with no checks at all (PC asleep or off) isn't counted as downtime."
@@ -1344,6 +1378,129 @@ function Show-UptimeHistory {
     $btnLog.Add_Click({ Start-Process explorer.exe "`"$env:USERPROFILE\.openclaw\logs`"" })
     $dlg.Controls.Add($btnLog)
 
+    $btnDig = New-Object System.Windows.Forms.Button
+    $btnDig.Location = New-Object System.Drawing.Point(594, 658)
+    $btnDig.Size = New-Object System.Drawing.Size(115, 28)
+    $btnDig.Anchor = "Bottom, Right"
+    $btnDig.Text = "Daily Digests"
+    Set-FlatButtonStyle $btnDig
+    $btnDig.Add_Click({ try { Show-DigestViewer } catch { Log "DIGEST VIEWER ERROR: $($_.Exception.Message)" } })
+    $dlg.Controls.Add($btnDig)
+
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# Day-by-day view of the watchdog's daily digests of OpenClaw's own log (logs\daily\*.json):
+# how long the main thread was frozen, start-ups, errors, and what the stall profiler caught.
+function Format-DigestFrame([string]$fr) {
+    # "[native] in writeConsoleLine@openclaw:dist/subsystem.mjs:3" -> "writeConsoleLine (subsystem.mjs)"
+    # Bundle hashes ("executable-path-Dk-IGodt.mjs") are dropped; digests from before v1.11.0 kept some.
+    $x = $fr -replace '^\[native\] in ', '' -replace '@:\d+$', '' -creplace '-(?=[A-Za-z0-9_-]{0,7}[A-Z0-9])[A-Za-z0-9_-]{8}\.mjs', '.mjs'
+    if ($x -match '^(.*?)@(?:openclaw:)?(?:dist/)?([^:]+)') { $n = $Matches[1]; $f = [IO.Path]::GetFileName($Matches[2]); if ($f) { "$n ($f)" } else { $n } } else { $x }
+}
+function Show-DigestViewer {
+    $dir = Join-Path $env:USERPROFILE '.openclaw\logs\daily'
+    $days = @()
+    foreach ($f in @(Get-ChildItem $dir -Filter 'openclaw-*.json' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+        try { $days += Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { Log "DIGEST READ ERROR: $($f.Name): $($_.Exception.Message)" }
+    }
+    $fm = { param($s) $s = [double]$s; if ($s -ge 60) { "{0}m {1:00}s" -f [math]::Floor($s / 60), [math]::Round($s % 60) } else { "{0:N0} s" -f $s } }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Daily Digests"
+    $dlg.Size = New-Object System.Drawing.Size(900, 680)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(700, 500)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblTop = New-Object System.Windows.Forms.Label
+    $lblTop.Location = New-Object System.Drawing.Point(15, 10)
+    $lblTop.Size = New-Object System.Drawing.Size(855, 34)
+    $lblTop.Anchor = "Top, Left, Right"
+    $lblTop.ForeColor = [System.Drawing.Color]::DimGray
+    $lblTop.Text = $(if ($days) { "One row per day, from the watchdog's digest of OpenClaw's own log (OpenClaw deletes yesterday's log; digests are kept 180 days). Select a day for its details." }
+                     else { "No digests yet. The watchdog writes one per day to $dir once it's v1.11.0 or later." })
+    $dlg.Controls.Add($lblTop)
+
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Location = New-Object System.Drawing.Point(15, 48)
+    $list.Size = New-Object System.Drawing.Size(855, 220)
+    $list.Anchor = "Top, Left, Right"
+    $list.View = "Details"; $list.FullRowSelect = $true; $list.GridLines = $true; $list.HideSelection = $false; $list.MultiSelect = $false
+    foreach ($c in @(@('Day', 105), @('Frozen', 75), @('Longest', 65), @('Start-ups', 140), @('Errors', 55), @('Warnings', 65), @('Top freeze cause', 330))) { [void]$list.Columns.Add($c[0], $c[1]) }
+    foreach ($d in $days) {
+        $dt = $null; try { $dt = [datetime]::ParseExact("$($d.date)", 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } catch {}
+        $item = New-Object System.Windows.Forms.ListViewItem($(if ($dt) { $dt.ToString('ddd MMM d') } else { "$($d.date)" }))
+        [void]$item.SubItems.Add((& $fm $d.stalls.totalSec))
+        [void]$item.SubItems.Add(("{0:N1} s" -f [double]$d.stalls.longestSec))
+        $st = @($d.starts | Where-Object { $_ })
+        [void]$item.SubItems.Add($(if ($st) { "{0} (slowest {1})" -f $st.Count, (& $fm (($st | Measure-Object seconds -Maximum).Maximum)) } else { '0' }))
+        [void]$item.SubItems.Add("$($d.errors.count)")
+        [void]$item.SubItems.Add("$($d.errors.warnCount)")
+        $h = @($d.hotSpots | Where-Object { $_ }) | Select-Object -First 1
+        [void]$item.SubItems.Add($(if ($h) { "{0} ({1:N0}%)" -f (Format-DigestFrame $h.frame), [double]$h.pct } else { '' }))
+        if (($st | Measure-Object seconds -Maximum).Maximum -ge 600 -or [double]$d.stalls.longestSec -ge 60) { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
+        $item.Tag = $d
+        [void]$list.Items.Add($item)
+    }
+    $dlg.Controls.Add($list)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(15, 276)
+    $txt.Size = New-Object System.Drawing.Size(855, 316)
+    $txt.Anchor = "Top, Bottom, Left, Right"
+    $txt.Multiline = $true; $txt.ReadOnly = $true; $txt.ScrollBars = "Both"; $txt.WordWrap = $false
+    $txt.BackColor = [System.Drawing.Color]::White
+    $txt.Font = New-Object System.Drawing.Font("Consolas", 9)
+    $dlg.Controls.Add($txt)
+
+    $list.Add_SelectedIndexChanged({
+        try {
+            if (-not $list.SelectedItems.Count) { return }
+            $d = $list.SelectedItems[0].Tag
+            $o = New-Object System.Collections.Generic.List[string]
+            $o.Add("$($d.date): log covers $(([datetime]$d.firstAt).ToString('HH:mm'))-$(([datetime]$d.lastAt).ToString('HH:mm')), $($d.lines) lines.")
+            $o.Add("")
+            $o.Add("MAIN THREAD FROZEN: $(& $fm $d.stalls.totalSec) in $($d.stalls.count) stalls, longest $($d.stalls.longestSec) s")
+            $hrs = @($d.stalls.byHourSec)
+            $mx = [math]::Max(60.0, [double](($hrs | Measure-Object -Maximum).Maximum))
+            for ($i = 0; $i -lt $hrs.Count; $i++) {
+                if ([double]$hrs[$i] -le 0) { continue }
+                $o.Add(("  {0:00}:00  {1,-40} {2}" -f $i, ('#' * [math]::Max(1, [int](40 * [double]$hrs[$i] / $mx))), (& $fm $hrs[$i])))
+            }
+            $o.Add("")
+            $hs = @($d.hotSpots | Where-Object { $_ })
+            if ($hs) {
+                $o.Add("WHAT THE STALL PROFILER CAUGHT ($(& $fm $d.hotTotalSec) profiled):")
+                foreach ($h in $hs) { $o.Add(("  {0,3:N0}%  {1,9}  {2}" -f [double]$h.pct, (& $fm $h.sec), (Format-DigestFrame $h.frame))) }
+                $o.Add("")
+            }
+            $st = @($d.starts | Where-Object { $_ })
+            $o.Add("START-UPS: $($st.Count)")
+            foreach ($s in $st) {
+                $pl = @($s.plugins | Where-Object { $_ } | ForEach-Object { "$($_.name) $($_.sec) s" }) -join ', '
+                $o.Add(("  ready {0}  after {1,-8}  slowest plugins: {2}" -f ([datetime]$s.ready).ToString('HH:mm'), (& $fm $s.seconds), $pl))
+            }
+            $o.Add("")
+            $o.Add("ERRORS: $($d.errors.count)   WARNINGS: $($d.errors.warnCount)")
+            foreach ($e in @($d.errors.top | Where-Object { $_ })) { $o.Add(("  {0,4}x  {1}" -f $e.count, $e.msg)) }
+            $txt.Text = $o -join "`r`n"
+        } catch { $txt.Text = "Couldn't show this day: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $btnDir = New-Object System.Windows.Forms.Button
+    $btnDir.Location = New-Object System.Drawing.Point(755, 600)
+    $btnDir.Size = New-Object System.Drawing.Size(115, 28)
+    $btnDir.Anchor = "Bottom, Right"
+    $btnDir.Text = "Open Folder"
+    Set-FlatButtonStyle $btnDir
+    $btnDir.Add_Click({ if (Test-Path $dir) { Start-Process explorer.exe "`"$dir`"" } }.GetNewClosure())
+    $dlg.Controls.Add($btnDir)
+
+    $dlg.Add_Shown({ if ($list.Items.Count) { $list.Items[0].Selected = $true } }.GetNewClosure())
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -2513,7 +2670,7 @@ $alertConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-alerts.jso
 function Get-AlertConfig {
     $c = $null
     try { if (Test-Path $alertConfigFile) { $c = Get-Content $alertConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json } } catch {}
-    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; upgrades = $true; report = $true }
+    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; report = $true }
     if ($c -and $c.events) { foreach ($k in @($events.Keys)) { if ($c.events.PSObject.Properties[$k]) { $events[$k] = [bool]$c.events.$k } } }
     [pscustomobject]@{ Webhook = $(if ($c -and $c.webhook) { "$($c.webhook)" } else { '' }); Events = $events }
 }
@@ -2870,16 +3027,68 @@ $md.Add("- **Watchdog fixes:** $($ev.restarts) restart attempt$(if ($ev.restarts
 $md.Add("- **Struggling episodes** (gateway up but frozen much of the time): $($ev.struggling)")
 # Heaviest hours of the day for main-thread stalls, from the watchdog's stall history.
 try {
-    $byHour = @{}; $stallTotal = 0.0
+    $byHour = @{}; $stallTotal = 0.0; $stallRuns = 0; $prevTotal = 0.0; $prevRuns = 0
     foreach ($line in [System.IO.File]::ReadAllLines("$env:USERPROFILE\.openclaw\logs\stall-history.csv")) {
         if ($line -notmatch '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}),(\d+)') { continue }
         $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm', $culture)
-        if ($t -lt $from) { continue }
-        $h = $t.AddMinutes(-1).Hour; $byHour[$h] = [double]$byHour[$h] + [double]$Matches[2]; $stallTotal += [double]$Matches[2]
+        if ($t -lt $from) { if ($t -ge $from.AddDays(-7)) { $prevTotal += [double]$Matches[2]; $prevRuns++ }; continue }
+        $h = $t.AddMinutes(-1).Hour; $byHour[$h] = [double]$byHour[$h] + [double]$Matches[2]; $stallTotal += [double]$Matches[2]; $stallRuns++
     }
     if ($stallTotal -gt 0) {
         $top = @($byHour.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { "{0:00}:00 ({1})" -f $_.Key, (Format-Minutes ($_.Value / 60)) })
-        $md.Add("- **Main thread frozen:** $(Format-Minutes ($stallTotal / 60)) in all; heaviest hours $($top -join ', ')")
+        # Compared per hour the gateway was up and checked (a run is 5 min), since the PC isn't on
+        # for the same hours every week. Needs a day's worth of history in the week before.
+        $vs = ''
+        if ($prevRuns -ge 288) {
+            $perNow = $stallTotal / ($stallRuns / 12.0); $perPrev = $prevTotal / ($prevRuns / 12.0)
+            $chg = $(if ($perPrev -gt 0) { [math]::Round(100 * ($perNow - $perPrev) / $perPrev) } else { $null })
+            $vs = " (about {0:N0} s per hour; the week before: {1:N0} s{2})" -f $perNow, $perPrev, $(if ($null -ne $chg) { ", {0}{1}%" -f $(if ($chg -gt 0) { '+' } else { '' }), $chg } else { '' })
+        }
+        $md.Add("- **Main thread frozen:** $(Format-Minutes ($stallTotal / 60)) in all$vs; heaviest hours $($top -join ', ')")
+    }
+} catch {}
+# Start-ups, freeze causes and errors, from the watchdog's daily digests of OpenClaw's log.
+try {
+    $su = @(); $suPrev = @()
+    $sf = "$env:USERPROFILE\.openclaw\logs\startup-history.csv"
+    if (Test-Path $sf) {
+        foreach ($line in [System.IO.File]::ReadAllLines($sf)) {
+            $c = $line -split ','
+            if ($c[0] -notmatch '^\d{4}-') { continue }
+            $t = [datetime]::ParseExact($c[0], 'yyyy-MM-ddTHH:mm:ss', $culture)
+            if ($t -ge $from) { $su += [pscustomobject]@{ T = $t; Sec = [int]$c[1]; Plugins = "$($c[2])" -replace '\+', ', ' } }
+            elseif ($t -ge $from.AddDays(-7)) { $suPrev += [int]$c[1] }
+        }
+    }
+    if ($su) {
+        $fm = { param($s) "{0}m {1:00}s" -f [math]::Floor($s / 60), ($s % 60) }
+        $sorted = @($su | Sort-Object Sec)
+        $slowest = $sorted[-1]
+        $prevMed = ''
+        if ($suPrev) { $sp = @($suPrev | Sort-Object); $prevMed = " (the week before: $(& $fm $sp[[math]::Floor(($sp.Count - 1) / 2)]) over $($sp.Count))" }
+        $md.Add("- **Start-ups:** $($su.Count), median $(& $fm $sorted[[math]::Floor(($sorted.Count - 1) / 2)].Sec)$prevMed, slowest $(& $fm $slowest.Sec) ($($slowest.T.ToString('ddd MMM d h:mm tt'))$(if ($slowest.Plugins) { "; held up by $($slowest.Plugins)" }))")
+    }
+    $hot = @{}; $errs = @{}; $errCount = 0; $hotSum = 0.0
+    foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs\daily" -Filter 'openclaw-*.json' -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -notmatch '(\d{4}-\d{2}-\d{2})$') { continue }
+        if ([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd', $culture) -lt $from.Date) { continue }
+        $d = Get-Content $f.FullName -Raw | ConvertFrom-Json
+        foreach ($h in @($d.hotSpots)) { if ($h.frame) { $hot[$h.frame] = [double]$hot[$h.frame] + [double]$h.sec } }
+        # Share of ALL profiled stall time (the digest keeps only the top 10 causes).
+        $hotSum += $(if ($d.hotTotalSec) { [double]$d.hotTotalSec } else { [double](@($d.hotSpots) | Measure-Object sec -Sum).Sum })
+        $errCount += [int]$d.errors.count
+        foreach ($e in @($d.errors.top)) { if ($e.msg) { $errs[$e.msg] = [int]$errs[$e.msg] + [int]$e.count } }
+    }
+    if ($hot.Count -and $hotSum -gt 0) {
+        # "[native] in writeConsoleLine@openclaw:dist/subsystem.mjs:3" -> "writeConsoleLine (subsystem.mjs)"
+        $nice = { param($fr) $x = $fr -replace '^\[native\] in ', '' -replace '@:\d+$', '' -creplace '-(?=[A-Za-z0-9_-]{0,7}[A-Z0-9])[A-Za-z0-9_-]{8}\.mjs', '.mjs'; if ($x -match '^(.*?)@(?:openclaw:)?(?:dist/)?([^:]+)') { "$($Matches[1]) ($([IO.Path]::GetFileName($Matches[2])))" } else { $x } }
+        $topHot = @($hot.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { "{0} {1:N0}%" -f (& $nice $_.Key), (100 * $_.Value / $hotSum) })
+        $md.Add("- **Top freeze causes** (OpenClaw's stall profiler): $($topHot -join '; ')")
+    }
+    if ($errCount) {
+        $topErr = $errs.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
+        $msg = "$($topErr.Key)"; if ($msg.Length -gt 90) { $msg = $msg.Substring(0, 90) + '...' }
+        $md.Add("- **OpenClaw errors logged:** $errCount; most common ($($topErr.Value)x): ``$msg``")
     }
 } catch {}
 $md.Add("- **OpenClaw now:** $(if ($installedNow) { $installedNow } else { 'unknown' })")
@@ -3045,12 +3254,12 @@ function Show-SettingsDialog {
     $lnkHelp = & $mk LinkLabel $g3 458 24 95 20 "How to get one"
     $lblHookState = & $mk Label $g3 110 46 440 18 $(if ($alertCfg.Webhook) { "A webhook is saved (encrypted for your Windows account). Paste a new one to replace it." } else { "Not set up. In Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy URL." })
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
-    $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog auto-fixes'),
-                @('struggling', 'Gateway struggling'), @('upgrades', 'Upgrades and new releases'), @('report', 'Weekly report'))
+    $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
+                @('slowstart', 'Slow start-ups'), @('upgrades', 'Upgrades'), @('report', 'Weekly report'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
-        $x = 12 + ($i % 3) * 180; $y = 72 + [math]::Floor($i / 3) * 24
-        $c = & $mk CheckBox $g3 $x $y 175 22 $evDefs[$i][1]
+        $x = 12 + ($i % 4) * 137; $y = 72 + [math]::Floor($i / 4) * 24
+        $c = & $mk CheckBox $g3 $x $y 135 22 $evDefs[$i][1]
         $c.Checked = [bool]$alertCfg.Events[$evDefs[$i][0]]
         $evChecks[$evDefs[$i][0]] = $c
     }

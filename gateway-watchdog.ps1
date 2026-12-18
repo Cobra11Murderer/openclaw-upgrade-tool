@@ -34,6 +34,10 @@ Behavior:
   a gateway that has been struggling for 20+ minutes in a row, and has been running at least
   45 minutes (start-up itself stalls heavily), is restarted -- at most once every 6 hours.
 - Records each run's stall seconds in logs\stall-history.csv (the tool's stall heatmap).
+- Keeps a daily digest of OpenClaw's own log in logs\daily\ (OpenClaw deletes yesterday's log):
+  stalls per hour, the profiler's hottest code, start-ups and errors. New start-ups get a STARTUP
+  line and a row in logs\startup-history.csv; one that took $SlowStartupMin+ minutes also sends a
+  notification naming the plugins that held it up. -SlowStartupMin 0 turns that off.
 - Logs VERSION lines when the installed OpenClaw changes.
 - If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
 
@@ -66,7 +70,10 @@ param(
     # Pre-emptive restart: restart a gateway that has been "struggling" this many minutes in a row
     # (see -StallWarnSec), before it falls over by itself. -1 = use the upgrade tool's Settings
     # (upgrade-tool-watchdog.json; off unless switched on there), 0 = off.
-    [int]$PreemptAfterMin = -1
+    [int]$PreemptAfterMin = -1,
+    # Slow start-up: notify (toast, and Discord if set up) when the gateway took this many minutes
+    # or more from process start to "ready". 0 turns it off.
+    [int]$SlowStartupMin = 15
 )
 
 $ErrorActionPreference = 'Stop'
@@ -351,6 +358,145 @@ function Get-PreemptAfterMin {
     0
 }
 
+# Daily digest of OpenClaw's own log. OpenClaw deletes yesterday's log, which left the 2026-12-17
+# freeze investigation with one day of evidence. Each day gets logs\daily\openclaw-<date>.json:
+# stall time per hour, the profiler's hottest code, every start-up (time to "ready" and the slowest
+# plugins), and error counts. Refreshed about hourly, and right after a new start-up, so at most
+# the last hour of a day can be lost when OpenClaw rotates its log. New start-ups also go to
+# logs\startup-history.csv and get a STARTUP line in the watchdog log.
+$dailyDir = "$logDir\daily"
+$startupHistoryFile = "$logDir\startup-history.csv"
+function Get-LogDigest([string]$Path) {
+    $byHour = New-Object double[] 24
+    $stallCount = 0; $stallSec = 0.0; $longest = 0.0
+    $hot = @{}; $errs = @{}; $errCount = 0; $warnCount = 0; $lines = 0
+    $starts = New-Object System.Collections.ArrayList
+    $plugins = @{}
+    $first = $null; $last = $null
+    foreach ($line in [System.IO.File]::ReadLines($Path)) {
+        $lines++
+        if ($line -notmatch '"date":"([^"]+)"') { continue }
+        try { $t = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal').ToLocalTime() } catch { continue }
+        if (-not $first) { $first = $t }; $last = $t
+        if ($line -match 'main-thread stall: elapsedMs=(\d+)') {
+            $s = [double]$Matches[1] / 1000
+            $stallCount++; $stallSec += $s; $byHour[$t.Hour] += $s
+            if ($s -gt $longest) { $longest = $s }
+            continue
+        }
+        if ($line.Contains('main-thread stall profile:')) {
+            $i = $line.IndexOf('self=[['); $j = $line.IndexOf(' deepest=')
+            if ($i -ge 0) {
+                $seg = if ($j -gt $i) { $line.Substring($i, $j - $i) } else { $line.Substring($i) }
+                # Entries are [frame, samples, ms, caller]; native time is credited to its caller
+                # (that's how writeConsoleLine showed up on 2026-12-17).
+                foreach ($m in [regex]::Matches($seg, '\[\\"([^"\\]+)\\",\d+,([\d.]+)(?:,\\"([^"\\]*)\\")?')) {
+                    $fr = $m.Groups[1].Value
+                    if ($fr -like '`[native`]*' -and $m.Groups[3].Value -and $m.Groups[3].Value -ne $fr) { $fr = '[native] in ' + $m.Groups[3].Value }
+                    # Drop bundle hashes ("executable-path-Dk-IGodt.mjs"); a hash has a capital or a digit.
+                    $fr = $fr -creplace '-(?=[A-Za-z0-9_-]{0,7}[A-Z0-9])[A-Za-z0-9_-]{8}\.mjs', '.mjs'
+                    $hot[$fr] = [double]$hot[$fr] + [double]$m.Groups[2].Value / 1000
+                }
+            }
+            continue
+        }
+        if ($line.Contains('"1":"loading configuration')) { $plugins = @{}; continue }
+        if ($line -match 'plugins\.gateway-load\.plugin\.([\w.-]+) .*?loadAndRegisterMs=([\d.]+)') {
+            $plugins[$Matches[1]] = [double]$Matches[2] / 1000; continue
+        }
+        if ($line -match '"1":"startup phase: ready [\d.]+ms total=([\d.]+)ms') {
+            $top = @($plugins.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5 |
+                ForEach-Object { [ordered]@{ name = $_.Key; sec = [math]::Round($_.Value) } })
+            [void]$starts.Add([ordered]@{ ready = $t.ToString('yyyy-MM-ddTHH:mm:ss'); seconds = [math]::Round([double]$Matches[1] / 1000); plugins = $top })
+            $plugins = @{}
+            continue
+        }
+        if ($line -match '"logLevelName":"(ERROR|FATAL|WARN)"') {
+            if ($Matches[1] -eq 'WARN') { $warnCount++; continue }
+            $errCount++
+            $msg = if ($line -match '^\{"0":"(?:[^"\\]|\\.)*","1":"((?:[^"\\]|\\.)*)"') { $Matches[1] }
+                   elseif ($line -match '^\{"0":"((?:[^"\\]|\\.)*)"') { $Matches[1] } else { '?' }
+            $msg = ($msg -replace '\\"', '"' -replace '\d+', '#')
+            if ($msg.Length -gt 140) { $msg = $msg.Substring(0, 140) }
+            $errs[$msg] = [int]$errs[$msg] + 1
+        }
+    }
+    $hotTotal = ($hot.Values | Measure-Object -Sum).Sum
+    [ordered]@{
+        date        = [regex]::Match([IO.Path]::GetFileName($Path), '\d{4}-\d\d-\d\d').Value
+        generatedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+        logBytes    = (Get-Item $Path).Length
+        lines       = $lines
+        firstAt     = if ($first) { $first.ToString('yyyy-MM-ddTHH:mm:ss') } else { $null }
+        lastAt      = if ($last) { $last.ToString('yyyy-MM-ddTHH:mm:ss') } else { $null }
+        stalls      = [ordered]@{ count = $stallCount; totalSec = [math]::Round($stallSec); longestSec = [math]::Round($longest, 1)
+                                  byHourSec = @($byHour | ForEach-Object { [math]::Round($_) }) }
+        hotTotalSec = [math]::Round([double]$hotTotal, 1)
+        hotSpots    = @($hot.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 |
+                        ForEach-Object { [ordered]@{ frame = $_.Key; sec = [math]::Round($_.Value, 1); pct = if ($hotTotal) { [math]::Round(100 * $_.Value / $hotTotal) } else { 0 } } })
+        starts      = @($starts)
+        errors      = [ordered]@{ count = $errCount; warnCount = $warnCount
+                                  top = @($errs.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 8 |
+                                          ForEach-Object { [ordered]@{ msg = $_.Key; count = $_.Value } }) }
+    }
+}
+
+function Update-LogDigest {
+    $logs = @(Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+    if (-not $logs) { return }
+    New-Item -ItemType Directory -Force -Path $dailyDir | Out-Null
+    $newest = $logs[-1]
+    # A new start-up since the last digest? (Cheap check: the end of the newest log.)
+    $lastReady = if ($state.PSObject.Properties['lastStartupReady']) { "$($state.lastStartupReady)" } else { '' }
+    $firstRun = -not $lastReady   # first run: record past start-ups quietly
+    $newStart = $false
+    foreach ($line in @(Get-Content $newest.FullName -Tail 600 -ErrorAction SilentlyContinue)) {
+        if ($line.Contains('"1":"startup phase: ready ') -and $line -match '"date":"([^"]+)"') {
+            try { $rt = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal').ToLocalTime().ToString('yyyy-MM-ddTHH:mm:ss') } catch { continue }
+            if ($rt -gt $lastReady) { $newStart = $true }
+        }
+    }
+    foreach ($f in $logs) {
+        $out = Join-Path $dailyDir ($f.BaseName + '.json')
+        $have = Get-Item $out -ErrorAction SilentlyContinue
+        $stale = (-not $have) -or ($f.LastWriteTime -gt $have.LastWriteTime -and (
+                    ((Get-Date) - $have.LastWriteTime).TotalMinutes -ge 55 -or $f.FullName -ne $newest.FullName -or $newStart))
+        if (-not $stale) { continue }
+        $d = Get-LogDigest $f.FullName
+        $tmp = "$out.tmp"
+        Set-Content -Path $tmp -Value ($d | ConvertTo-Json -Depth 6) -Encoding UTF8
+        Move-Item -Path $tmp -Destination $out -Force
+        # Start-up history: add start-ups not recorded yet.
+        $known = @{}
+        if (Test-Path $startupHistoryFile) { foreach ($l in [IO.File]::ReadAllLines($startupHistoryFile) | Select-Object -Skip 1) { $known[($l -split ',')[0]] = $true } }
+        else { Set-Content -Path $startupHistoryFile -Value 'ready,seconds,slowestPlugins,slowestPluginSec' -Encoding ASCII }
+        foreach ($s in $d.starts) {
+            if ($known[$s.ready]) { continue }
+            # Plugins load side by side, so several often finish together (duckduckgo, discord and
+            # xai all took ~204 s on 2026-12-17 -- discord's 6,000 files held up the rest). Name
+            # every plugin within 20% of the slowest rather than pick one.
+            $maxSec = if ($s.plugins.Count) { [double]$s.plugins[0].sec } else { 0 }
+            $slowNames = @($s.plugins | Where-Object { $maxSec -gt 0 -and [double]$_.sec -ge 0.8 * $maxSec } | ForEach-Object { $_.name })
+            Add-Content -Path $startupHistoryFile -Value ("{0},{1},{2},{3}" -f $s.ready, $s.seconds, ($slowNames -join '+'), $(if ($maxSec) { $maxSec } else { '' })) -Encoding ASCII
+            if (-not $firstRun -and $s.ready -gt $lastReady) {
+                $slow = if ($slowNames) { " (slowest plugin{0}: {1}, {2} s)" -f $(if ($slowNames.Count -gt 1) { 's' } else { '' }), ($slowNames -join ', '), $maxSec } else { '' }
+                $took = "{0}m {1:00}s" -f [math]::Floor($s.seconds / 60), ($s.seconds % 60)
+                Write-Log ("STARTUP: gateway ready at {0} after {1}{2}." -f ([datetime]$s.ready).ToString('HH:mm'), $took, $slow)
+                # Only for a start-up seen in the last couple of hours (not a backlog from an old log).
+                if ($SlowStartupMin -gt 0 -and $s.seconds -ge $SlowStartupMin * 60 -and ((Get-Date) - [datetime]$s.ready).TotalHours -lt 2) {
+                    $msg = "The gateway took $took to start$(if ($slowNames) { ", held up by the $($slowNames -join ' / ') plugin$(if ($slowNames.Count -gt 1) { 's' }) ($maxSec s)" })."
+                    Send-Toast 'OpenClaw started slowly' $msg
+                    Send-Alert 'slowstart' 'OpenClaw gateway started slowly' $msg
+                }
+            }
+        }
+        foreach ($s in $d.starts) { if ($s.ready -gt $lastReady) { $lastReady = $s.ready } }
+    }
+    Set-StateValue 'lastStartupReady' $lastReady
+    # Keep about half a year of digests.
+    Get-ChildItem $dailyDir -Filter 'openclaw-*.json' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-180) } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 # New state fields are added on the fly, so a watchdog-state.json from an older version still loads.
 function Set-StateValue($name, $value) {
     $state | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
@@ -443,6 +589,7 @@ if ($up) {
             }
         }
     } catch { Write-Log "stall check failed: $($_.Exception.Message)" }
+    try { Update-LogDigest } catch { Write-Log "log digest failed: $($_.Exception.Message)" }
     $state.lastKnownUp = $true
     $state.downSince = $null
     $state.lastRestartAttempt = $null

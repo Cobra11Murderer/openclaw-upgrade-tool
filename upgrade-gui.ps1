@@ -133,7 +133,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.13.0"
+$toolVersion = "1.14.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -290,9 +290,17 @@ $toolTip.SetToolTip($btnStopLockHolder, "Stop the program holding OpenClaw's gat
 
 $lblCurrent = New-Object System.Windows.Forms.Label
 $lblCurrent.Location = New-Object System.Drawing.Point(15, 64)
-$lblCurrent.Size = New-Object System.Drawing.Size(520, 20)
+$lblCurrent.Size = New-Object System.Drawing.Size(365, 20)
 $lblCurrent.Text = "Current version: checking..."
 $form.Controls.Add($lblCurrent)
+
+# Node.js version, and the way in to updating it (Show-NodeUpdate).
+$linkNode = New-Object System.Windows.Forms.LinkLabel
+$linkNode.Location = New-Object System.Drawing.Point(385, 64)
+$linkNode.Size = New-Object System.Drawing.Size(150, 20)
+$linkNode.Text = "Node: checking..."
+$linkNode.LinkColor = [System.Drawing.Color]::DimGray
+$form.Controls.Add($linkNode)
 
 $lblLatest = New-Object System.Windows.Forms.Label
 $lblLatest.Location = New-Object System.Drawing.Point(15, 87)
@@ -3484,6 +3492,7 @@ $form.Add_Shown({
                 "Watchdog is off", "OK", "Warning") | Out-Null
         }
         Start-VersionCheck
+        try { Start-NodeCheck } catch { Log "NODE CHECK START ERROR: $($_.Exception.Message)" }
         try { Start-ToolUpdateCheck 'startup' } catch { Log "TOOL UPDATE CHECK START ERROR: $($_.Exception.Message)" }
         $updatePollTimer.Start()
         $scheduleTimer.Start()
@@ -4058,6 +4067,7 @@ function Disable-ActionButtons {
     $btnClearCache.Enabled = $false
     $btnDiagnose.Enabled = $false
     $btnPluginTimes.Enabled = $false
+    $linkNode.Enabled = $false
     $btnToggleWatchdog.Enabled = $false
 }
 function Enable-ActionButtons {
@@ -4070,6 +4080,7 @@ function Enable-ActionButtons {
     $btnClearCache.Enabled = $true
     $btnDiagnose.Enabled = $true
     $btnPluginTimes.Enabled = $true
+    $linkNode.Enabled = $true
     $btnToggleWatchdog.Enabled = $true
 }
 
@@ -4495,7 +4506,7 @@ if (-not $node) {
 } else {
     $need = Get-PlainVer $engines; $have = Get-PlainVer $nodeVer
     if ($need -and $have -and $have -lt $need) {
-        New-DiagResult 'node' 'FAIL' 'Node.js' "Node $nodeVer is too old: OpenClaw $pkgVer needs $engines." "Install a newer Node.js (LTS) from nodejs.org. OpenClaw's own package says which versions it supports (engines: $engines)."
+        New-DiagResult 'node' 'FAIL' 'Node.js' "Node $nodeVer is too old: OpenClaw $pkgVer needs $engines." "Install a newer Node.js (LTS) from nodejs.org. OpenClaw's own package says which versions it supports (engines: $engines)." 'ui-node' 'Update Node.js...'
     } else {
         New-DiagResult 'node' 'OK' 'Node.js' ("Node $nodeVer" + $(if ($engines) { " (OpenClaw needs $engines)" })) "Found at $($node.Source)."
     }
@@ -4855,6 +4866,7 @@ function Show-DiagnoseDialog {
         switch ($r.Fix) {
             'ui-settings' { Show-SettingsDialog; & $start; return }
             'ui-digests' { Show-DigestViewer; return }
+            'ui-node' { Show-NodeUpdate; return }
             'open-folder' { if (Test-Path $r.FixArg) { Start-Process explorer.exe "`"$($r.FixArg)`"" }; return }
         }
         $ok = [System.Windows.Forms.MessageBox]::Show("$($r.FixText)?`n`n$($r.Finding)", "Diagnose & Fix", "OKCancel", "Question")
@@ -5038,6 +5050,403 @@ function Show-UpstreamReport {
     $btnIssues.Add_Click({ Start-Process 'https://github.com/openclaw/openclaw/issues?q=is%3Aissue+is%3Aopen+windows' })
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
+}
+
+# ---- Node.js update (v1.14.0) ------------------------------------------------------------------
+# OpenClaw runs on Node.js, and nothing else here keeps Node itself current. How it's updated depends
+# on how it was installed:
+#   portable  -- a node folder somewhere (this PC: C:\tools\node-26.12.1, named in gateway.cmd and on
+#                the user PATH). The new version goes in a sibling folder, gateway.cmd and PATH are
+#                pointed at it, and the old folder is kept, so anything still using it keeps working
+#                and going back is just pointing them back.
+#   msi       -- Program Files\nodejs: the official installer, run silently.
+#   nvm/fnm/volta/scoop/choco -- a version manager owns it; the tool shows its command instead.
+# Which version: the newest release in the major you're on (same ABI, so OpenClaw's native modules
+# keep working), plus the newest LTS major if OpenClaw's own "engines" allows it.
+$nodeInfoSrc = @'
+param($Fetch)
+function Get-V([string]$s) { if ($s -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+function Test-Engines([string]$range, [version]$v) {
+    if (-not $range) { return $true }
+    foreach ($alt in ($range -split '\|\|')) {
+        $ok = $true
+        foreach ($c in @($alt.Trim() -split '\s+' | Where-Object { $_ })) {
+            if ($c -notmatch '^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})') { continue }
+            $op = $Matches[1]; $parts = @($Matches[2] -split '\.'); while ($parts.Count -lt 3) { $parts += '0' }
+            $w = [version]($parts -join '.')
+            $r = switch ($op) { '>=' { $v -ge $w } '<=' { $v -le $w } '>' { $v -gt $w } '<' { $v -lt $w } default { $v -eq $w } }
+            if (-not $r) { $ok = $false; break }
+        }
+        if ($ok) { return $true }
+    }
+    $false
+}
+$info = [ordered]@{ Kind = 'none'; Version = $null; NodeExe = $null; NodeDir = $null; GatewayNode = $null; PathNode = $null
+                    Engines = ''; OpenClaw = ''; Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' })
+                    Manager = ''; Candidates = @(); Error = ''; Fetched = $false }
+try {
+    $pkg = Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json
+    $info.Engines = "$($pkg.engines.node)"; $info.OpenClaw = "$($pkg.version)"
+} catch {}
+# The gateway's node is the one that matters; gateway.cmd names it (or relies on PATH).
+$gw = Join-Path $env:USERPROFILE '.openclaw\gateway.cmd'
+if (Test-Path -LiteralPath $gw -PathType Leaf) {
+    $m = [regex]::Match([IO.File]::ReadAllText($gw), '"?([A-Za-z]:\\[^"\r\n]*?\\node\.exe)"?', 'IgnoreCase')
+    if ($m.Success) { $info.GatewayNode = $m.Groups[1].Value }
+}
+$w = @(& where.exe node.exe 2>$null)
+if ($w.Count) { $info.PathNode = "$($w[0])" }
+$info.NodeExe = if ($info.GatewayNode -and (Test-Path -LiteralPath $info.GatewayNode)) { $info.GatewayNode } else { $info.PathNode }
+if ($info.NodeExe) {
+    $info.NodeDir = Split-Path $info.NodeExe
+    try { $info.Version = "$(& $info.NodeExe -v 2>$null)".Trim().TrimStart('v') } catch {}
+    $d = $info.NodeDir
+    $info.Kind = if (($env:NVM_SYMLINK -and $d -ieq $env:NVM_SYMLINK.TrimEnd('\')) -or ($env:NVM_HOME -and $d -like "$($env:NVM_HOME.TrimEnd('\'))*")) { 'nvm' }
+                 elseif ($d -match '(?i)\\fnm(_multishells)?\\') { 'fnm' }
+                 elseif ($d -match '(?i)\\volta\\') { 'volta' }
+                 elseif ($d -match '(?i)\\scoop\\') { 'scoop' }
+                 elseif ($d -match '(?i)\\chocolatey\\') { 'choco' }
+                 elseif ($d -ieq "$env:ProgramFiles\nodejs") { 'msi' }
+                 else { 'portable' }
+}
+if ($Fetch -and $info.Version) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $idx = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -TimeoutSec 20 -UseBasicParsing
+        $info.Fetched = $true
+        $cur = Get-V $info.Version
+        $want = if ($info.Kind -eq 'msi') { "win-$($info.Arch)-msi" } else { "win-$($info.Arch)-zip" }
+        $rel = @($idx | Where-Object { @($_.files) -contains $want } | ForEach-Object { [pscustomobject]@{ V = (Get-V $_.version); Date = "$($_.date)"; Lts = $(if ($_.lts) { "$($_.lts)" } else { '' }) } } | Where-Object { $_.V })
+        $same = $rel | Where-Object { $_.V.Major -eq $cur.Major -and $_.V -gt $cur } | Sort-Object V -Descending | Select-Object -First 1
+        $lts = $rel | Where-Object { $_.Lts -and $_.V.Major -gt $cur.Major -and (Test-Engines $info.Engines $_.V) } | Sort-Object V -Descending | Select-Object -First 1
+        $c = @()
+        if ($same) { $c += [pscustomobject]@{ Version = "$($same.V)"; Date = $same.Date; Lts = $same.Lts; Kind = 'same'; Note = "newest Node $($cur.Major).x" } }
+        if ($lts) { $c += [pscustomobject]@{ Version = "$($lts.V)"; Date = $lts.Date; Lts = $lts.Lts; Kind = 'major'; Note = "newer major (LTS '$($lts.Lts)'), allowed by OpenClaw's requirements" } }
+        $info.Candidates = $c
+        if (-not (Test-Engines $info.Engines $cur)) { $info.Error = "Node $($info.Version) is outside what OpenClaw $($info.OpenClaw) supports ($($info.Engines))." }
+    } catch { $info.Error = "Couldn't reach nodejs.org: $($_.Exception.Message)" }
+}
+$info.Manager = switch ($info.Kind) {
+    'nvm' { 'nvm install {0} ; nvm use {0}' } 'fnm' { 'fnm install {0} ; fnm default {0}' } 'volta' { 'volta install node@{0}' }
+    'scoop' { 'scoop update nodejs' } 'choco' { 'choco upgrade nodejs -y' } default { '' } }
+[pscustomobject]$info
+'@
+
+# The update itself, run like an upgrade (output streams into the main window's log).
+$nodeJobScriptText = "param(`$Version, `$Kind, `$NodeDir, `$Arch, `$TaskName)`r`n" + $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$base = "https://nodejs.org/dist/v$Version"
+$file = if ($Kind -eq 'msi') { "node-v$Version-$Arch.msi" } else { "node-v$Version-win-$Arch.zip" }
+$work = Join-Path $env:TEMP "openclaw-node-v$Version"
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$dl = Join-Path $work $file
+$ready = $false
+if ($Kind -eq 'portable') {
+    $pre = Join-Path (Join-Path (Split-Path $NodeDir) "node-$Version") 'node.exe'
+    if ((Test-Path -LiteralPath $pre) -and "$(& $pre -v 2>&1)".Trim() -eq "v$Version") { $ready = $true }
+}
+
+if ($ready) { Out "Node $Version is already unpacked next to the current one -- no download needed." }
+else {
+Out "Downloading $file from nodejs.org..."
+try {
+    Invoke-WebRequest -Uri "$base/$file" -OutFile $dl -UseBasicParsing -TimeoutSec 600
+    $sums = (Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -UseBasicParsing -TimeoutSec 60).Content
+} catch { Out "FAILED: download: $($_.Exception.Message)"; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
+$expected = ($sums -split "`n" | Where-Object { $_ -match "\s$([regex]::Escape($file))\s*$" } | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
+$actual = (Get-FileHash -LiteralPath $dl -Algorithm SHA256).Hash
+if (-not $expected -or $actual -ne $expected.ToUpper()) {
+    Out "FAILED: the download's SHA-256 doesn't match nodejs.org's published checksum (expected $expected, got $actual)."
+    Out "Nothing was changed."; Out "__RESULT__:FAIL"; return
+}
+Out ("  {0:N1} MB, SHA-256 matches nodejs.org's SHASUMS256.txt." -f ((Get-Item -LiteralPath $dl).Length / 1MB))
+}
+
+$newDir = $NodeDir; $newExe = Join-Path $NodeDir 'node.exe'
+if ($Kind -eq 'portable') {
+    $parent = Split-Path $NodeDir
+    $newDir = Join-Path $parent "node-$Version"
+    $newExe = Join-Path $newDir 'node.exe'
+    if (Test-Path -LiteralPath $newExe) {
+        Out "  $newDir already exists -- using it."
+    } else {
+        Out "Unpacking to $newDir..."
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $tmp = Join-Path $work 'x'
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($dl, $tmp)
+            $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+            Move-Item -LiteralPath $inner.FullName -Destination $newDir
+        } catch { Out "FAILED: unpacking: $($_.Exception.Message)"; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
+    }
+    $got = "$(& $newExe -v 2>&1)".Trim()
+    if ($got -ne "v$Version") { Out "FAILED: the new node.exe reports '$got', not v$Version."; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
+    Out "  $newExe runs: $got"
+}
+
+Out "Pausing the gateway watchdog task so it can't interrupt this run..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+$gwCmd = Join-Path $env:USERPROFILE '.openclaw\gateway.cmd'
+$gwBackup = $null; $pathBackup = $null; $switched = $false
+try {
+    Out "Stopping the gateway (openclaw gateway stop --force)..."
+    $stopR = Invoke-OpenClawCommand "gateway stop --force" 60
+    $stopR.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+    if (-not $stopR.Success) {
+        Out "  (gateway stop --force reported exit $($stopR.ExitCode) -- falling back to Stop-ScheduledTask)"
+        try { Stop-ScheduledTask -TaskName $TaskName } catch {}
+    }
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 2 }
+    Start-Sleep -Seconds 3
+
+    if ($Kind -eq 'msi') {
+        $log = Join-Path $work 'msiexec.log'
+        Out "Running the Node.js installer silently (msiexec /qn)..."
+        $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$dl`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
+        if ($p.ExitCode -eq 3010) { Out "  Installed; Windows wants a restart to finish replacing files that were in use." }
+        elseif ($p.ExitCode -ne 0) { Out "FAILED: msiexec exited $($p.ExitCode) (log: $log). Node wasn't changed; starting the gateway again."; throw 'msi' }
+        $got = "$(& $newExe -v 2>&1)".Trim()
+        Out "  $newExe now reports $got"
+        $switched = $true
+    } else {
+        # gateway.cmd: point the gateway at the new node.exe (backup first).
+        $oldExe = Join-Path $NodeDir 'node.exe'
+        if (Test-Path -LiteralPath $gwCmd -PathType Leaf) {
+            $txt = [IO.File]::ReadAllText($gwCmd)
+            if ($txt.IndexOf($oldExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $gwBackup = "$gwCmd.pre-node-$Version"
+                Copy-Item -LiteralPath $gwCmd -Destination $gwBackup -Force
+                $new = [regex]::Replace($txt, [regex]::Escape($oldExe), $newExe.Replace('$', '$$'), 'IgnoreCase')
+                [IO.File]::WriteAllText($gwCmd, $new, (New-Object System.Text.UTF8Encoding($false)))
+                Out "Pointed gateway.cmd at $newExe (old copy: $(Split-Path $gwBackup -Leaf))."
+            } else {
+                Out "gateway.cmd doesn't name $oldExe -- it finds node on PATH, so the PATH change below covers it."
+            }
+        }
+        # User PATH: swap the old folder for the new one, keeping %VARIABLES% unexpanded.
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $raw = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        # Not $kind: PowerShell names ignore case, and $Kind (portable/msi) decides the roll-back below.
+        $pathValueKind = try { $key.GetValueKind('Path') } catch { 'ExpandString' }
+        $parts = @($raw -split ';')
+        $hit = $false
+        $newParts = foreach ($p in $parts) {
+            if ($p -and ([Environment]::ExpandEnvironmentVariables($p).TrimEnd('\') -ieq $NodeDir.TrimEnd('\'))) { $hit = $true; $newDir } else { $p }
+        }
+        if ($hit) {
+            $pathBackup = @{ Raw = $raw; Kind = $pathValueKind }
+            $key.SetValue('Path', ($newParts -join ';'), $pathValueKind)
+            # Tell Windows (and new programs) PATH changed: setting a user variable broadcasts it.
+            [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', '1', 'User'); [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', $null, 'User')
+            Out "Your user PATH now has $newDir instead of $NodeDir (programs started from now on use it)."
+        } else {
+            Out "Your user PATH doesn't list $NodeDir, so it was left alone."
+        }
+        $key.Close()
+        $env:PATH = (@($env:PATH -split ';' | ForEach-Object { if ($_.TrimEnd('\') -ieq $NodeDir.TrimEnd('\')) { $newDir } else { $_ } }) -join ';')
+        $switched = $true
+    }
+
+    Out "Starting the gateway ('$TaskName' task)..."
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+    Out "Waiting for the gateway to listen on port 18789 (start-ups can take 10-20 minutes)..."
+    Wait-GatewayPort 300 2700 $false
+    if (-not $script:GatewayUp) { throw 'gateway' }
+    Out "Gateway is up on Node $Version."
+    $v = Invoke-OpenClawCommand '--version' 60
+    Out "  openclaw --version: $(($v.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1))"
+    if ($Kind -eq 'portable') { Out "The old Node folder ($NodeDir) is kept, so anything still using it keeps working. Delete it once you're happy." }
+    Out "__RESULT__:OK"
+} catch {
+    $why = "$($_.Exception.Message)"
+    if ($why -ne 'msi' -and $why -ne 'gateway') { Out "FAILED: $why" }
+    if ($why -eq 'gateway') { Out "The gateway didn't come back up on Node $Version." }
+    if ($switched -and $Kind -eq 'portable') {
+        Out "Putting the old Node back..."
+        try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+        if ($gwBackup) { Copy-Item -LiteralPath $gwBackup -Destination $gwCmd -Force; Out "  gateway.cmd restored." }
+        if ($pathBackup) {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+            $key.SetValue('Path', $pathBackup.Raw, $pathBackup.Kind); $key.Close()
+            [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', '1', 'User'); [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', $null, 'User')
+            Out "  User PATH restored."
+        }
+    } elseif ($switched -and $Kind -eq 'msi') {
+        Out "The installer can't be undone from here: reinstall your previous Node version from nodejs.org if OpenClaw won't run."
+    }
+    Out "Starting the gateway again..."
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+    Out "__RESULT__:FAIL"
+} finally {
+    if ($weDisabledWatchdog) { Out "Re-enabling the gateway watchdog task..."; Resume-GatewayWatchdog }
+}
+'@
+
+$script:nodeInfo = $null
+$script:nodeRun = $null
+$nodeTimer = New-Object System.Windows.Forms.Timer
+$nodeTimer.Interval = 500
+$nodeTimer.Add_Tick({
+  try {
+    if (-not $script:nodeRun -or -not $script:nodeRun.Async.IsCompleted) { return }
+    $nodeTimer.Stop()
+    $run = $script:nodeRun; $script:nodeRun = $null
+    try { $run.PS.EndInvoke($run.Async) | Out-Null } catch {}
+    $i = @($run.Output) | Where-Object { $_ -isnot [string] } | Select-Object -Last 1
+    $run.PS.Dispose()
+    if ($i) { $script:nodeInfo = $i; Update-NodeLink }
+  } catch { Log "NODE CHECK ERROR: $($_.Exception.Message)" }
+})
+function Start-NodeCheck {
+    if ($script:nodeRun) { return }
+    $script:nodeRun = Start-BackgroundScript -ScriptText $nodeInfoSrc -ArgumentList @($true)
+    $nodeTimer.Start()
+}
+function Update-NodeLink {
+    $i = $script:nodeInfo
+    if (-not $i -or -not $i.Version) { $linkNode.Text = "Node: not found"; $linkNode.LinkColor = [System.Drawing.Color]::DarkRed; return }
+    $c = @($i.Candidates)
+    if ($i.Error -and $i.Error -like 'Node * is outside*') { $linkNode.Text = "Node $($i.Version): too old"; $linkNode.LinkColor = [System.Drawing.Color]::DarkRed }
+    elseif ($c.Count) { $linkNode.Text = "Node $($c[0].Version) available"; $linkNode.LinkColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0) }
+    else { $linkNode.Text = "Node v$($i.Version)"; $linkNode.LinkColor = [System.Drawing.Color]::DimGray }
+    $toolTip.SetToolTip($linkNode, "Node.js $($i.Version) at $($i.NodeDir)$(if ($c.Count) { " -- $($c[0].Version) is out" }). Click to update Node.")
+}
+
+function Show-NodeUpdate {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Update Node.js"
+    $dlg.Size = New-Object System.Drawing.Size(600, 430)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblNow = New-Object System.Windows.Forms.Label
+    $lblNow.Location = New-Object System.Drawing.Point(15, 12)
+    $lblNow.Size = New-Object System.Drawing.Size(555, 64)
+    $lblNow.Text = "Checking Node.js and nodejs.org..."
+    $dlg.Controls.Add($lblNow)
+
+    $grp = New-Object System.Windows.Forms.GroupBox
+    $grp.Location = New-Object System.Drawing.Point(15, 80)
+    $grp.Size = New-Object System.Drawing.Size(555, 82)
+    $grp.Text = "Update to"
+    $dlg.Controls.Add($grp)
+    $rb1 = New-Object System.Windows.Forms.RadioButton
+    $rb1.Location = New-Object System.Drawing.Point(12, 22); $rb1.Size = New-Object System.Drawing.Size(530, 22); $rb1.Visible = $false
+    $rb2 = New-Object System.Windows.Forms.RadioButton
+    $rb2.Location = New-Object System.Drawing.Point(12, 48); $rb2.Size = New-Object System.Drawing.Size(530, 22); $rb2.Visible = $false
+    $grp.Controls.Add($rb1); $grp.Controls.Add($rb2)
+
+    $lblHow = New-Object System.Windows.Forms.Label
+    $lblHow.Location = New-Object System.Drawing.Point(15, 170)
+    $lblHow.Size = New-Object System.Drawing.Size(555, 170)
+    $lblHow.ForeColor = [System.Drawing.Color]::DimGray
+    $dlg.Controls.Add($lblHow)
+
+    $btnGo = New-Object System.Windows.Forms.Button
+    $btnGo.Location = New-Object System.Drawing.Point(15, 348)
+    $btnGo.Size = New-Object System.Drawing.Size(250, 30)
+    $btnGo.Text = "Update Node"
+    $btnGo.Enabled = $false
+    $dlg.Controls.Add($btnGo)
+    Set-FlatButtonStyle $btnGo -Primary $true
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Location = New-Object System.Drawing.Point(475, 348)
+    $btnClose.Size = New-Object System.Drawing.Size(95, 30)
+    $btnClose.Text = "Close"
+    $btnClose.DialogResult = "Cancel"
+    $dlg.Controls.Add($btnClose)
+    $dlg.CancelButton = $btnClose
+    Set-FlatButtonStyle $btnClose
+
+    $st = @{ Run = $null; Info = $null }
+    $kindText = @{ portable = 'a portable copy (a plain folder)'; msi = "installed with the nodejs.org installer"; nvm = 'managed by nvm-windows'; fnm = 'managed by fnm'
+                   volta = 'managed by Volta'; scoop = 'installed with Scoop'; choco = 'installed with Chocolatey' }
+    $show = {
+        $i = $st.Info
+        if (-not $i -or -not $i.Version) { $lblNow.Text = "Node.js wasn't found (not in gateway.cmd, not on PATH). Install the LTS version from nodejs.org."; return }
+        $lblNow.Text = "Installed: Node $($i.Version) at $($i.NodeDir), $($kindText[$i.Kind]).`r`n" +
+                       $(if ($i.Engines) { "OpenClaw $($i.OpenClaw) supports Node $($i.Engines)." } else { '' }) +
+                       $(if ($i.Error) { "`r`n$($i.Error)" } else { '' })
+        $c = @($i.Candidates)
+        $rbs = @($rb1, $rb2)
+        for ($k = 0; $k -lt 2; $k++) {
+            if ($k -lt $c.Count) { $rbs[$k].Text = "Node $($c[$k].Version) -- $($c[$k].Note), released $($c[$k].Date)"; $rbs[$k].Tag = $c[$k]; $rbs[$k].Visible = $true }
+            else { $rbs[$k].Visible = $false }
+        }
+        if ($c.Count) { $rb1.Checked = $true } else { $grp.Text = "Up to date"; $rb1.Text = $(if ($i.Fetched) { "Node $($i.Version) is the newest $(([version]$i.Version).Major).x release." } else { "Couldn't check nodejs.org." }); $rb1.Visible = $true; $rb1.Enabled = $false }
+        if ($i.Manager) {
+            $cmd = $(if ($c.Count) { $i.Manager -f $c[0].Version } else { $i.Manager -f $i.Version })
+            $lblHow.Text = "Node here is $($kindText[$i.Kind]), so update it with that tool rather than from here:`r`n`r`n    $cmd`r`n`r`nThen restart the gateway (Restart Gateway on the main window)."
+            $btnGo.Enabled = $false
+        } elseif ($i.Kind -eq 'msi') {
+            $lblHow.Text = "What happens: downloads the official installer from nodejs.org and checks its SHA-256, pauses the watchdog, stops the gateway gracefully, runs the installer silently, then starts the gateway and waits for it. OpenClaw is offline until the gateway is back. An installer update can't be undone from here (reinstall the old version from nodejs.org if needed). Other Node programs that are running may need a Windows restart to pick it up."
+            $btnGo.Enabled = [bool]$c.Count
+        } else {
+            $lblHow.Text = "What happens: downloads Node from nodejs.org and checks its SHA-256, unpacks it next to the current folder (as node-<version>), pauses the watchdog and stops the gateway gracefully, points gateway.cmd and your user PATH at the new folder, then starts the gateway and waits for it (start-ups can take 10-20 minutes; OpenClaw is offline meanwhile). If the gateway doesn't come back, gateway.cmd and PATH are put back. The old folder is kept, so other programs still using it keep working."
+            $btnGo.Enabled = [bool]$c.Count
+        }
+    }.GetNewClosure()
+
+    $dlgTimer = New-Object System.Windows.Forms.Timer
+    $dlgTimer.Interval = 250
+    $dlgTimer.Add_Tick({
+      try {
+        $run = $st.Run
+        if (-not $run -or -not $run.Async.IsCompleted) { return }
+        $dlgTimer.Stop()
+        try { $run.PS.EndInvoke($run.Async) | Out-Null } catch {}
+        $st.Info = @($run.Output) | Where-Object { $_ -isnot [string] } | Select-Object -Last 1
+        $run.PS.Dispose(); $st.Run = $null
+        if ($st.Info) { $script:nodeInfo = $st.Info; Update-NodeLink }
+        & $show
+      } catch { Log "NODE DIALOG ERROR: $($_.Exception.Message)"; $dlgTimer.Stop() }
+    }.GetNewClosure())
+
+    $btnGo.Add_Click({
+      try {
+        $sel = @($rb1, $rb2) | Where-Object { $_.Visible -and $_.Checked -and $_.Tag } | Select-Object -First 1
+        if (-not $sel) { return }
+        $c = $sel.Tag; $i = $st.Info
+        $major = if ($c.Kind -eq 'major') { "`n`nThis is a new major version of Node. OpenClaw's requirements allow it, but if a plugin's native module doesn't load, the gateway won't come back and the old Node is put back automatically." } else { '' }
+        $ok = [System.Windows.Forms.MessageBox]::Show($dlg, "Update Node $($i.Version) to $($c.Version)?`n`nThe gateway is stopped for this and OpenClaw is offline until it has started again.$major", "Update Node.js", "OKCancel", "Question")
+        if ($ok -ne 'OK') { return }
+        $dlg.Tag = $c.Version
+        $dlg.Close()
+      } catch { Log "NODE UPDATE CLICK ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $dlg.Add_Shown({
+      try {
+        $st.Run = Start-BackgroundScript -ScriptText $nodeInfoSrc -ArgumentList @($true)
+        $dlgTimer.Start()
+      } catch { Log "NODE DIALOG START ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
+
+    [void]$dlg.ShowDialog($form)
+    $ver = "$($dlg.Tag)"; $info = $st.Info
+    $dlg.Dispose()
+    if ($ver -and $info) { Start-NodeJob $ver $info }
+}
+
+function Start-NodeJob([string]$Version, $Info) {
+    Disable-ActionButtons
+    $txtLog.Clear()
+    Set-Busy $true
+    $lblStatus.Text = "Updating Node.js to $Version..."
+    $lblStatus.ForeColor = $colorText
+    $script:jobKind = "node"
+    Write-RunMarker "==== Node.js update started: $($Info.Version) -> $Version ($($Info.Kind), $($Info.NodeDir)) ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $nodeJobScriptText -ArgumentList @($Version, $Info.Kind, $Info.NodeDir, $Info.Arch, $TaskName)
+    $script:timer.Start()
 }
 
 # ---- Upgrade Results (v1.13.0) -----------------------------------------------------------------
@@ -5559,6 +5968,7 @@ function Show-PluginTimes {
 
 $btnDiagnose.Add_Click({ try { Show-DiagnoseDialog } catch { Log "DIAGNOSE ERROR: $($_.Exception.Message)" } })
 $btnReport.Add_Click({ try { Show-UpstreamReport } catch { Log "REPORT ERROR: $($_.Exception.Message)" } })
+$linkNode.Add_LinkClicked({ try { if ($linkNode.Enabled) { Show-NodeUpdate } } catch { Log "NODE UPDATE ERROR: $($_.Exception.Message)" } })
 $btnPluginTimes.Add_Click({ try { Show-PluginTimes } catch { Log "PLUGIN TIMES ERROR: $($_.Exception.Message)" } })
 
 $btnUpgrade.Add_Click({
@@ -5870,6 +6280,7 @@ $timer.Add_Tick({
         "rollback" { "Rollback" }
         "cache"   { "Clear Cache" }
         "plugintest" { "Plugin test" }
+        "node"    { "Node.js update" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -5911,7 +6322,7 @@ $timer.Add_Tick({
         Set-Busy $false
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*" -or $lblStatus.Text -like "Updating Node.js*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }
@@ -5925,6 +6336,7 @@ $timer.Add_Tick({
             Complete-OpenClawJob
         }
         Show-JobFinishedNotice $verb $lblStatus.Text ($lblStatus.ForeColor -eq [System.Drawing.Color]::Green)
+        if ($script:jobKind -eq "node") { try { $script:nodeInfo = $null; Start-NodeCheck } catch {} }
         if ($script:jobKind -eq "plugintest") { try { Complete-PluginJob } catch { Log "PLUGIN TEST RESULT ERROR: $($_.Exception.Message)" } }
     }
   } catch {

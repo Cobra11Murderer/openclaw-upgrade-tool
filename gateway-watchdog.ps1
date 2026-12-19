@@ -73,7 +73,17 @@ param(
     [int]$PreemptAfterMin = -1,
     # Slow start-up: notify (toast, and Discord if set up) when the gateway took this many minutes
     # or more from process start to "ready". 0 turns it off.
-    [int]$SlowStartupMin = 15
+    [int]$SlowStartupMin = 15,
+    # While the gateway is down: turn its scheduled task back on if it's been turned off, and
+    # remove a gateway lock left behind by a process that's gone. Once per outage. $false = off.
+    [bool]$AutoFix = $true,
+    # Upgrade results: this many days after an OpenClaw version change, compare the week before
+    # with the days since (start-up time, frozen time, outages, errors) and notify. 0 turns it off.
+    [int]$ImpactAfterDays = 3,
+    # Just print the before/after comparison for every known upgrade as JSON and exit (used by the
+    # upgrade tool's Uptime window). -RunsLog adds the upgrade tool's own run log as a source.
+    [switch]$ImpactOnly,
+    [string]$RunsLog = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -130,6 +140,58 @@ function Get-LockHolder {
     [pscustomobject]$h
 }
 function Get-LockHolderText { (Get-LockHolder).Text }
+
+# Why the gateway isn't answering, in plain words, from what can be seen without OpenClaw's help:
+# the gateway task, the port, the state lock and the disk. Code is what the auto-fixes go by.
+function Get-DownCause($h) {
+    $c = { param($code, $text, $hint) [pscustomobject]@{ Code = $code; Text = $text; Hint = $hint } }
+    $disk = ''
+    try {
+        $d = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction Stop
+        if ($d.Free -lt 1GB) { $disk = " The disk is nearly full ({0:N1} GB free)." -f ($d.Free / 1GB) }
+    } catch {}
+    $task = $null
+    try { $task = Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop } catch {
+        return & $c 'no-task' "the '$GatewayTaskName' scheduled task is missing.$disk" "Run 'openclaw gateway install' to put it back."
+    }
+    if ($task.State -eq 'Disabled') {
+        return & $c 'task-disabled' "the gateway's scheduled task is turned off.$disk" "Turn it on in Task Scheduler, or use Diagnose & Fix."
+    }
+    try {
+        $l = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)[0]
+        if ($l) {
+            $p = Get-Process -Id $l.OwningProcess -ErrorAction SilentlyContinue
+            if ($p -and $p.ProcessName -ne 'node') {
+                return & $c 'port-taken' "port $Port is taken by $($p.ProcessName) (PID $($p.Id)), so the gateway can't listen there.$disk" "Close that program, or move it to another port."
+            }
+            return & $c 'frozen' "the gateway is listening on port $Port but not answering -- busy or frozen.$disk" "The watchdog restarts a gateway that stays like this for $StuckAfterMin min."
+        }
+    } catch {}
+    switch ($h.State) {
+        'stale' { return & $c 'stale-lock' "a gateway lock left behind by a process that's gone (PID $($h.Pid)).$disk" "The watchdog removes it." }
+        'blocker' {
+            $pn = try { (Get-Process -Id $h.Pid -ErrorAction Stop).ProcessName } catch { 'a process' }
+            $who = if ($h.Kind) { "the OpenClaw command 'openclaw $($h.Kind)' (PID $($h.Pid))" } else { "$pn (PID $($h.Pid))" }
+            $from = if ($h.Launcher -and $h.Launcher -notlike "*(PID $($h.Pid))") { ", started by $($h.Launcher)" } else { '' }
+            return & $c 'blocked' "$who is holding the gateway's lock$from.$disk" "The watchdog stops it after $UnblockAfterMin min."
+        }
+        'gateway' {
+            $age = if ($h.Started) { " for {0:N0} min" -f ((Get-Date) - $h.Started).TotalMinutes } else { '' }
+            $phase = if ($h.Phase) { " (phase: $($h.Phase))" } else { '' }
+            return & $c 'starting' "the gateway process (PID $($h.Pid)) has been starting$age$phase and isn't answering yet.$disk" "Start-ups here can take 10-20 minutes."
+        }
+        'unreadable' { return & $c 'lock-unreadable' "the gateway's lock file can't be read ($($h.Text)).$disk" '' }
+    }
+    $last = ''
+    try {
+        $i = $task | Get-ScheduledTaskInfo
+        if ($i.LastRunTime -and $i.LastRunTime.Year -gt 2000) { $last = " Its task last ran at {0:HH:mm} (result 0x{1:X})." -f $i.LastRunTime, $i.LastTaskResult }
+    } catch {}
+    if ($task.State -eq 'Running') {
+        return & $c 'launching' "the gateway task is running, but no gateway process has started yet.$last$disk" ''
+    }
+    & $c 'not-running' "no gateway process is running.$last$disk" "The watchdog starts it at $restartAfterMin min."
+}
 
 function Test-GatewayPortOpen {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -215,6 +277,173 @@ function New-GatewaySnapshot([string]$Why, [bool]$Always) {
 
 if ($SnapshotOnly) {
     try { New-Item -ItemType Directory -Force -Path $logDir | Out-Null; $null = New-GatewaySnapshot $Reason ([bool]$Force) } catch {}
+    exit 0
+}
+
+# ---- Upgrade results: the week before an OpenClaw version change vs the days since -------------
+# Version changes come from this script's VERSION lines and the upgrade tool's run log
+# ("Installed: OpenClaw x"), whichever saw it first. The numbers come from files the watchdog
+# already keeps: outages (RECOVERED lines), stall-history.csv, startup-history.csv and the daily
+# digests. Windows stop at the previous/next version change, so two upgrades a day apart don't mix.
+$impactCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+function Get-RunsLogPaths {
+    @("$env:USERPROFILE\.openclaw\scripts\upgrade-gui-runs.log", "$env:LOCALAPPDATA\OpenClawUpgradeTool\upgrade-gui-runs.log", $RunsLog) |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
+}
+function Get-UpgradeEvents {
+    $ev = New-Object System.Collections.ArrayList
+    foreach ($f in @(Get-ChildItem $logDir -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue)) {
+        foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
+            if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] VERSION: OpenClaw (\S+) -> (\S+)') {
+                [void]$ev.Add([pscustomobject]@{ At = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $impactCulture); From = $Matches[2]; To = $Matches[3] })
+            }
+        }
+    }
+    foreach ($rl in @(Get-RunsLogPaths)) {
+        foreach ($line in [IO.File]::ReadAllLines($rl)) {
+            if ($line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  Installed: OpenClaw (\d[\w.-]*)') {
+                [void]$ev.Add([pscustomobject]@{ At = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $impactCulture); From = ''; To = $Matches[2] })
+            }
+        }
+    }
+    $out = New-Object System.Collections.ArrayList
+    $prevTo = ''
+    foreach ($e in @($ev | Sort-Object At)) {
+        if ($e.To -eq $prevTo) { continue }   # seen by both sources, or reinstalled
+        if (-not $e.From) { $e.From = $prevTo }
+        [void]$out.Add($e)
+        $prevTo = $e.To
+    }
+    , $out
+}
+function Get-ImpactData {
+    $d = @{ Outages = New-Object System.Collections.ArrayList; Stalls = New-Object System.Collections.ArrayList
+            Starts = New-Object System.Collections.ArrayList; Days = New-Object System.Collections.ArrayList }
+    foreach ($f in @(Get-ChildItem $logDir -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue)) {
+        foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
+            if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] RECOVERED: .*down since (.+?)\)\.?$') {
+                try {
+                    $end = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $impactCulture)
+                    $start = [datetime]::Parse($Matches[2], $impactCulture)
+                    [void]$d.Outages.Add([pscustomobject]@{ Start = $start; End = $end })
+                } catch {}
+            }
+        }
+    }
+    $sh = "$logDir\stall-history.csv"
+    if (Test-Path -LiteralPath $sh -PathType Leaf) {
+        foreach ($line in @([IO.File]::ReadAllLines($sh) | Select-Object -Skip 1)) {
+            $p = $line -split ','
+            try { [void]$d.Stalls.Add([pscustomobject]@{ T = [datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm', $impactCulture); Sec = [double]$p[1] }) } catch {}
+        }
+    }
+    $su = "$logDir\startup-history.csv"
+    if (Test-Path -LiteralPath $su -PathType Leaf) {
+        foreach ($line in @([IO.File]::ReadAllLines($su) | Select-Object -Skip 1)) {
+            $p = $line -split ','
+            try { [void]$d.Starts.Add([pscustomobject]@{ T = [datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm:ss', $impactCulture); Sec = [double]$p[1] }) } catch {}
+        }
+    }
+    if (Test-Path -LiteralPath "$logDir\daily" -PathType Container) {
+        foreach ($f in @(Get-ChildItem "$logDir\daily" -Filter 'openclaw-*.json' -ErrorAction SilentlyContinue)) {
+            try {
+                $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+                $hrs = if ($j.firstAt -and $j.lastAt) { ([datetime]$j.lastAt - [datetime]$j.firstAt).TotalHours } else { 0 }
+                [void]$d.Days.Add([pscustomobject]@{ Date = [datetime]::ParseExact($j.date, 'yyyy-MM-dd', $impactCulture); Errors = [double]$j.errors.count; Hours = $hrs })
+            } catch {}
+        }
+    }
+    $d
+}
+function Get-ImpactWindow($d, [datetime]$A, [datetime]$B) {
+    $hours = ($B - $A).TotalHours
+    $n = 0; $down = 0.0
+    foreach ($o in $d.Outages) {
+        $s = if ($o.Start -gt $A) { $o.Start } else { $A }
+        $e = if ($o.End -lt $B) { $o.End } else { $B }
+        if ($e -gt $s) { $n++; $down += ($e - $s).TotalMinutes }
+    }
+    $ss = 0.0; $sn = 0
+    foreach ($s in $d.Stalls) { if ($s.T -gt $A -and $s.T -le $B) { $ss += $s.Sec; $sn++ } }
+    $st = @($d.Starts | Where-Object { $_.T -ge $A -and $_.T -lt $B } | ForEach-Object { $_.Sec } | Sort-Object)
+    $med = $null
+    if ($st.Count) { $med = if ($st.Count % 2) { $st[[math]::Floor($st.Count / 2)] } else { ($st[$st.Count / 2 - 1] + $st[$st.Count / 2]) / 2 } }
+    # Errors: whole days only (the day of the change has both versions in it).
+    $eSum = 0.0; $eHrs = 0.0; $eDays = 0
+    foreach ($day in $d.Days) { if ($day.Date -gt $A.Date -and $day.Date -lt $B.Date -and $day.Hours -gt 0) { $eSum += $day.Errors; $eHrs += $day.Hours; $eDays++ } }
+    [pscustomobject]@{
+        From = $A.ToString('yyyy-MM-ddTHH:mm:ss'); To = $B.ToString('yyyy-MM-ddTHH:mm:ss'); Days = [math]::Round($hours / 24, 1)
+        Outages = $n; DownMin = [math]::Round($down)
+        OutagesPerDay = if ($hours -ge 12) { [math]::Round($n / ($hours / 24), 2) } else { $null }
+        UptimePct = if ($hours -ge 12) { [math]::Round([math]::Max(0.0, 100 * (1 - $down / ($hours * 60))), 2) } else { $null }
+        FrozenPerHour = if ($sn -ge 24) { [math]::Round($ss / ($sn * 5 / 60)) } else { $null }   # 2+ hours of samples
+        StallHours = [math]::Round($sn * 5 / 60, 1)
+        Startups = $st.Count; StartupMedianSec = $med
+        ErrorsPerDay = if ($eHrs -ge 12) { [math]::Round($eSum / $eHrs * 24) } else { $null }
+        ErrorDays = $eDays
+    }
+}
+function Format-ImpactSec($s) { if ($null -eq $s) { 'n/a' } else { "{0}m {1:00}s" -f [math]::Floor($s / 60), ([math]::Round($s) % 60) } }
+# One line per measure: before -> after, and whether that's better. A change under 15% (or under
+# the measure's own noise floor) counts as about the same.
+function Compare-ImpactWindows($b, $a) {
+    $rows = New-Object System.Collections.ArrayList
+    $defs = @(
+        @{ Name = 'Start-up time'; Key = 'StartupMedianSec'; Min = 30; Fmt = { param($v) Format-ImpactSec $v }; Lower = $true; Good = 'faster'; Bad = 'slower' }
+        @{ Name = 'Frozen time'; Key = 'FrozenPerHour'; Min = 10; Fmt = { param($v) "$v s/h" }; Lower = $true; Good = 'less'; Bad = 'more' }
+        @{ Name = 'Outages'; Key = 'OutagesPerDay'; Min = 0.3; Fmt = { param($v) "{0:N1}/day" -f $v }; Lower = $true; Good = 'fewer'; Bad = 'more' }
+        @{ Name = 'Uptime'; Key = 'UptimePct'; Min = 0.5; Fmt = { param($v) "{0:N1}%" -f $v }; Lower = $false; Good = 'higher'; Bad = 'lower' }
+        @{ Name = 'Errors'; Key = 'ErrorsPerDay'; Min = 20; Fmt = { param($v) "{0:N0}/day" -f $v }; Lower = $true; Good = 'fewer'; Bad = 'more' }
+    )
+    foreach ($m in $defs) {
+        $bv = $b.($m.Key); $av = $a.($m.Key)
+        if ($null -eq $bv -or $null -eq $av) {
+            [void]$rows.Add([pscustomobject]@{ Name = $m.Name; Before = $(if ($null -eq $bv) { 'n/a' } else { & $m.Fmt $bv })
+                                               After = $(if ($null -eq $av) { 'n/a' } else { & $m.Fmt $av }); Change = 'not enough data'; Score = 0 })
+            continue
+        }
+        $diff = [double]$av - [double]$bv
+        $base = [math]::Max([math]::Abs([double]$bv), 0.0001)
+        $score = 0
+        if ([math]::Abs($diff) -ge $m.Min -and ([math]::Abs($diff) / $base -ge 0.15 -or $m.Key -eq 'UptimePct')) {
+            $score = if (($diff -lt 0) -eq $m.Lower) { 1 } else { -1 }
+        }
+        $change = if ($score -gt 0) { $m.Good } elseif ($score -lt 0) { $m.Bad } else { 'about the same' }
+        [void]$rows.Add([pscustomobject]@{ Name = $m.Name; Before = (& $m.Fmt $bv); After = (& $m.Fmt $av); Change = $change; Score = $score })
+    }
+    $rated = @($rows | Where-Object { $_.Change -ne 'not enough data' })
+    $good = @($rated | Where-Object { $_.Score -gt 0 }).Count; $bad = @($rated | Where-Object { $_.Score -lt 0 }).Count
+    $verdict = if (-not $rated.Count) { 'not enough data yet' } elseif ($good -and -not $bad) { 'better' } elseif ($bad -and -not $good) { 'worse' } elseif ($good -and $bad) { 'mixed' } else { 'about the same' }
+    [pscustomobject]@{ Verdict = $verdict; Rows = @($rows) }
+}
+function Get-UpgradeImpact([switch]$LastOnly) {
+    $ev = Get-UpgradeEvents
+    if (-not $ev.Count) { return @() }
+    $d = Get-ImpactData
+    $now = Get-Date
+    $first = if ($LastOnly) { $ev.Count - 1 } else { 0 }
+    for ($i = $first; $i -lt $ev.Count; $i++) {
+        $e = $ev[$i]
+        $bA = $e.At.AddDays(-7)
+        if ($i -gt 0 -and $ev[$i - 1].At -gt $bA) { $bA = $ev[$i - 1].At }
+        $aB = $e.At.AddDays(7)
+        if ($i -lt $ev.Count - 1 -and $ev[$i + 1].At -lt $aB) { $aB = $ev[$i + 1].At }
+        if ($now -lt $aB) { $aB = $now }
+        $before = Get-ImpactWindow $d $bA $e.At
+        $after = Get-ImpactWindow $d $e.At $aB
+        $cmp = Compare-ImpactWindows $before $after
+        $changed = @($cmp.Rows | Where-Object { $_.Score -ne 0 } | ForEach-Object { "$($_.Name.ToLower()) $($_.Before) -> $($_.After) ($($_.Change))" })
+        $summary = "OpenClaw $($e.To)$(if ($e.From) { " vs $($e.From)" }) after {0:N1} days: {1}." -f $after.Days, $cmp.Verdict
+        if ($changed) { $summary += ' ' + (($changed -join '; ').Substring(0, 1).ToUpper()) + (($changed -join '; ').Substring(1)) + '.' }
+        [pscustomobject]@{
+            Version = $e.To; From = $e.From; At = $e.At.ToString('yyyy-MM-ddTHH:mm:ss')
+            Verdict = $cmp.Verdict; Summary = $summary; Rows = $cmp.Rows; Before = $before; After = $after
+        }
+    }
+}
+
+if ($ImpactOnly) {
+    try { ConvertTo-Json -InputObject @(Get-UpgradeImpact) -Depth 5 -Compress } catch { Write-Output ("ERROR: " + $_.Exception.Message) }
     exit 0
 }
 
@@ -407,7 +636,10 @@ function Get-LogDigest([string]$Path) {
         if ($line -match '"1":"startup phase: ready [\d.]+ms total=([\d.]+)ms') {
             $top = @($plugins.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5 |
                 ForEach-Object { [ordered]@{ name = $_.Key; sec = [math]::Round($_.Value) } })
-            [void]$starts.Add([ordered]@{ ready = $t.ToString('yyyy-MM-ddTHH:mm:ss'); seconds = [math]::Round([double]$Matches[1] / 1000); plugins = $top })
+            # Every plugin's load time too (the Plugin Start-up Costs window), not just the top 5.
+            $all = [ordered]@{}
+            foreach ($kv in @($plugins.GetEnumerator() | Sort-Object Value -Descending)) { $all[$kv.Key] = [math]::Round($kv.Value, 1) }
+            [void]$starts.Add([ordered]@{ ready = $t.ToString('yyyy-MM-ddTHH:mm:ss'); seconds = [math]::Round([double]$Matches[1] / 1000); plugins = $top; allPlugins = $all })
             $plugins = @{}
             continue
         }
@@ -534,7 +766,8 @@ if ($up) {
         # Only outages long enough to have sent a down alert get a "back up" message.
         if ($state.lastAlertSent) {
             $mins = try { ($now - [datetime]$state.downSince).TotalMinutes } catch { 0 }
-            Send-Alert 'recovered' 'OpenClaw gateway is back up' ("Responding again after about {0:N0} min down." -f $mins)
+            $why = if ($state.PSObject.Properties['downCause'] -and $state.downCause) { " It went down because $($state.downCause)" } else { '' }
+            Send-Alert 'recovered' 'OpenClaw gateway is back up' (("Responding again after about {0:N0} min down." -f $mins) + $why)
         }
     }
 
@@ -594,6 +827,8 @@ if ($up) {
     $state.downSince = $null
     $state.lastRestartAttempt = $null
     $state.lastAlertSent = $null
+    foreach ($k in 'downCause', 'downCauseCode', 'autoFixed') { Set-StateValue $k $null }
+    Set-StateValue 'staleLockPid' 0
 
     # Pre-emptive restart (opt-in): a gateway that has been struggling for $preempt minutes in a row
     # has usually gone on to hang or die (2026-12-16 11:14), and then it's down for 15+ minutes
@@ -638,6 +873,38 @@ if ($up) {
         } catch { Write-Log "pre-emptive restart failed: $($_.Exception.Message)" }
     }
 
+    # Upgrade results: $ImpactAfterDays days after an OpenClaw version change, say whether things got
+    # better or worse. Checked every 6 hours; only for a change made up to 2 days before that, so
+    # turning this on (or a first run) doesn't announce old upgrades.
+    if ($ImpactAfterDays -gt 0) {
+        $lastImp = $null
+        if ($state.PSObject.Properties['lastImpactCheck'] -and $state.lastImpactCheck) { try { $lastImp = [datetime]$state.lastImpactCheck } catch {} }
+        if (-not $lastImp -or ($now - $lastImp).TotalHours -ge 6) {
+            Set-StateValue 'lastImpactCheck' $now.ToString('o')
+            try {
+                $evs = Get-UpgradeEvents
+                if ($evs.Count) {
+                    $e = $evs[$evs.Count - 1]
+                    $age = ($now - $e.At).TotalDays
+                    $key = "$($e.To)@$($e.At.ToString('s'))"
+                    $doneKey = if ($state.PSObject.Properties['impactNotified']) { "$($state.impactNotified)" } else { '' }
+                    if ($age -ge $ImpactAfterDays -and $age -lt $ImpactAfterDays + 2 -and $doneKey -ne $key) {
+                        $r = @(Get-UpgradeImpact -LastOnly)[-1]
+                        Set-StateValue 'impactNotified' $key
+                        Write-Log "IMPACT: $($r.Summary)"
+                        if ($r.Verdict -ne 'not enough data yet') {
+                            $title = "OpenClaw $($r.Version): $($r.Verdict)"
+                            $short = ($r.Summary -replace '^OpenClaw \S+( vs \S+)? after [\d.,]+ days: [^.]+\.\s*', '')
+                            if (-not $short) { $short = "No real change in start-up time, freezes, outages or errors." }
+                            Send-Toast "$title after $([math]::Floor($age)) days" $short
+                            Send-Alert 'impact' "$title after $([math]::Floor($age)) days" $r.Summary
+                        }
+                    }
+                }
+            } catch { Write-Log "upgrade results check failed: $($_.Exception.Message)" }
+        }
+    }
+
     # New OpenClaw release check, at most every 12 hours, only while the gateway is healthy.
     $lastCheck = $null
     if ($state.PSObject.Properties['lastVersionCheck'] -and $state.lastVersionCheck) { try { $lastCheck = [datetime]$state.lastVersionCheck } catch {} }
@@ -669,8 +936,20 @@ if ($up) {
     $downSince = [datetime]$state.downSince
     $downMin = ($now - $downSince).TotalMinutes
 
-    $holder = try { Get-LockHolderText } catch { "unknown: $($_.Exception.Message)" }
+    $lh = $null
+    $holder = try { $lh = Get-LockHolder; $lh.Text } catch { "unknown: $($_.Exception.Message)" }
+    if (-not $lh) { $lh = [pscustomobject]@{ State = 'unknown'; Pid = 0 } }
     Write-Log ("DOWN: gateway unreachable at {0}, down for {1:N1} min. Lock: {2}" -f $gatewayUrl, $downMin, $holder)
+    # Why it's down, in plain words: logged when it changes, and put in the alerts.
+    $cause = $null
+    try { $cause = Get-DownCause $lh } catch { Write-Log "cause check failed: $($_.Exception.Message)" }
+    if ($firstFailure) { foreach ($k in 'downCause', 'downCauseCode', 'autoFixed') { Set-StateValue $k $null } }
+    if ($cause) {
+        $prevCode = if ($state.PSObject.Properties['downCauseCode']) { "$($state.downCauseCode)" } else { '' }
+        if ($cause.Code -ne $prevCode) { Write-Log "CAUSE ($($cause.Code)): $($cause.Text)" }
+        Set-StateValue 'downCauseCode' $cause.Code
+        if (-not ($state.PSObject.Properties['downCause'] -and $state.downCause)) { Set-StateValue 'downCause' $cause.Text }
+    }
     if ($firstFailure) {
         try {
             $snap = New-GatewaySnapshot 'first failed probe of this outage (watchdog)' $false
@@ -680,8 +959,13 @@ if ($up) {
 
     if ($downMin -ge $alertAfterMin -and -not $state.lastAlertSent) {
         Write-Log "Sending down-alert toast."
-        Send-Toast 'OpenClaw gateway DOWN' ("Unreachable for {0:N0}+ min. Watchdog will attempt an automatic restart shortly." -f $downMin)
-        Send-Alert 'down' 'OpenClaw gateway is DOWN' ("Unreachable for {0:N0}+ min. The watchdog restarts it at {1} min. Lock: {2}" -f $downMin, $restartAfterMin, $holder)
+        if ($cause) {
+            Send-Toast 'OpenClaw gateway DOWN' ("Down {0:N0}+ min: {1}" -f $downMin, $cause.Text)
+            Send-Alert 'down' 'OpenClaw gateway is DOWN' ("Unreachable for {0:N0}+ min. Cause: {1}{2}" -f $downMin, $cause.Text, $(if ($cause.Hint) { " $($cause.Hint)" } else { " The watchdog restarts it at $restartAfterMin min." }))
+        } else {
+            Send-Toast 'OpenClaw gateway DOWN' ("Unreachable for {0:N0}+ min. Watchdog will attempt an automatic restart shortly." -f $downMin)
+            Send-Alert 'down' 'OpenClaw gateway is DOWN' ("Unreachable for {0:N0}+ min. The watchdog restarts it at {1} min. Lock: {2}" -f $downMin, $restartAfterMin, $holder)
+        }
         $state.lastAlertSent = $now.ToString('o')
     }
 
@@ -690,6 +974,41 @@ if ($up) {
         $sinceLastRestart = ($now - [datetime]$state.lastRestartAttempt).TotalMinutes
         if ($sinceLastRestart -lt $restartCooldownMin) { $canRestart = $false }
     }
+
+    # Safe automatic fixes, once per outage, once the gateway has been down long enough to restart:
+    # - the gateway's task was turned off (doctor --fix has left it that way), so nothing can start it;
+    # - a lock left by a process that's gone, seen with the same PID on two checks in a row.
+    if ($AutoFix -and $cause -and $downMin -ge $restartAfterMin) {
+        $done = if ($state.PSObject.Properties['autoFixed'] -and $state.autoFixed) { "$($state.autoFixed)" } else { '' }
+        if ($cause.Code -eq 'task-disabled' -and $done -notmatch 'task') {
+            Set-StateValue 'autoFixed' "$done task"
+            try {
+                Enable-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop | Out-Null
+                Write-Log "AUTOFIX: turned the '$GatewayTaskName' task back on -- it was off, so nothing could start the gateway."
+                Send-Toast 'OpenClaw gateway task turned back on' "It was turned off, so nothing could start the gateway. Starting it now."
+                Send-Alert 'autofix' 'OpenClaw gateway task turned back on' "The gateway's scheduled task was turned off, so nothing could start the gateway. The watchdog turned it back on and is starting it."
+                $canRestart = $true
+            } catch {
+                Write-Log "AUTOFIX FAILED: couldn't turn the '$GatewayTaskName' task back on: $($_.Exception.Message)"
+                Send-Toast 'OpenClaw gateway task is off' "The watchdog couldn't turn it back on. Open OpenClaw Upgrade > Diagnose & Fix."
+                Send-Alert 'autofix' 'OpenClaw gateway task is off' "The gateway's scheduled task is turned off and the watchdog couldn't turn it back on ($($_.Exception.Message)). Open OpenClaw Upgrade > Diagnose & Fix, or turn it on in Task Scheduler as an administrator."
+            }
+        } elseif ($cause.Code -eq 'stale-lock' -and $done -notmatch 'lock' -and $lh.Pid -and
+                  $state.PSObject.Properties['staleLockPid'] -and [int]$state.staleLockPid -eq [int]$lh.Pid) {
+            Set-StateValue 'autoFixed' "$done lock"
+            try {
+                $again = Get-LockHolder
+                if ($again.State -eq 'stale' -and [int]$again.Pid -eq [int]$lh.Pid) {
+                    $snap = New-GatewaySnapshot "before removing a stale gateway lock (PID $($lh.Pid))" $true
+                    Remove-Item -LiteralPath $lockPath -Force -ErrorAction Stop
+                    Write-Log ("AUTOFIX: removed a stale gateway lock (PID {0} is gone). Snapshot: {1}" -f $lh.Pid, $snap)
+                    Send-Alert 'autofix' 'OpenClaw gateway lock cleared' "A gateway lock was left behind by a process that's gone (PID $($lh.Pid)). The watchdog removed it and is starting the gateway."
+                    $canRestart = $true
+                }
+            } catch { Write-Log "AUTOFIX FAILED: couldn't remove the stale gateway lock: $($_.Exception.Message)" }
+        }
+    }
+    Set-StateValue 'staleLockPid' $(if ($cause -and $cause.Code -eq 'stale-lock') { [int]$lh.Pid } else { 0 })
 
     # Auto-unblock (real incidents 2026-12-11, twice): with the gateway down, OpenClaw commands
     # run OpenClaw themselves and take its state lock, and every restart then waits behind them.

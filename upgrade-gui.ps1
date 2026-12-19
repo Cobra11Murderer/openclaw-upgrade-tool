@@ -133,7 +133,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.12.0"
+$toolVersion = "1.13.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -392,7 +392,8 @@ $form.Controls.Add($btnClearCache)
 $toolTip.SetToolTip($btnClearCache, "npm cache clean --force, plus known-safe OpenClaw leftover files. Never touches live config, sessions, or credentials.")
 
 # Fourth row: troubleshooting. Diagnose & Fix checks for every known trap and offers safe fixes;
-# Upstream Report writes a bug report for OpenClaw with personal details taken out.
+# Upstream Report writes a bug report for OpenClaw with personal details taken out; Plugin Times
+# shows each plugin's start-up cost and can test a start-up without one.
 $btnDiagnose = New-Object System.Windows.Forms.Button
 $btnDiagnose.Location = New-Object System.Drawing.Point(15, 246)
 $btnDiagnose.Size = New-Object System.Drawing.Size(160, 28)
@@ -405,6 +406,13 @@ $btnReport.Location = New-Object System.Drawing.Point(185, 246)
 $btnReport.Size = New-Object System.Drawing.Size(160, 28)
 $btnReport.Text = "Upstream R&eport..."
 $form.Controls.Add($btnReport)
+$btnPluginTimes = New-Object System.Windows.Forms.Button
+$btnPluginTimes.Location = New-Object System.Drawing.Point(355, 246)
+$btnPluginTimes.Size = New-Object System.Drawing.Size(160, 28)
+$btnPluginTimes.Text = "Plugin Ti&mes..."
+$form.Controls.Add($btnPluginTimes)
+$toolTip.SetToolTip($btnPluginTimes, "How long each plugin takes to load at gateway start-up, and a one-click test: turn a plugin off, restart, and measure the start-up without it.")
+
 $toolTip.SetToolTip($btnReport, "Write a bug report for OpenClaw's developers: versions, uptime, freezes and their causes, start-up times, top errors. Personal details and anything token-like are taken out; nothing is sent.")
 
 # Flat styling + hover color for every button on the main window, applied from one place --
@@ -413,7 +421,7 @@ $toolTip.SetToolTip($btnReport, "Write a bug report for OpenClaw's developers: v
 # "loud" buttons.
 foreach ($b in @($btnRefreshGateway, $btnToggleWatchdog, $btnClearBackups, $btnUpdatePlugins,
                  $btnRunDoctor, $btnViewLog, $btnViewCrashes, $btnRestartGateway, $btnRollback,
-                 $btnOpenPortal, $btnClearCache, $btnStopLockHolder, $btnDiagnose, $btnReport)) {
+                 $btnOpenPortal, $btnClearCache, $btnStopLockHolder, $btnDiagnose, $btnReport, $btnPluginTimes)) {
     Set-FlatButtonStyle $b
 }
 Set-FlatButtonStyle $btnUpgrade -Primary $true
@@ -559,7 +567,7 @@ function Show-TourStepDialog([System.Windows.Forms.Control]$target, [string]$tit
     $dlg.StartPosition = "Manual"
     $dlg.BackColor = [System.Drawing.Color]::White
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-    try { if (Test-Path "$PSScriptRoot\app.ico") { $dlg.Icon = New-Object System.Drawing.Icon("$PSScriptRoot\app.ico") } } catch {}
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     # Positioned entirely outside the main window -- never overlapping it. Two earlier attempts
     # (beside it with a left/right fallback, then always-below-or-above) each still overlapped
@@ -700,6 +708,7 @@ function Write-RunMarker([string]$text) {
 function Show-LiveLogViewer {
     $logForm = New-Object System.Windows.Forms.Form
     $logForm.Text = "OpenClaw Watchdog Log (live)"
+    if ($form.Icon) { $logForm.Icon = $form.Icon }
     $logForm.Size = New-Object System.Drawing.Size(760, 520)
     $logForm.StartPosition = "CenterScreen"
     $logForm.Font = New-Object System.Drawing.Font("Segoe UI", 9)
@@ -799,6 +808,7 @@ $btnViewLog.Add_Click({
 function Show-CrashViewer {
     $crashForm = New-Object System.Windows.Forms.Form
     $crashForm.Text = "OpenClaw Recent Crashes and Outages"
+    if ($form.Icon) { $crashForm.Icon = $form.Icon }
     $crashForm.Size = New-Object System.Drawing.Size(820, 520)
     $crashForm.StartPosition = "CenterScreen"
     $crashForm.Font = New-Object System.Drawing.Font("Segoe UI", 9)
@@ -1023,7 +1033,7 @@ function Get-OutageHistory {
             if ($msg -match '^DOWN: .*down for ([\d,.]+) min') {
                 if (-not $open) {
                     $mins = [double]($Matches[1] -replace ',', '')
-                    $open = [PSCustomObject]@{ Start = $t.AddMinutes(-$mins); End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0; Preempt = $false }
+                    $open = [PSCustomObject]@{ Start = $t.AddMinutes(-$mins); End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0; Preempt = $false; FirstCause = $null; AutoFix = $null }
                     if ($preemptAt -and ($t - $preemptAt).TotalMinutes -le 15) { $open.Preempt = $true }
                     $preemptAt = $null
                 }
@@ -1033,6 +1043,11 @@ function Get-OutageHistory {
                 if ($open) { $open.Restarts++ }
             } elseif ($msg -match '^STUCK: stopped ') {
                 if ($open) { $open.Stuck = $true }
+            } elseif ($msg -match '^CAUSE \([\w-]+\): (.+)$') {
+                # The watchdog's plain-words reason (v1.13.0+). First sentence only, e.g. "no gateway process is running".
+                if ($open -and -not $open.FirstCause) { $open.FirstCause = ($Matches[1] -split '\.(\s|$)')[0] }
+            } elseif ($msg -match '^AUTOFIX: (turned|removed) ') {
+                if ($open) { $open.AutoFix = $(if ($Matches[1] -eq 'turned') { 'turned the gateway task back on' } else { 'removed a stale gateway lock' }) }
             } elseif ($msg -match '^PREEMPT: stopped ') {
                 $preemptAt = $t
             } elseif ($msg -match '^UNBLOCK: stopped .*?\((openclaw [\w-]+)') {
@@ -1040,7 +1055,7 @@ function Get-OutageHistory {
             } elseif ($msg -match '^RECOVERED: .*down since (.+?)\)\.?$') {
                 $since = $null
                 try { $since = [datetime]::Parse($Matches[1], $culture) } catch {}
-                if (-not $open) { $open = [PSCustomObject]@{ Start = $since; End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0; Preempt = $false } }
+                if (-not $open) { $open = [PSCustomObject]@{ Start = $since; End = $null; Restarts = 0; Lock = $null; Unblocked = $null; Stuck = $false; Unobserved = 0.0; Probes = 0; Preempt = $false; FirstCause = $null; AutoFix = $null } }
                 if ($since -and $since -lt $open.Start) { $open.Start = $since }
                 if (-not $open.Start) { $open.Start = $t }
                 $open.End = $t
@@ -1069,7 +1084,9 @@ function Get-OutageHistory {
                    elseif ($o.Preempt) { "early restart -- the gateway was struggling" }
                    elseif ($o.Stuck) { "gateway stuck starting -- restarted by the watchdog" }
                    elseif ($crash) { "crash: $($crash.Reason)" }
-                   elseif ($o.Restarts) { "restarted by the watchdog" }
+                   elseif ($o.AutoFix) { "auto-fixed: the watchdog $($o.AutoFix)" }
+                   elseif ($o.Restarts) { "restarted by the watchdog$(if ($o.FirstCause) { " -- $($o.FirstCause)" })" }
+                   elseif ($o.FirstCause) { "came back on its own -- $($o.FirstCause)" }
                    else { "came back on its own" })
         $o | Add-Member -NotePropertyName Cause -NotePropertyValue $cause
         $o | Add-Member -NotePropertyName Snapshot -NotePropertyValue $(if ($snap) { $snap.FullName } else { $null })
@@ -1366,7 +1383,7 @@ function Show-UptimeHistory {
         $item.Tag = $o.Snapshot
         if (-not $o.End) { $item.ForeColor = [System.Drawing.Color]::DarkRed }
         elseif ($o.Cause -like 'early restart*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 30, 90, 160) }
-        elseif ($o.Cause -like 'blocked*' -or $o.Cause -like 'auto-unblocked*' -or $o.Cause -like 'crash*' -or $o.Cause -like 'gateway stuck*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
+        elseif ($o.Cause -like 'blocked*' -or $o.Cause -like 'auto-unblocked*' -or $o.Cause -like 'crash*' -or $o.Cause -like 'gateway stuck*' -or $o.Cause -like 'auto-fixed*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
         [void]$list.Items.Add($item)
     }
     $list.Add_DoubleClick({
@@ -1379,10 +1396,10 @@ function Show-UptimeHistory {
 
     $lblNote = New-Object System.Windows.Forms.Label
     $lblNote.Location = New-Object System.Drawing.Point(15, 656)
-    $lblNote.Size = New-Object System.Drawing.Size(570, 32)
+    $lblNote.Size = New-Object System.Drawing.Size(450, 44)
     $lblNote.Anchor = "Bottom, Left, Right"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
-    $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }), so times are +-5 min. Upgrades and other jobs pause the watchdog and aren't counted. Time with no checks at all (PC asleep or off) isn't counted as downtime."
+    $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }) (times +-5 min). Upgrades pause the watchdog and aren't counted, nor is time the PC was asleep or off."
     $dlg.Controls.Add($lblNote)
 
     $btnLog = New-Object System.Windows.Forms.Button
@@ -1402,6 +1419,15 @@ function Show-UptimeHistory {
     Set-FlatButtonStyle $btnDig
     $btnDig.Add_Click({ try { Show-DigestViewer } catch { Log "DIGEST VIEWER ERROR: $($_.Exception.Message)" } })
     $dlg.Controls.Add($btnDig)
+
+    $btnImpact = New-Object System.Windows.Forms.Button
+    $btnImpact.Location = New-Object System.Drawing.Point(473, 658)
+    $btnImpact.Size = New-Object System.Drawing.Size(115, 28)
+    $btnImpact.Anchor = "Bottom, Right"
+    $btnImpact.Text = "Upgrade Results"
+    Set-FlatButtonStyle $btnImpact
+    $btnImpact.Add_Click({ try { Show-UpgradeImpact } catch { Log "UPGRADE RESULTS ERROR: $($_.Exception.Message)" } })
+    $dlg.Controls.Add($btnImpact)
 
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
@@ -2686,7 +2712,7 @@ $alertConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-alerts.jso
 function Get-AlertConfig {
     $c = $null
     try { if (Test-Path $alertConfigFile) { $c = Get-Content $alertConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json } } catch {}
-    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; report = $true }
+    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true }
     if ($c -and $c.events) { foreach ($k in @($events.Keys)) { if ($c.events.PSObject.Properties[$k]) { $events[$k] = [bool]$c.events.$k } } }
     [pscustomobject]@{ Webhook = $(if ($c -and $c.webhook) { "$($c.webhook)" } else { '' }); Events = $events }
 }
@@ -3271,7 +3297,7 @@ function Show-SettingsDialog {
     $lblHookState = & $mk Label $g3 110 46 440 18 $(if ($alertCfg.Webhook) { "A webhook is saved (encrypted for your Windows account). Paste a new one to replace it." } else { "Not set up. In Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy URL." })
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
     $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
-                @('slowstart', 'Slow start-ups'), @('upgrades', 'Upgrades'), @('report', 'Weekly report'))
+                @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
         $x = 12 + ($i % 4) * 137; $y = 72 + [math]::Floor($i / 4) * 24
@@ -3468,7 +3494,8 @@ $form.Add_Shown({
         $btnRollback.Enabled = $true
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
-    $btnDiagnose.Enabled = $true
+        $btnDiagnose.Enabled = $true
+        $btnPluginTimes.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
         if (-not $script:tourShownBefore -and $form.Visible) {
             try { Show-Tour } catch { Log "AUTO-TOUR ERROR: $($_.Exception.Message)" }
@@ -3486,7 +3513,8 @@ $form.Add_Shown({
         $btnRollback.Enabled = $true
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
-    $btnDiagnose.Enabled = $true
+        $btnDiagnose.Enabled = $true
+        $btnPluginTimes.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
     }
 })
@@ -4029,6 +4057,7 @@ function Disable-ActionButtons {
     $btnOpenPortal.Enabled = $false
     $btnClearCache.Enabled = $false
     $btnDiagnose.Enabled = $false
+    $btnPluginTimes.Enabled = $false
     $btnToggleWatchdog.Enabled = $false
 }
 function Enable-ActionButtons {
@@ -4040,6 +4069,7 @@ function Enable-ActionButtons {
     $btnOpenPortal.Enabled = $true
     $btnClearCache.Enabled = $true
     $btnDiagnose.Enabled = $true
+    $btnPluginTimes.Enabled = $true
     $btnToggleWatchdog.Enabled = $true
 }
 
@@ -5010,8 +5040,526 @@ function Show-UpstreamReport {
     $dlg.Dispose()
 }
 
+# ---- Upgrade Results (v1.13.0) -----------------------------------------------------------------
+# Each OpenClaw version change: the week before it vs the days since. Worked out by the watchdog
+# (gateway-watchdog.ps1 -ImpactOnly) so the numbers match its notification 3 days after a change.
+$impactSrc = @'
+param($Wd, $RunsLog)
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Wd`" -ImpactOnly -RunsLog `"$RunsLog`""
+$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+$p = [System.Diagnostics.Process]::Start($psi)
+$o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch {}; [pscustomobject]@{ Json = ''; Err = 'timed out after 2 minutes' }; return }
+[pscustomobject]@{ Json = $o.GetAwaiter().GetResult(); Err = $e.GetAwaiter().GetResult() }
+'@
+
+function Show-UpgradeImpact {
+    $wd = Join-Path $env:USERPROFILE '.openclaw\gateway-watchdog.ps1'
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Upgrade Results"
+    $dlg.Size = New-Object System.Drawing.Size(820, 640)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(660, 500)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblTop = New-Object System.Windows.Forms.Label
+    $lblTop.Location = New-Object System.Drawing.Point(15, 12)
+    $lblTop.Size = New-Object System.Drawing.Size(775, 36)
+    $lblTop.Anchor = "Top, Left, Right"
+    $lblTop.Text = "Working it out from the watchdog's logs..."
+    $dlg.Controls.Add($lblTop)
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point(15, 52)
+    $lv.Size = New-Object System.Drawing.Size(775, 210)
+    $lv.Anchor = "Top, Left, Right"
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
+    [void]$lv.Columns.Add("Changed", 125)
+    [void]$lv.Columns.Add("Version", 190)
+    [void]$lv.Columns.Add("Days since", 75)
+    [void]$lv.Columns.Add("Result", 360)
+    $dlg.Controls.Add($lv)
+
+    $lblRange = New-Object System.Windows.Forms.Label
+    $lblRange.Location = New-Object System.Drawing.Point(15, 268)
+    $lblRange.Size = New-Object System.Drawing.Size(775, 36)
+    $lblRange.Anchor = "Top, Left, Right"
+    $lblRange.ForeColor = [System.Drawing.Color]::DimGray
+    $dlg.Controls.Add($lblRange)
+
+    $grid = New-Object System.Windows.Forms.ListView
+    $grid.Location = New-Object System.Drawing.Point(15, 306)
+    $grid.Size = New-Object System.Drawing.Size(775, 196)
+    $grid.Anchor = "Top, Bottom, Left, Right"
+    $grid.View = "Details"; $grid.FullRowSelect = $true; $grid.GridLines = $true
+    [void]$grid.Columns.Add("Measure", 140)
+    [void]$grid.Columns.Add("Before", 150)
+    [void]$grid.Columns.Add("Since the change", 150)
+    [void]$grid.Columns.Add("", 300)
+    $dlg.Controls.Add($grid)
+
+    $lblNote = New-Object System.Windows.Forms.Label
+    $lblNote.Location = New-Object System.Drawing.Point(15, 510)
+    $lblNote.Size = New-Object System.Drawing.Size(670, 80)
+    $lblNote.Anchor = "Left, Right, Bottom"
+    $lblNote.ForeColor = [System.Drawing.Color]::DimGray
+    $lblNote.Text = "Start-up time is the median start-up. Frozen time is how many seconds per hour the gateway's main thread was stalled. Errors come from OpenClaw's own log, whole days only. A change under 15% counts as about the same, and under 2 days after a change is too early to tell. Start-up, frozen-time and error numbers only exist from upgrade tool v1.10-v1.11 on. The watchdog also sends this as a notification 3 days after each change."
+    $dlg.Controls.Add($lblNote)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Location = New-Object System.Drawing.Point(695, 560)
+    $btnClose.Size = New-Object System.Drawing.Size(95, 30)
+    $btnClose.Anchor = "Right, Bottom"
+    $btnClose.Text = "Close"
+    $btnClose.DialogResult = "Cancel"
+    $dlg.Controls.Add($btnClose)
+    $dlg.CancelButton = $btnClose
+    Set-FlatButtonStyle $btnClose
+
+    $green = [System.Drawing.Color]::DarkGreen; $red = [System.Drawing.Color]::DarkRed
+    $amber = [System.Drawing.Color]::FromArgb(255, 200, 100, 0); $gray = [System.Drawing.Color]::Gray
+    $fmtT = { param($s) try { ([datetime]$s).ToString('MMM d h:mm tt') } catch { "$s" } }
+
+    $lv.Add_SelectedIndexChanged({
+      try {
+        $grid.Items.Clear(); $lblRange.Text = ''
+        if ($lv.SelectedItems.Count -eq 0) { return }
+        $r = $lv.SelectedItems[0].Tag
+        $b = $r.Before; $a = $r.After
+        $lblRange.Text = ("Before: {0} to {1} ({2} days, {3} start-up(s)).  Since: {4} to {5} ({6} days, {7} start-up(s))." -f
+            (& $fmtT $b.From), (& $fmtT $b.To), $b.Days, $b.Startups, (& $fmtT $a.From), (& $fmtT $a.To), $a.Days, $a.Startups)
+        foreach ($row in $r.Rows) {
+            $it = New-Object System.Windows.Forms.ListViewItem("$($row.Name)")
+            [void]$it.SubItems.Add("$($row.Before)")
+            [void]$it.SubItems.Add("$($row.After)")
+            [void]$it.SubItems.Add("$($row.Change)")
+            $it.ForeColor = $(if ($row.Score -gt 0) { $green } elseif ($row.Score -lt 0) { $red } elseif ($row.Change -eq 'not enough data') { $gray } else { $colorText })
+            [void]$grid.Items.Add($it)
+        }
+      } catch { Log "IMPACT SELECT ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $st = @{ Run = $null }
+    $dlgTimer = New-Object System.Windows.Forms.Timer
+    $dlgTimer.Interval = 250
+    $dlgTimer.Add_Tick({
+      try {
+        $run = $st.Run
+        if (-not $run -or -not $run.Async.IsCompleted) { return }
+        $dlgTimer.Stop()
+        try { $run.PS.EndInvoke($run.Async) | Out-Null } catch { Log "IMPACT ERROR: $($_.Exception.Message)" }
+        $res = @($run.Output) | Where-Object { $_ -isnot [string] } | Select-Object -Last 1
+        $run.PS.Dispose(); $st.Run = $null
+        $json = if ($res) { "$($res.Json)".Trim() } else { '' }
+        if (-not $json.StartsWith('[')) {
+            $lblTop.Text = "Couldn't work it out: $(if ($json) { $json } elseif ($res -and $res.Err) { "$($res.Err)".Trim() } else { 'no output from the watchdog script' })"
+            $lblTop.ForeColor = $red
+            Log "IMPACT ERROR: json='$json' err='$(if ($res) { $res.Err })'"
+            return
+        }
+        $arr = ConvertFrom-Json $json
+        $n = 0
+        foreach ($r in $arr) {
+            $n++
+            $early = [double]$r.After.Days -lt 2
+            $it = New-Object System.Windows.Forms.ListViewItem((& $fmtT $r.At))
+            [void]$it.SubItems.Add($(if ($r.From) { "$($r.From) -> $($r.Version)" } else { "$($r.Version)" }))
+            [void]$it.SubItems.Add(("{0:N1}" -f [double]$r.After.Days))
+            $changed = @($r.Rows | Where-Object { $_.Score -ne 0 } | ForEach-Object { "$($_.Name.ToLower()) $($_.Change)" })
+            [void]$it.SubItems.Add("$($r.Verdict)$(if ($early) { ' (too early to tell)' })$(if ($changed) { ': ' + ($changed -join ', ') })")
+            $it.ForeColor = $(if ($early) { $gray } elseif ($r.Verdict -eq 'better') { $green } elseif ($r.Verdict -eq 'worse') { $red } elseif ($r.Verdict -eq 'mixed') { $amber } else { $colorText })
+            $it.Tag = $r
+            [void]$lv.Items.Insert(0, $it)   # newest first
+        }
+        if ($n) {
+            $lblTop.Text = "Each OpenClaw version change ($n found), comparing the week before it with the days since (up to a week, or until the next change). Select one for the numbers."
+            $lv.Items[0].Selected = $true
+        } else {
+            $lblTop.Text = "No OpenClaw version changes found yet. The watchdog notes each one (and so does this tool's upgrade log); results show up here after the next upgrade."
+        }
+      } catch { Log "IMPACT TIMER ERROR: $($_.Exception.Message)"; $dlgTimer.Stop(); $lblTop.Text = "Error: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $dlg.Add_Shown({
+      try {
+        if (-not (Test-Path -LiteralPath $wd -PathType Leaf) -or -not (Select-String -LiteralPath $wd -Pattern 'ImpactOnly' -SimpleMatch -Quiet)) {
+            $lblTop.Text = "The watchdog script at $wd is missing or older than v1.13.0. Reinstall the watchdog (Settings, or the installer) to see upgrade results."
+            $lblTop.ForeColor = $red
+            return
+        }
+        $st.Run = Start-BackgroundScript -ScriptText $impactSrc -ArgumentList @($wd, $runLogFile)
+        $dlgTimer.Start()
+      } catch { Log "IMPACT START ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
+
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# ---- Plugin Times (v1.13.0) --------------------------------------------------------------------
+# How long each plugin takes to load at gateway start-up (from the watchdog's daily digests), and a
+# test that turns one plugin off, restarts the gateway and times the start-up without it.
+# Plugins load side by side, so the plugins that finish together with the slowest one are often
+# just waiting behind it (2026-12-17: duckduckgo, discord and xai all "took" ~204 s, held up by
+# discord's 6,000 files) -- the per-plugin numbers point at suspects, the test proves it.
+$pluginTestFile = Join-Path $env:USERPROFILE '.openclaw\plugin-test.json'
+
+function Get-PluginTimes([int]$LastStarts = 10) {
+    $dir = Join-Path $env:USERPROFILE '.openclaw\logs\daily'
+    $starts = New-Object System.Collections.ArrayList
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'openclaw-*.json' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 30)) {
+            try { $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+            foreach ($s in @($j.starts)) { if ($s -and $s.ready) { [void]$starts.Add($s) } }
+        }
+    }
+    $recent = @($starts | Sort-Object { [string]$_.ready } -Descending | Select-Object -First $LastStarts)
+    $per = @{}; $full = 0
+    foreach ($s in $recent) {
+        $map = @{}
+        if ($s.PSObject.Properties['allPlugins'] -and $s.allPlugins) {
+            $full++
+            foreach ($p in $s.allPlugins.PSObject.Properties) { $map[$p.Name] = [double]$p.Value }
+        } else {
+            foreach ($p in @($s.plugins)) { if ($p -and $p.name) { $map["$($p.name)"] = [double]$p.sec } }
+        }
+        foreach ($k in $map.Keys) {
+            if (-not $per.ContainsKey($k)) { $per[$k] = New-Object System.Collections.ArrayList }
+            [void]$per[$k].Add($map[$k])
+        }
+    }
+    $rows = @(foreach ($k in $per.Keys) {
+        $v = @($per[$k] | Sort-Object)
+        $med = if ($v.Count % 2) { $v[[math]::Floor($v.Count / 2)] } else { ($v[$v.Count / 2 - 1] + $v[$v.Count / 2]) / 2 }
+        [pscustomobject]@{ Id = $k; Median = [double]$med; Max = [double]$v[-1]; Seen = $v.Count }
+    })
+    $secs = @($recent | Select-Object -First 5 | ForEach-Object { [double]$_.seconds } | Sort-Object)
+    $typ = $null
+    if ($secs.Count) { $typ = if ($secs.Count % 2) { $secs[[math]::Floor($secs.Count / 2)] } else { ($secs[$secs.Count / 2 - 1] + $secs[$secs.Count / 2]) / 2 } }
+    [pscustomobject]@{ Starts = $recent; Rows = @($rows | Sort-Object Median -Descending); FullData = $full; TypicalSec = $typ; TypicalN = $secs.Count }
+}
+
+function Format-StartSec($s) { if ($null -eq $s -or "$s" -eq '') { '-' } elseif ([double]$s -lt 60) { "{0:N1} s" -f [double]$s } else { "{0}m {1:00}s" -f [math]::Floor([double]$s / 60), ([math]::Round([double]$s) % 60) } }
+
+function Get-PluginTests {
+    try { if (Test-Path -LiteralPath $pluginTestFile -PathType Leaf) { return @((Get-Content -LiteralPath $pluginTestFile -Raw | ConvertFrom-Json).tests) } } catch {}
+    @()
+}
+function Save-PluginTests($tests) {
+    $keep = @($tests | Select-Object -Last 20)
+    Set-Content -LiteralPath $pluginTestFile -Value (ConvertTo-Json -InputObject ([ordered]@{ tests = $keep }) -Depth 4) -Encoding UTF8
+}
+
+# One background job for both directions: turn the plugin off/on, restart the gateway, wait for
+# OpenClaw to log the end of its start-up, and report how long it took (__STARTUP__:<sec>|<top 3>).
+$pluginJobScriptText = "param(`$PluginId, `$Action)`r`n" + $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+$verb = if ($Action -eq 'on') { 'enable' } else { 'disable' }
+Out "Turning the '$PluginId' plugin $Action ('openclaw plugins $verb $PluginId')..."
+$r = Invoke-OpenClawCommand "plugins $verb $PluginId" 180
+$r.Output -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Out "  $_" }
+if (-not $r.Success) {
+    Out "Couldn't turn it $Action (exit code $($r.ExitCode)). Nothing else was changed."
+    Out "__RESULT__:FAIL"
+    return
+}
+Out "__PLUGINSTATE__:changed"
+Out "Pausing the gateway watchdog so it doesn't restart the gateway mid-test..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+try {
+    $restartAt = Get-Date
+    Out "Restarting the gateway ('openclaw gateway restart')..."
+    $r = Invoke-OpenClawCommand "gateway restart" 300
+    $r.Output -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Out "  $_" }
+    Out "Waiting for the gateway to listen on port 18789..."
+    Wait-GatewayPort 300 2400 $false
+    if (-not $script:GatewayUp) { Out "The gateway didn't come back up -- see above."; Out "__RESULT__:FAIL"; return }
+    Out "Gateway is listening. Waiting for OpenClaw to log the end of its start-up..."
+    $deadline = (Get-Date).AddMinutes(30); $found = $null; $lastNote = Get-Date
+    while (-not $found -and (Get-Date) -lt $deadline) {
+        $f = Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($f) {
+            $plugins = @{}
+            foreach ($line in @(Get-Content -LiteralPath $f.FullName -Tail 4000 -ErrorAction SilentlyContinue)) {
+                if ($line -notmatch '"date":"([^"]+)"') { continue }
+                try { $t = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal').ToLocalTime() } catch { continue }
+                if ($t -lt $restartAt) { continue }
+                if ($line.Contains('"1":"loading configuration')) { $plugins = @{}; continue }
+                if ($line -match 'plugins\.gateway-load\.plugin\.([\w.-]+) .*?loadAndRegisterMs=([\d.]+)') { $plugins[$Matches[1]] = [double]$Matches[2] / 1000; continue }
+                if ($line -match '"1":"startup phase: ready [\d.]+ms total=([\d.]+)ms') { $found = [pscustomobject]@{ Sec = [double]$Matches[1] / 1000; Plugins = $plugins } }
+            }
+        }
+        if (-not $found) {
+            if (((Get-Date) - $lastNote).TotalSeconds -ge 60) { $lastNote = Get-Date; Out ("  ...still starting ({0:N0} min since the restart)" -f ((Get-Date) - $restartAt).TotalMinutes) }
+            Start-Sleep -Seconds 10
+        }
+    }
+    if ($found) {
+        $top = @($found.Plugins.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { "{0} {1:N0} s" -f $_.Key, $_.Value }) -join ', '
+        Out ("Start-up took {0}m {1:00}s{2}." -f [math]::Floor($found.Sec / 60), ([math]::Round($found.Sec) % 60), $(if ($top) { " (slowest plugins: $top)" } else { '' }))
+        Out "__STARTUP__:$([math]::Round($found.Sec))|$top"
+    } else {
+        Out "The gateway is up, but OpenClaw's log didn't show the end of its start-up within 30 minutes, so there's no time to report."
+    }
+    Out "__RESULT__:OK"
+} finally {
+    if ($weDisabledWatchdog) { Out "Turning the gateway watchdog back on..."; Resume-GatewayWatchdog }
+}
+'@
+
+function Start-PluginJob([string]$Id, [string]$Action) {
+    $pt = Get-PluginTimes
+    $tests = @(Get-PluginTests)
+    $tests += [pscustomobject]@{ plugin = $Id; action = $Action; startedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+                                 baselineSec = $pt.TypicalSec; baselineN = $pt.TypicalN; resultSec = $null; slowest = ''; changed = $false; done = $false }
+    Save-PluginTests $tests
+    $script:pluginJob = [pscustomobject]@{ Id = $Id; Action = $Action; Base = $pt.TypicalSec; BaseN = $pt.TypicalN }
+    $script:pluginJobStartup = $null; $script:pluginJobChanged = $false
+    Disable-ActionButtons
+    $txtLog.Clear()
+    Set-Busy $true
+    $lblStatus.Text = $(if ($Action -eq 'off') { "Plugin test: timing a start-up without $Id..." } else { "Plugin test: turning $Id back on..." })
+    $lblStatus.ForeColor = $colorText
+    $script:jobKind = "plugintest"
+    Write-RunMarker "==== Plugin test started: $Id $Action ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $pluginJobScriptText -ArgumentList @($Id, $Action)
+    $script:timer.Start()   # the main window's job timer (not a dialog's)
+}
+
+# Called when the plugin job finishes: record the result, show it, and (after a test) offer to
+# turn the plugin back on -- a test must never leave a plugin off without saying so.
+function Complete-PluginJob {
+    $j = $script:pluginJob; $script:pluginJob = $null
+    if (-not $j) { return }
+    $sec = $null; $slow = ''
+    if ($script:pluginJobStartup -and $script:pluginJobStartup -match '^(\d+)\|(.*)$') { $sec = [double]$Matches[1]; $slow = $Matches[2] }
+    $changed = [bool]$script:pluginJobChanged
+    try {
+        $tests = @(Get-PluginTests)
+        if ($tests.Count) {
+            $t = $tests[-1]
+            if ($t.plugin -eq $j.Id -and $t.action -eq $j.Action -and -not $t.done) {
+                $t.resultSec = $sec; $t.slowest = $slow; $t.changed = $changed; $t.done = $true
+                Save-PluginTests $tests
+            }
+        }
+    } catch { Log "PLUGIN TEST SAVE ERROR: $($_.Exception.Message)" }
+    Log "Plugin test: $($j.Id) $($j.Action) changed=$changed startup=$sec base=$($j.Base)"
+    if (-not $changed) {
+        [void][System.Windows.Forms.MessageBox]::Show($form, "Couldn't turn $($j.Id) $($j.Action) -- nothing was changed. The log has OpenClaw's message.", "Plugin test", "OK", "Warning")
+        return
+    }
+    if ($j.Action -eq 'off') {
+        $res = if ($null -ne $sec) {
+            $line = "Gateway start-up without $($j.Id): $(Format-StartSec $sec)."
+            if ($null -ne $j.Base) {
+                $d = [double]$j.Base - $sec
+                $line += "`nTypical with it on: $(Format-StartSec $j.Base) (median of the last $($j.BaseN) start-ups)."
+                $line += "`n" + $(if ([math]::Abs($d) -lt [math]::Max(30, 0.15 * [double]$j.Base)) { "About the same -- $($j.Id) isn't what makes start-ups slow." }
+                                  elseif ($d -gt 0) { "$(Format-StartSec $d) faster without it." } else { "$(Format-StartSec (-$d)) slower without it -- start-ups vary; this one wasn't held up by $($j.Id)." })
+            }
+            if ($slow) { $line += "`nSlowest plugins this time: $slow." }
+            $line
+        } else { "The gateway restarted with $($j.Id) off, but its start-up time couldn't be read from OpenClaw's log -- see the log." }
+        $ans = [System.Windows.Forms.MessageBox]::Show($form, "$res`n`n$($j.Id) is OFF now. Turn it back on? That restarts the gateway again.`n`nYes: turn it back on now.`nNo: keep it off for now (turn it back on any time from Plugin Times).", "Plugin test result", "YesNo", "Question")
+        if ($ans -eq 'Yes') { Start-PluginJob $j.Id 'on' }
+        else { Append-Log "$($j.Id) is still OFF. Turn it back on from Plugin Times when you want it." }
+    } else {
+        [void][System.Windows.Forms.MessageBox]::Show($form, "$($j.Id) is back on.$(if ($null -ne $sec) { " Start-up with it: $(Format-StartSec $sec)." })", "Plugin test", "OK", "Information")
+    }
+}
+
+function Show-PluginTimes {
+    $pt = Get-PluginTimes
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Plugin Times"
+    $dlg.Size = New-Object System.Drawing.Size(860, 640)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(700, 480)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblTop = New-Object System.Windows.Forms.Label
+    $lblTop.Location = New-Object System.Drawing.Point(15, 12)
+    $lblTop.Size = New-Object System.Drawing.Size(815, 20)
+    $lblTop.Anchor = "Top, Left, Right"
+    $lblTop.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $last = @($pt.Starts)[0]
+    $lblTop.Text = $(if ($last) { "Last start-up: $(Format-StartSec $last.seconds) ($(([datetime]$last.ready).ToString('MMM d h:mm tt'))). Typical: $(Format-StartSec $pt.TypicalSec) (median of the last $($pt.TypicalN))." }
+                     else { "No gateway start-ups recorded yet. The watchdog records each one (upgrade tool v1.11.0 and later)." })
+    $dlg.Controls.Add($lblTop)
+
+    $lblWhy = New-Object System.Windows.Forms.Label
+    $lblWhy.Location = New-Object System.Drawing.Point(15, 36)
+    $lblWhy.Size = New-Object System.Drawing.Size(815, 34)
+    $lblWhy.Anchor = "Top, Left, Right"
+    $lblWhy.ForeColor = [System.Drawing.Color]::DimGray
+    $lblWhy.Text = "Plugins load side by side, so plugins that finish together with the slowest one are often just waiting behind it. The real measure is a start-up without it: select a plugin and click Test."
+    $dlg.Controls.Add($lblWhy)
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point(15, 74)
+    $lv.Size = New-Object System.Drawing.Size(815, 400)
+    $lv.Anchor = "Top, Bottom, Left, Right"
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
+    [void]$lv.Columns.Add("Plugin", 170)
+    [void]$lv.Columns.Add("On", 45)
+    [void]$lv.Columns.Add("Source", 95)
+    [void]$lv.Columns.Add("Typical load", 90)
+    [void]$lv.Columns.Add("Slowest", 80)
+    [void]$lv.Columns.Add("Start-ups", 70)
+    [void]$lv.Columns.Add("Last test", 240)
+    $dlg.Controls.Add($lv)
+
+    $lblFoot = New-Object System.Windows.Forms.Label
+    $lblFoot.Location = New-Object System.Drawing.Point(15, 480)
+    $lblFoot.Size = New-Object System.Drawing.Size(815, 48)
+    $lblFoot.Anchor = "Left, Right, Bottom"
+    $lblFoot.ForeColor = [System.Drawing.Color]::DimGray
+    $lblFoot.Text = "From the last $(@($pt.Starts).Count) start-up(s) in the watchdog's daily digests." + $(if ($pt.FullData -lt @($pt.Starts).Count) { " Before upgrade tool v1.13.0 only the 5 slowest plugins of each start-up were kept, so other plugins show '-' until the next start-up." } else { '' }) + " Checking which plugins are on..."
+    $dlg.Controls.Add($lblFoot)
+
+    $btnTest = New-Object System.Windows.Forms.Button
+    $btnTest.Location = New-Object System.Drawing.Point(15, 540)
+    $btnTest.Size = New-Object System.Drawing.Size(300, 30)
+    $btnTest.Anchor = "Left, Bottom"
+    $btnTest.Text = "Test start-up without it..."
+    $btnTest.Enabled = $false
+    $dlg.Controls.Add($btnTest)
+    Set-FlatButtonStyle $btnTest -Primary $true
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Location = New-Object System.Drawing.Point(735, 540)
+    $btnClose.Size = New-Object System.Drawing.Size(95, 30)
+    $btnClose.Anchor = "Right, Bottom"
+    $btnClose.Text = "Close"
+    $btnClose.DialogResult = "Cancel"
+    $dlg.Controls.Add($btnClose)
+    $dlg.CancelButton = $btnClose
+    Set-FlatButtonStyle $btnClose
+
+    $st = @{ Run = $null; Info = @{}; Listed = $false }
+    $lastTests = @{}
+    foreach ($t in @(Get-PluginTests)) { if ($t.done -and $t.action -eq 'off') { $lastTests["$($t.plugin)"] = $t } }
+    $testText = {
+        param($t)
+        if (-not $t) { return '' }
+        $when = try { ([datetime]$t.startedAt).ToString('MMM d') } catch { '' }
+        if ($null -eq $t.resultSec -or "$($t.resultSec)" -eq '') { return "$when -- no time measured" }
+        "$when -- $(Format-StartSec $t.resultSec) without it$(if ($null -ne $t.baselineSec -and "$($t.baselineSec)" -ne '') { " (typical $(Format-StartSec $t.baselineSec))" })"
+    }.GetNewClosure()
+
+    $fill = {
+        $sel = if ($lv.SelectedItems.Count) { $lv.SelectedItems[0].Tag.Id } else { $null }
+        $lv.BeginUpdate()
+        $lv.Items.Clear()
+        $seen = @{}
+        $rows = New-Object System.Collections.ArrayList
+        foreach ($r in $pt.Rows) { [void]$rows.Add($r); $seen[$r.Id] = $true }
+        # Plugins that are on but never showed up in the timings (loaded in under the digest's cut-off).
+        foreach ($k in @($st.Info.Keys | Sort-Object)) { if (-not $seen[$k] -and $st.Info[$k].Enabled) { [void]$rows.Add([pscustomobject]@{ Id = $k; Median = $null; Max = $null; Seen = 0 }) } }
+        # Plugins that are off (e.g. mid-test) -- listed so they can be turned back on.
+        foreach ($k in @($st.Info.Keys | Sort-Object)) { if (-not $seen[$k] -and -not $st.Info[$k].Enabled -and $lastTests[$k]) { [void]$rows.Add([pscustomobject]@{ Id = $k; Median = $null; Max = $null; Seen = 0 }) } }
+        foreach ($r in $rows) {
+            $info = $st.Info[$r.Id]
+            $it = New-Object System.Windows.Forms.ListViewItem($r.Id)
+            [void]$it.SubItems.Add($(if (-not $st.Listed) { '...' } elseif (-not $info) { '?' } elseif ($info.Enabled) { 'on' } else { 'OFF' }))
+            [void]$it.SubItems.Add($(if ($info) { $(if ($info.Origin -eq 'bundled') { 'built in' } elseif ($info.Origin) { 'installed' } else { '' }) } else { '' }))
+            [void]$it.SubItems.Add((Format-StartSec $r.Median))
+            [void]$it.SubItems.Add((Format-StartSec $r.Max))
+            [void]$it.SubItems.Add($(if ($r.Seen) { "$($r.Seen)" } else { '-' }))
+            [void]$it.SubItems.Add((& $testText $lastTests[$r.Id]))
+            if ($info -and -not $info.Enabled) { $it.ForeColor = [System.Drawing.Color]::DarkRed }
+            elseif ($null -ne $r.Median -and $null -ne $pt.TypicalSec -and $r.Median -ge 0.25 * [double]$pt.TypicalSec) { $it.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
+            $it.Tag = [pscustomobject]@{ Id = $r.Id; Info = $info }
+            [void]$lv.Items.Add($it)
+            if ($sel -and $r.Id -eq $sel) { $it.Selected = $true }
+        }
+        $lv.EndUpdate()
+    }.GetNewClosure()
+
+    $onSel = {
+        if ($lv.SelectedItems.Count -eq 0 -or -not $st.Listed) { $btnTest.Enabled = $false; $btnTest.Text = "Test start-up without it..."; return }
+        $tag = $lv.SelectedItems[0].Tag
+        if ($tag.Info -and -not $tag.Info.Enabled) { $btnTest.Text = "Turn $($tag.Id) back on..."; $btnTest.Enabled = $true }
+        elseif ($tag.Info) { $btnTest.Text = "Test start-up without $($tag.Id)..."; $btnTest.Enabled = $true }
+        else { $btnTest.Text = "Test start-up without it..."; $btnTest.Enabled = $false }
+    }.GetNewClosure()
+    $lv.Add_SelectedIndexChanged({ try { & $onSel } catch { Log "PLUGIN TIMES SELECT ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+
+    $btnTest.Add_Click({
+      try {
+        if ($lv.SelectedItems.Count -eq 0) { return }
+        $tag = $lv.SelectedItems[0].Tag
+        $id = $tag.Id
+        if ($tag.Info -and -not $tag.Info.Enabled) {
+            $ok = [System.Windows.Forms.MessageBox]::Show($dlg, "Turn the $id plugin back on?`n`nThis runs 'openclaw plugins enable $id' and restarts the gateway. The gateway is offline until it has started again (recently about $(Format-StartSec $pt.TypicalSec)).", "Turn plugin back on", "OKCancel", "Question")
+            if ($ok -ne 'OK') { return }
+            $dlg.Tag = "on|$id"; $dlg.Close(); return
+        }
+        $what = if ($id -eq 'discord') { " For Discord, messages to your bot won't reach OpenClaw while it's off." } else { '' }
+        $msg = "Test a gateway start-up without the $id plugin?`n`n" +
+               "1. Turns $id off ('openclaw plugins disable $id').`n" +
+               "2. Restarts the gateway and times the start-up. The gateway is offline until it's up again$(if ($null -ne $pt.TypicalSec) { " (recently about $(Format-StartSec $pt.TypicalSec))" }).`n" +
+               "3. Shows the result and asks whether to turn $id back on (another restart) or keep it off.`n`n" +
+               "While $id is off, whatever it provides stops working.$what The watchdog is paused during the test."
+        $ok = [System.Windows.Forms.MessageBox]::Show($dlg, $msg, "Test start-up without $id", "OKCancel", "Question")
+        if ($ok -ne 'OK') { return }
+        $dlg.Tag = "off|$id"; $dlg.Close()
+      } catch { Log "PLUGIN TEST CLICK ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $dlgTimer = New-Object System.Windows.Forms.Timer
+    $dlgTimer.Interval = 250
+    $dlgTimer.Add_Tick({
+      try {
+        $run = $st.Run
+        if (-not $run -or -not $run.Async.IsCompleted) { return }
+        $dlgTimer.Stop()
+        try { $run.PS.EndInvoke($run.Async) | Out-Null } catch {}
+        $res = @($run.Output) | Where-Object { $_ -isnot [string] } | Select-Object -Last 1
+        $run.PS.Dispose(); $st.Run = $null
+        $txt = if ($res) { "$($res.Output)" } else { '' }
+        $i = $txt.IndexOf('{')
+        $plugins = $null
+        if ($i -ge 0) { try { $plugins = ($txt.Substring($i) | ConvertFrom-Json).plugins } catch { Log "PLUGIN LIST PARSE ERROR: $($_.Exception.Message)" } }
+        if ($plugins) {
+            foreach ($p in @($plugins)) { $st.Info["$($p.id)"] = [pscustomobject]@{ Enabled = [bool]$p.enabled; Origin = "$($p.origin)"; Name = "$($p.name)" } }
+            $st.Listed = $true
+            $on = @($plugins | Where-Object { $_.enabled }).Count
+            $lblFoot.Text = $lblFoot.Text -replace ' Checking which plugins are on\.\.\.$', " $on of $(@($plugins).Count) plugins are on."
+        } else {
+            $lblFoot.Text = $lblFoot.Text -replace ' Checking which plugins are on\.\.\.$', " Couldn't list OpenClaw's plugins ('openclaw plugins list' failed), so testing is off."
+        }
+        & $fill
+        & $onSel
+      } catch { Log "PLUGIN TIMES TIMER ERROR: $($_.Exception.Message)"; $dlgTimer.Stop() }
+    }.GetNewClosure())
+
+    $dlg.Add_Shown({
+      try {
+        & $fill
+        $st.Run = Start-BackgroundScript -ScriptText ($invokeOpenClawCommandSrc + "`r`n[pscustomobject]@{ Output = (Invoke-OpenClawCommand 'plugins list --json' 90).Output }`r`n") -ArgumentList @()
+        $dlgTimer.Start()
+      } catch { Log "PLUGIN TIMES START ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
+
+    [void]$dlg.ShowDialog($form)
+    $tagOut = "$($dlg.Tag)"
+    $dlg.Dispose()
+    if ($tagOut -match '^(on|off)\|(.+)$') { Start-PluginJob $Matches[2] $Matches[1] }
+}
+
 $btnDiagnose.Add_Click({ try { Show-DiagnoseDialog } catch { Log "DIAGNOSE ERROR: $($_.Exception.Message)" } })
 $btnReport.Add_Click({ try { Show-UpstreamReport } catch { Log "REPORT ERROR: $($_.Exception.Message)" } })
+$btnPluginTimes.Add_Click({ try { Show-PluginTimes } catch { Log "PLUGIN TIMES ERROR: $($_.Exception.Message)" } })
 
 $btnUpgrade.Add_Click({
   try {
@@ -5090,7 +5638,7 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-    try { if (Test-Path "$PSScriptRoot\app.ico") { $dlg.Icon = New-Object System.Drawing.Icon("$PSScriptRoot\app.ico") } } catch {}
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $lblCur = New-Object System.Windows.Forms.Label
     $lblCur.Location = New-Object System.Drawing.Point(15, 15)
@@ -5321,6 +5869,7 @@ $timer.Add_Tick({
         "restart" { "Gateway restart" }
         "rollback" { "Rollback" }
         "cache"   { "Clear Cache" }
+        "plugintest" { "Plugin test" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -5334,6 +5883,10 @@ $timer.Add_Tick({
         } elseif ($line -eq "__RESULT__:FAIL") {
             $lblStatus.Text = "$verb failed -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
+        } elseif ($line -like "__STARTUP__:*") {
+            $script:pluginJobStartup = $line.Substring(12)
+        } elseif ($line -eq "__PLUGINSTATE__:changed") {
+            $script:pluginJobChanged = $true
         } elseif ($line -eq "__RESULT__:TIMEOUT") {
             $lblStatus.Text = "Installed, but gateway health unconfirmed -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Orange
@@ -5358,7 +5911,7 @@ $timer.Add_Tick({
         Set-Busy $false
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }
@@ -5372,6 +5925,7 @@ $timer.Add_Tick({
             Complete-OpenClawJob
         }
         Show-JobFinishedNotice $verb $lblStatus.Text ($lblStatus.ForeColor -eq [System.Drawing.Color]::Green)
+        if ($script:jobKind -eq "plugintest") { try { Complete-PluginJob } catch { Log "PLUGIN TEST RESULT ERROR: $($_.Exception.Message)" } }
     }
   } catch {
     Log "TIMER TICK ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"

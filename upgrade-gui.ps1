@@ -133,7 +133,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.11.0"
+$toolVersion = "1.12.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -171,7 +171,7 @@ function Set-FlatButtonStyle([System.Windows.Forms.Button]$btn, [bool]$Primary =
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "OpenClaw Upgrade"
-$form.Size = New-Object System.Drawing.Size(560, 654)
+$form.Size = New-Object System.Drawing.Size(560, 688)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -391,19 +391,35 @@ $btnClearCache.Enabled = $false
 $form.Controls.Add($btnClearCache)
 $toolTip.SetToolTip($btnClearCache, "npm cache clean --force, plus known-safe OpenClaw leftover files. Never touches live config, sessions, or credentials.")
 
+# Fourth row: troubleshooting. Diagnose & Fix checks for every known trap and offers safe fixes;
+# Upstream Report writes a bug report for OpenClaw with personal details taken out.
+$btnDiagnose = New-Object System.Windows.Forms.Button
+$btnDiagnose.Location = New-Object System.Drawing.Point(15, 246)
+$btnDiagnose.Size = New-Object System.Drawing.Size(160, 28)
+$btnDiagnose.Text = "Diagnose && F&ix..."
+$form.Controls.Add($btnDiagnose)
+$toolTip.SetToolTip($btnDiagnose, "Check Node, the openclaw command, the gateway task, its lock and port, the watchdog, stuck commands, disk space and config -- and fix what can be fixed safely, one click each (asks first).")
+
+$btnReport = New-Object System.Windows.Forms.Button
+$btnReport.Location = New-Object System.Drawing.Point(185, 246)
+$btnReport.Size = New-Object System.Drawing.Size(160, 28)
+$btnReport.Text = "Upstream R&eport..."
+$form.Controls.Add($btnReport)
+$toolTip.SetToolTip($btnReport, "Write a bug report for OpenClaw's developers: versions, uptime, freezes and their causes, start-up times, top errors. Personal details and anything token-like are taken out; nothing is sent.")
+
 # Flat styling + hover color for every button on the main window, applied from one place --
 # Upgrade Now alone gets the accent/primary treatment since it's the main action, everything
 # else gets the same neutral flat style so the window doesn't turn into a wall of equally
 # "loud" buttons.
 foreach ($b in @($btnRefreshGateway, $btnToggleWatchdog, $btnClearBackups, $btnUpdatePlugins,
                  $btnRunDoctor, $btnViewLog, $btnViewCrashes, $btnRestartGateway, $btnRollback,
-                 $btnOpenPortal, $btnClearCache, $btnStopLockHolder)) {
+                 $btnOpenPortal, $btnClearCache, $btnStopLockHolder, $btnDiagnose, $btnReport)) {
     Set-FlatButtonStyle $b
 }
 Set-FlatButtonStyle $btnUpgrade -Primary $true
 
 $progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Location = New-Object System.Drawing.Point(15, 254)
+$progress.Location = New-Object System.Drawing.Point(15, 288)
 $progress.Size = New-Object System.Drawing.Size(520, 22)
 $progress.Style = "Blocks"
 $progress.Value = 0
@@ -423,7 +439,7 @@ function Set-Busy([bool]$on) {
 }
 
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(15, 284)
+$txtLog.Location = New-Object System.Drawing.Point(15, 318)
 $txtLog.Size = New-Object System.Drawing.Size(520, 265)
 $txtLog.Multiline = $true
 $txtLog.ScrollBars = "Vertical"
@@ -434,19 +450,19 @@ $txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
 $form.Controls.Add($txtLog)
 
 $lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Location = New-Object System.Drawing.Point(15, 555)
+$lblStatus.Location = New-Object System.Drawing.Point(15, 589)
 $lblStatus.Size = New-Object System.Drawing.Size(520, 20)
 $lblStatus.Text = "Ready."
 $form.Controls.Add($lblStatus)
 
 $sep = New-Object System.Windows.Forms.Label
-$sep.Location = New-Object System.Drawing.Point(15, 578)
+$sep.Location = New-Object System.Drawing.Point(15, 612)
 $sep.Size = New-Object System.Drawing.Size(520, 2)
 $sep.BorderStyle = "Fixed3D"
 $form.Controls.Add($sep)
 
 $lblVersionFooter = New-Object System.Windows.Forms.Label
-$lblVersionFooter.Location = New-Object System.Drawing.Point(15, 585)
+$lblVersionFooter.Location = New-Object System.Drawing.Point(15, 619)
 $lblVersionFooter.Size = New-Object System.Drawing.Size(50, 20)
 $lblVersionFooter.Text = "v$toolVersion"
 $lblVersionFooter.ForeColor = [System.Drawing.Color]::Gray
@@ -454,14 +470,14 @@ $lblVersionFooter.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($lblVersionFooter)
 
 $linkAbout = New-Object System.Windows.Forms.LinkLabel
-$linkAbout.Location = New-Object System.Drawing.Point(70, 585)
+$linkAbout.Location = New-Object System.Drawing.Point(70, 619)
 $linkAbout.Size = New-Object System.Drawing.Size(50, 20)
 $linkAbout.Text = "About"
 $linkAbout.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkAbout)
 
 $linkTour = New-Object System.Windows.Forms.LinkLabel
-$linkTour.Location = New-Object System.Drawing.Point(125, 585)
+$linkTour.Location = New-Object System.Drawing.Point(125, 619)
 $linkTour.Size = New-Object System.Drawing.Size(85, 20)
 $linkTour.Text = "Take a Tour"
 $linkTour.Font = New-Object System.Drawing.Font("Segoe UI", 8)
@@ -469,13 +485,13 @@ $form.Controls.Add($linkTour)
 
 $linkUptime = New-Object System.Windows.Forms.LinkLabel
 $linkSettings = New-Object System.Windows.Forms.LinkLabel
-$linkSettings.Location = New-Object System.Drawing.Point(215, 585)
+$linkSettings.Location = New-Object System.Drawing.Point(215, 619)
 $linkSettings.Size = New-Object System.Drawing.Size(55, 20)
 $linkSettings.Text = "Settings"
 $linkSettings.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkSettings)
 
-$linkUptime.Location = New-Object System.Drawing.Point(275, 585)
+$linkUptime.Location = New-Object System.Drawing.Point(275, 619)
 $linkUptime.Size = New-Object System.Drawing.Size(120, 20)
 $linkUptime.Text = "Uptime history"
 $linkUptime.Font = New-Object System.Drawing.Font("Segoe UI", 8)
@@ -483,7 +499,7 @@ $form.Controls.Add($linkUptime)
 $toolTip.SetToolTip($linkUptime, "Gateway uptime and every outage the watchdog has logged, with what caused it.")
 
 $linkCheckUpdate = New-Object System.Windows.Forms.LinkLabel
-$linkCheckUpdate.Location = New-Object System.Drawing.Point(395, 585)
+$linkCheckUpdate.Location = New-Object System.Drawing.Point(395, 619)
 $linkCheckUpdate.Size = New-Object System.Drawing.Size(140, 20)
 $linkCheckUpdate.Text = "Check for updates"
 $linkCheckUpdate.TextAlign = "MiddleRight"
@@ -3452,6 +3468,7 @@ $form.Add_Shown({
         $btnRollback.Enabled = $true
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
+    $btnDiagnose.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
         if (-not $script:tourShownBefore -and $form.Visible) {
             try { Show-Tour } catch { Log "AUTO-TOUR ERROR: $($_.Exception.Message)" }
@@ -3469,6 +3486,7 @@ $form.Add_Shown({
         $btnRollback.Enabled = $true
         $btnOpenPortal.Enabled = $true
         $btnClearCache.Enabled = $true
+    $btnDiagnose.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
     }
 })
@@ -4010,6 +4028,7 @@ function Disable-ActionButtons {
     $btnRollback.Enabled = $false
     $btnOpenPortal.Enabled = $false
     $btnClearCache.Enabled = $false
+    $btnDiagnose.Enabled = $false
     $btnToggleWatchdog.Enabled = $false
 }
 function Enable-ActionButtons {
@@ -4020,6 +4039,7 @@ function Enable-ActionButtons {
     $btnRollback.Enabled = $true
     $btnOpenPortal.Enabled = $true
     $btnClearCache.Enabled = $true
+    $btnDiagnose.Enabled = $true
     $btnToggleWatchdog.Enabled = $true
 }
 
@@ -4406,6 +4426,592 @@ function Start-OpenClawJob([string]$Kind, [string]$Target, [bool]$StopOthers, [b
     $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Target, $TaskName, $backupDir, $StopOthers)
     $timer.Start()
 }
+
+# --- Diagnose & Fix ------------------------------------------------------------------------------
+# One window that checks for every trap this tool's own history ran into (README "lessons"), in
+# plain words, with a one-click fix where a safe one exists. The checks run in a Runspace and
+# stream their results, so the quick ones show at once and the three `openclaw` calls (~5 s each)
+# fill in last. Nothing here changes anything until a Fix button is clicked and confirmed.
+# param() must stay the very first statement of the script text (see the README lesson), so it is
+# prepended here and the shared helper code follows it.
+$diagChecksSrc = "param(`$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + @'
+
+function New-DiagResult($id, $status, $title, $finding, $detail, $fix = '', $fixText = '', $fixArg = '') {
+    [pscustomobject]@{ Kind = 'diag'; Id = $id; Status = $status; Title = $title; Finding = $finding
+                       Detail = $detail; Fix = $fix; FixText = $fixText; FixArg = "$fixArg" }
+}
+function Get-PlainVer([string]$s) { if ($s -match '(\d+)\.(\d+)(?:\.(\d+))?') { [version]("{0}.{1}.{2}" -f $Matches[1], $Matches[2], $(if ($Matches[3]) { $Matches[3] } else { 0 })) } }
+function Test-Port([int]$Port) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { $a = $c.BeginConnect('127.0.0.1', $Port, $null, $null); ($a.AsyncWaitHandle.WaitOne(800) -and $c.Connected) } catch { $false } finally { $c.Close() }
+}
+function Format-Took([double]$s) { "{0}m {1:00}s" -f [math]::Floor($s / 60), ($s % 60) }
+$oc = Join-Path $env:USERPROFILE '.openclaw'
+
+# --- Node.js and the openclaw command ---------------------------------------------------------
+$node = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+$nodeVer = $null
+if ($node) { try { $nodeVer = "$(& $node.Source --version 2>$null | Select-Object -First 1)".Trim() } catch {} }
+$cmdHits = @(& where.exe openclaw 2>$null | Where-Object { $_ })
+$psHits = @(Get-Command openclaw -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ })
+$shim = @($cmdHits | Where-Object { $_ -match '\.(cmd|bat|exe)$' })[0]
+$engines = ''; $pkgVer = ''
+if ($shim) {
+    $pj = Join-Path (Split-Path $shim) 'node_modules\openclaw\package.json'
+    if (Test-Path $pj) { try { $pkg = Get-Content $pj -Raw | ConvertFrom-Json; $engines = "$($pkg.engines.node)"; $pkgVer = "$($pkg.version)" } catch {} }
+}
+if (-not $node) {
+    New-DiagResult 'node' 'FAIL' 'Node.js' "Node.js isn't installed, or isn't on PATH." "OpenClaw runs on Node.js. Install the LTS version from nodejs.org, then close and reopen this tool so it sees the new PATH."
+} else {
+    $need = Get-PlainVer $engines; $have = Get-PlainVer $nodeVer
+    if ($need -and $have -and $have -lt $need) {
+        New-DiagResult 'node' 'FAIL' 'Node.js' "Node $nodeVer is too old: OpenClaw $pkgVer needs $engines." "Install a newer Node.js (LTS) from nodejs.org. OpenClaw's own package says which versions it supports (engines: $engines)."
+    } else {
+        New-DiagResult 'node' 'OK' 'Node.js' ("Node $nodeVer" + $(if ($engines) { " (OpenClaw needs $engines)" })) "Found at $($node.Source)."
+    }
+}
+if (-not $cmdHits -and -not $psHits) {
+    New-DiagResult 'cli' 'FAIL' 'openclaw command' "OpenClaw isn't installed: there's no openclaw command on PATH." "Install it with:  npm install -g openclaw@latest`r`nthen close and reopen this tool."
+} elseif (-not $shim) {
+    New-DiagResult 'cli' 'FAIL' 'openclaw command' "openclaw is only a PowerShell script here (.ps1), so cmd.exe can't run it." ("Found: " + ($psHits -join ', ') + "`r`n`r`nThis tool, the watchdog and OpenClaw's own gateway task start OpenClaw through cmd.exe, which can't run .ps1 files and quietly picks up a different program instead. Reinstalling with npm (npm install -g openclaw@latest) creates the openclaw.cmd launcher next to it.")
+} else {
+    New-DiagResult 'cli' 'OK' 'openclaw command' ("Found" + $(if ($pkgVer) { ", version $pkgVer" })) "cmd.exe runs: $shim"
+}
+
+# --- Gateway task, port, lock and process -----------------------------------------------------
+$gt = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+$up = Test-Port 18789
+if (-not $gt) {
+    New-DiagResult 'gwtask' 'FAIL' 'Gateway task' "There's no '$TaskName' scheduled task." "On Windows the OpenClaw gateway runs as a scheduled task. Create it with:  openclaw gateway install"
+} elseif ("$($gt.State)" -eq 'Disabled') {
+    New-DiagResult 'gwtask' 'FAIL' 'Gateway task' "The gateway task is disabled, so nothing will start the gateway." "openclaw doctor --fix disables this task while it repairs, and sometimes doesn't turn it back on (a known OpenClaw bug, worse if doctor gets interrupted). The fix enables the task and starts it." 'enable-gwtask' 'Enable the task and start the gateway'
+} else {
+    $gi = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
+    New-DiagResult 'gwtask' 'OK' 'Gateway task' "Enabled ($($gt.State))" ("Last run: $(if ($gi) { $gi.LastRunTime } else { '?' }), result 0x{0:X}" -f $(if ($gi) { [int64]$gi.LastTaskResult } else { 0 }))
+}
+if ($up) {
+    New-DiagResult 'gateway' 'OK' 'Gateway' 'Up, answering on 127.0.0.1:18789' 'The gateway accepts connections.'
+} else {
+    $listen = @(Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)[0]
+    $owner = $(if ($listen) { Get-Process -Id $listen.OwningProcess -ErrorAction SilentlyContinue })
+    $alive = Test-GatewayProcessAlive
+    if ($owner -and $owner.ProcessName -ne 'node') {
+        New-DiagResult 'gateway' 'FAIL' 'Gateway' "Port 18789 is taken by $($owner.ProcessName) (PID $($owner.Id))." "The gateway needs port 18789. Close $($owner.ProcessName), or change OpenClaw's port (openclaw config set gateway.port <port>) -- but this tool and the watchdog expect 18789."
+    } elseif ($alive) {
+        New-DiagResult 'gateway' 'WARN' 'Gateway' 'The gateway process is running but not answering yet.' "It's either still starting up (with some plugins that can take 15 minutes or more) or stuck. The watchdog restarts a gateway that hasn't answered for 15 minutes. Start-up times are in Uptime history > Daily Digests."
+    } else {
+        $h = Get-GatewayLockHolder
+        if ($h.State -eq 'blocker') {
+            New-DiagResult 'gateway' 'FAIL' 'Gateway' "Down: an OpenClaw '$($h.Kind)' command (PID $($h.Pid)) holds the gateway lock, so the gateway can't start." ("While the gateway is down, some OpenClaw commands run OpenClaw locally and take its state lock. Started by: $(if ($h.Launcher) { $h.Launcher } else { 'unknown' }). The fix stops that command (and only it), then starts the gateway.") 'stop-blocker' "Stop the '$($h.Kind)' command and start the gateway" $h.Pid
+        } elseif ($h.State -eq 'stale') {
+            New-DiagResult 'gateway' 'FAIL' 'Gateway' 'Down, and its lock was left behind by a process that no longer exists.' "Stopping the gateway with Task Scheduler (or a crash) skips OpenClaw's own shutdown, so its state lock can stay marked as held. The fix runs 'openclaw gateway stop --force' to release it properly, then starts the gateway task." 'release-lock' 'Release the lock and start the gateway'
+        } elseif ($gt -and "$($gt.State)" -ne 'Disabled') {
+            New-DiagResult 'gateway' 'FAIL' 'Gateway' 'Down, and nothing is starting it.' 'No gateway process is running and nothing holds its lock. The fix starts the gateway task.' 'start-gateway' 'Start the gateway'
+        } else {
+            New-DiagResult 'gateway' 'FAIL' 'Gateway' 'Down.' 'Fix the gateway task first (above).'
+        }
+    }
+}
+
+# --- Watchdog ---------------------------------------------------------------------------------
+$wt = Get-ScheduledTask -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction SilentlyContinue
+$wdScript = Join-Path $oc 'gateway-watchdog.ps1'
+if (-not $wt) {
+    New-DiagResult 'watchdog' 'INFO' 'Watchdog' "The gateway watchdog isn't installed." "The watchdog checks the gateway every 5 minutes and restarts it when it's down or stuck. To add it, run this tool's installer again and leave 'Install the OpenClaw Gateway Watchdog' ticked."
+} elseif (-not (Test-Path $wdScript)) {
+    New-DiagResult 'watchdog' 'FAIL' 'Watchdog' "The watchdog task exists but its script is missing ($wdScript)." "Run this tool's installer again with the watchdog option ticked to put the script back."
+} elseif ("$($wt.State)" -eq 'Disabled') {
+    New-DiagResult 'watchdog' 'WARN' 'Watchdog' "The watchdog is turned off, so a down gateway won't be restarted." "Jobs in this tool pause it and turn it back on afterwards; it stays off only if someone turned it off on purpose (or a job was killed half-way)." 'enable-watchdog' 'Turn the watchdog back on'
+} else {
+    $wi = Get-ScheduledTaskInfo -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction SilentlyContinue
+    # Its log only gets a line when something happens; these two files are written on every run.
+    $seen = @(Get-Item -LiteralPath (Join-Path $oc 'watchdog-state.json'), (Join-Path $oc 'logs\stall-history.csv') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)[-1]
+    $age = $(if ($seen) { ((Get-Date) - $seen.LastWriteTime).TotalMinutes } else { -1 })
+    $res = $(if ($wi) { [int64]$wi.LastTaskResult } else { 0 })
+    if ($res -ne 0 -and $res -ne 0x41301 -and $res -ne 0x41303) {
+        New-DiagResult 'watchdog' 'WARN' 'Watchdog' ("Its last run failed (result 0x{0:X})." -f $res) "Last run: $($wi.LastRunTime). Its log is in $oc\logs (View Live Log)."
+    } elseif ($age -gt 20) {
+        New-DiagResult 'watchdog' 'WARN' 'Watchdog' ("Enabled, but it hasn't run for {0:N0} minutes." -f $age) "It normally runs every 5 minutes. Normal right after the PC wakes from sleep; otherwise check Task Scheduler for 'OpenClaw Gateway Watchdog'."
+    } else {
+        New-DiagResult 'watchdog' 'OK' 'Watchdog' 'On, checking every 5 minutes' "Last run: $(if ($wi) { $wi.LastRunTime } else { '?' })"
+    }
+}
+
+# --- Leftover OpenClaw commands ---------------------------------------------------------------
+# Long-running on purpose: interactive and follow-mode commands are left alone.
+$stuck = @(Get-OpenClawCliProcesses | Where-Object { $_.Started -and $_.Started -lt (Get-Date).AddMinutes(-30) -and $_.Kind -notin @('tui', 'logs', 'chat', 'node', 'gateway') })
+if ($stuck) {
+    $list = ($stuck | ForEach-Object { "'$($_.Kind)' (PID $($_.Id), started $($_.Started.ToString('ddd HH:mm')))" }) -join ', '
+    New-DiagResult 'stuck' 'WARN' 'Leftover commands' "$($stuck.Count) OpenClaw command(s) have been running 30+ minutes: $list" "OpenClaw commands sometimes never exit after printing their output, and some keep OpenClaw's database or lock open. The fix stops exactly these processes." 'stop-stuck' 'Stop these commands' (($stuck | ForEach-Object { $_.Id }) -join ',')
+} else {
+    New-DiagResult 'stuck' 'OK' 'Leftover commands' 'No OpenClaw commands stuck running' 'Checked for openclaw commands (other than tui, logs, chat and node) running 30+ minutes.'
+}
+
+# --- Disk and backups -------------------------------------------------------------------------
+$drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
+if ($drive) {
+    $freeGB = $drive.Free / 1GB
+    $st = $(if ($freeGB -lt 1) { 'FAIL' } elseif ($freeGB -lt 5) { 'WARN' } else { 'OK' })
+    New-DiagResult 'disk' $st 'Disk space' ("{0:N1} GB free on {1}" -f $freeGB, $env:SystemDrive) 'Upgrades download the new OpenClaw package and take a backup first; under a few GB they can fail half-way.'
+}
+$bk = Join-Path $env:USERPROFILE 'OpenClawBackups'
+$bkFiles = @(if (Test-Path -LiteralPath $bk -PathType Container) { Get-ChildItem -LiteralPath $bk -File -ErrorAction SilentlyContinue })
+$bkGB = ($bkFiles | Measure-Object Length -Sum).Sum / 1GB
+$old = Join-Path $oc 'backups'
+# Test-Path first: on PowerShell 5.1, Get-ChildItem -Recurse on a missing folder searches its whole parent
+# (here all of .openclaw, node_modules included) for items with that name -- minutes of CPU.
+$oldFiles = @(if (Test-Path -LiteralPath $old -PathType Container) { Get-ChildItem -LiteralPath $old -File -Recurse -ErrorAction SilentlyContinue })
+if ($oldFiles) {
+    New-DiagResult 'backups' 'INFO' 'Backups' ("{0} old backup file(s) inside .openclaw\backups ({1:N1} GB)" -f $oldFiles.Count, (($oldFiles | Measure-Object Length -Sum).Sum / 1GB)) "Backups inside .openclaw get copied into every new backup, so each one grows. This tool saves to $bk instead. Look through the old folder and delete what you don't need." 'open-folder' 'Open the old backups folder' $old
+} elseif ($bkGB -gt 5) {
+    New-DiagResult 'backups' 'INFO' 'Backups' ("{0} backups use {1:N1} GB" -f $bkFiles.Count, $bkGB) "Clear Backups on the main window deletes them (it asks first)."
+} else {
+    New-DiagResult 'backups' 'OK' 'Backups' ("{0} backup(s), {1:N1} GB" -f $bkFiles.Count, $bkGB) "Saved in $bk"
+}
+
+# --- Tool settings ----------------------------------------------------------------------------
+$tray = Get-ScheduledTask -TaskName 'OpenClaw Upgrade Tool (tray)' -ErrorAction SilentlyContinue
+if (-not $tray -or "$($tray.State)" -eq 'Disabled') {
+    New-DiagResult 'startup' 'INFO' 'Start with Windows' "This tool doesn't start with Windows." 'Overnight upgrades, update notices and the weekly report only happen while the tool is running (it can sit in the tray). Turn on Start with Windows in Settings.' 'ui-settings' 'Open Settings'
+} else {
+    New-DiagResult 'startup' 'OK' 'Start with Windows' 'On' 'The tool starts hidden in the tray at logon.'
+}
+$alerts = $null
+try { $alerts = Get-Content (Join-Path $oc 'upgrade-tool-alerts.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+if ($alerts -and $alerts.webhook) {
+    New-DiagResult 'alerts' 'OK' 'Phone alerts' 'A Discord webhook is set up' 'Pick which alerts are sent in Settings.'
+} else {
+    New-DiagResult 'alerts' 'INFO' 'Phone alerts' 'No phone alerts set up' 'With a Discord webhook, the watchdog tells you when the gateway goes down, comes back, or starts slowly, even when you are away from the PC.' 'ui-settings' 'Open Settings'
+}
+
+# --- How the gateway has been running (from the watchdog's daily digest) ------------------------
+$dig = $null
+try { $dig = Get-Content (Join-Path $oc ("logs\daily\openclaw-{0}.json" -f (Get-Date -Format yyyy-MM-dd))) -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+if ($dig -and $dig.stalls -and $dig.firstAt) {
+    $hours = [math]::Max(1.0, ([datetime]$dig.lastAt - [datetime]$dig.firstAt).TotalHours)
+    $perH = [double]$dig.stalls.totalSec / $hours
+    $top = @($dig.hotSpots)[0]
+    $cause = $(if ($top) { " Top cause: " + (($top.frame -replace '^\[native\] in ', '') -replace '@.*$', '') + " ($($top.pct)%)." } else { '' })
+    $st = $(if ($perH -ge 120) { 'WARN' } else { 'OK' })
+    New-DiagResult 'stalls' $st 'Freezes today' ("Frozen about {0:N0} s per hour, longest {1:N1} s" -f $perH, [double]$dig.stalls.longestSec) ("OpenClaw's main thread stops answering for a moment when it's busy; a few seconds at a time is normal, minutes per hour makes it sluggish.$cause Details by hour in Uptime history > Daily Digests.") 'ui-digests' 'Open Daily Digests'
+}
+$sh = Join-Path $oc 'logs\startup-history.csv'
+$lastStart = $(if (Test-Path $sh) { @(Import-Csv $sh)[-1] })
+if ($lastStart -and $lastStart.seconds) {
+    $sec = [double]$lastStart.seconds
+    $pl = "$($lastStart.slowestPlugins)" -replace '\+', ', '
+    if ($sec -ge 600) {
+        New-DiagResult 'startup-time' 'WARN' 'Start-up time' ("The last start-up took {0}, held up by {1}" -f (Format-Took $sec), $pl) "Plugins load side by side at start-up, so one slow plugin holds up the whole gateway. If you don't use a plugin that's slow every time, turning it off speeds up every start-up:  openclaw plugins disable <name>   (then restart the gateway)."
+    } else {
+        New-DiagResult 'startup-time' 'OK' 'Start-up time' ("The last start-up took {0}" -f (Format-Took $sec)) "Slowest plugins: $pl"
+    }
+}
+
+# --- The three `openclaw` calls (slowest, so last) --------------------------------------------
+if ($shim) {
+    $v = Invoke-OpenClawCommand '--version' 40
+    if ($v.Success -and $v.Output -match 'OpenClaw\s+(\S+)') {
+        New-DiagResult 'runs' 'OK' 'OpenClaw runs' "OpenClaw $($Matches[1]) starts and answers" 'openclaw --version worked.'
+    } else {
+        New-DiagResult 'runs' 'FAIL' 'OpenClaw runs' "openclaw --version failed (exit $($v.ExitCode))." (($v.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 12) -join "`r`n")
+    }
+    $cv = Invoke-OpenClawCommand 'config validate' 60
+    if ($cv.Success) {
+        New-DiagResult 'config' 'OK' 'Config' 'openclaw.json is valid' 'openclaw config validate found no problems.'
+    } else {
+        New-DiagResult 'config' 'FAIL' 'Config' 'openclaw config validate found problems.' ((($cv.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 15) -join "`r`n") + "`r`n`r`nRun Doctor on the main window can repair many of these.")
+    }
+    $cl = Invoke-OpenClawCommand 'config get logging.consoleLevel' 40
+    $level = "$(($cl.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))".Trim().Trim('"')
+    if ($cl.Success -and $level -in @('error', 'fatal', 'silent')) {
+        New-DiagResult 'console' 'OK' 'Console logging' "Console log level: $level" 'The gateway only writes errors to its (hidden) console window.'
+    } else {
+        New-DiagResult 'console' 'INFO' 'Console logging' ("The gateway writes its full log to a console window nobody sees" + $(if ($cl.Success -and $level) { " (level: $level)" })) "On Windows, writing to the gateway's hidden console can block its main thread (it shows up as writeConsoleLine in freeze profiles). The log file keeps everything either way. The fix sets logging.consoleLevel to 'error'; it takes effect at the next gateway restart." 'console-level' 'Set the console log level to error'
+    }
+}
+'@
+
+# Fixes run in a Runspace too (each can take a few seconds) and write one line per step.
+$diagFixSrc = "param(`$Fix, `$Arg, `$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + @'
+
+switch ($Fix) {
+    'enable-gwtask' {
+        Enable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null; "Enabled the '$TaskName' task."
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; "Started it. The gateway can take a few minutes to answer."
+    }
+    'start-gateway' { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; "Started the '$TaskName' task. The gateway can take a few minutes to answer." }
+    'enable-watchdog' { Enable-ScheduledTask -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction Stop | Out-Null; 'Turned the watchdog back on.' }
+    'stop-blocker' {
+        Stop-GatewayLockHolder ([int]$Arg)
+        if (-not (Test-GatewayProcessAlive)) { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue; "Started the '$TaskName' task." }
+    }
+    'release-lock' {
+        $r = Invoke-OpenClawCommand 'gateway stop --force' 90
+        "openclaw gateway stop --force: exit $($r.ExitCode)"
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; "Started the '$TaskName' task. The gateway can take a few minutes to answer."
+    }
+    'stop-stuck' {
+        $want = @("$Arg" -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+        # Only processes that are still the same stuck OpenClaw commands -- a PID reused since is skipped.
+        foreach ($p in @(Get-OpenClawCliProcesses | Where-Object { $want -contains $_.Id })) {
+            try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null; "Stopped '$($p.Kind)' (PID $($p.Id))." } catch { "Could not stop PID $($p.Id): $($_.Exception.Message)" }
+        }
+    }
+    'console-level' {
+        $r = Invoke-OpenClawCommand 'config set logging.consoleLevel error' 60
+        if ($r.Success) { "Set logging.consoleLevel to error. It takes effect at the next gateway restart (Restart Gateway on the main window)." }
+        else { "FAILED (exit $($r.ExitCode)): " + (($r.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 5) -join ' / ') }
+    }
+    default { "Unknown fix '$Fix'." }
+}
+'@
+
+# The clipboard can be briefly held by another program (clipboard managers, remote desktop); SetText
+# then fails at once. SetDataObject retries for up to a second.
+function Set-ClipboardText([string]$Text) { [System.Windows.Forms.Clipboard]::SetDataObject($Text, $true, 10, 100) }
+
+function Show-DiagnoseDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Diagnose & Fix"
+    $dlg.Size = New-Object System.Drawing.Size(860, 640)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(700, 480)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblTop = New-Object System.Windows.Forms.Label
+    $lblTop.Location = New-Object System.Drawing.Point(15, 12)
+    $lblTop.Size = New-Object System.Drawing.Size(815, 20)
+    $lblTop.Anchor = "Top, Left, Right"
+    $lblTop.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($lblTop)
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point(15, 38)
+    $lv.Size = New-Object System.Drawing.Size(815, 330)
+    $lv.Anchor = "Top, Left, Right, Bottom"
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
+    [void]$lv.Columns.Add("", 60)
+    [void]$lv.Columns.Add("Check", 140)
+    [void]$lv.Columns.Add("Finding", 590)
+    $dlg.Controls.Add($lv)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(15, 376)
+    $txt.Size = New-Object System.Drawing.Size(815, 170)
+    $txt.Anchor = "Left, Right, Bottom"
+    $txt.Multiline = $true; $txt.ReadOnly = $true; $txt.ScrollBars = "Vertical"
+    $txt.BackColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($txt)
+
+    $btnFix = New-Object System.Windows.Forms.Button
+    $btnFix.Location = New-Object System.Drawing.Point(15, 556)
+    $btnFix.Size = New-Object System.Drawing.Size(330, 30)
+    $btnFix.Anchor = "Left, Bottom"
+    $btnFix.Text = "Fix"
+    $btnFix.Enabled = $false
+    $dlg.Controls.Add($btnFix)
+    Set-FlatButtonStyle $btnFix -Primary $true
+
+    $btnAgain = New-Object System.Windows.Forms.Button
+    $btnAgain.Location = New-Object System.Drawing.Point(530, 556)
+    $btnAgain.Size = New-Object System.Drawing.Size(95, 30)
+    $btnAgain.Anchor = "Right, Bottom"
+    $btnAgain.Text = "Check again"
+    $dlg.Controls.Add($btnAgain)
+    $btnCopy = New-Object System.Windows.Forms.Button
+    $btnCopy.Location = New-Object System.Drawing.Point(632, 556)
+    $btnCopy.Size = New-Object System.Drawing.Size(95, 30)
+    $btnCopy.Anchor = "Right, Bottom"
+    $btnCopy.Text = "Copy results"
+    $dlg.Controls.Add($btnCopy)
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Location = New-Object System.Drawing.Point(735, 556)
+    $btnClose.Size = New-Object System.Drawing.Size(95, 30)
+    $btnClose.Anchor = "Right, Bottom"
+    $btnClose.Text = "Close"
+    $btnClose.DialogResult = "Cancel"
+    $dlg.Controls.Add($btnClose)
+    $dlg.CancelButton = $btnClose
+    foreach ($b in @($btnAgain, $btnCopy, $btnClose)) { Set-FlatButtonStyle $b }
+
+    $st = @{ Run = $null; Results = (New-Object System.Collections.ArrayList); Fixing = $false }
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 250
+
+    $colorFor = @{ OK = [System.Drawing.Color]::DarkGreen; WARN = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
+                   FAIL = [System.Drawing.Color]::DarkRed; INFO = [System.Drawing.Color]::FromArgb(255, 60, 90, 140) }
+    $labelFor = @{ OK = 'OK'; WARN = 'Warning'; FAIL = 'Problem'; INFO = 'Tip' }
+
+    $updateTop = {
+        $n = @{ FAIL = 0; WARN = 0; INFO = 0 }
+        foreach ($r in $st.Results) { if ($n.ContainsKey($r.Status)) { $n[$r.Status]++ } }
+        $busy = [bool]$st.Run
+        $lblTop.Text = $(if ($busy) { "Checking... ($($st.Results.Count) done; the OpenClaw checks take about 15 seconds)" }
+                         elseif ($n.FAIL) { "$($n.FAIL) problem(s), $($n.WARN) warning(s). Select one to see what it means and how to fix it." }
+                         elseif ($n.WARN) { "No problems, $($n.WARN) warning(s). Select one for details." }
+                         else { "All good." + $(if ($n.INFO) { " $($n.INFO) tip(s) below." }) })
+        $lblTop.ForeColor = $(if ($busy) { $colorText } elseif ($n.FAIL) { $colorFor.FAIL } elseif ($n.WARN) { $colorFor.WARN } else { $colorFor.OK })
+    }.GetNewClosure()
+
+    $showSel = {
+        if ($lv.SelectedItems.Count -eq 0) { $btnFix.Enabled = $false; $btnFix.Text = "Fix"; return }
+        $r = $lv.SelectedItems[0].Tag
+        $txt.Text = "$($r.Title): $($r.Finding)`r`n`r`n$($r.Detail)"
+        if ($r.Fix) { $btnFix.Text = $r.FixText; $btnFix.Enabled = -not $st.Fixing -and -not $st.Run }
+        else { $btnFix.Text = "(nothing to fix here)"; $btnFix.Enabled = $false }
+    }.GetNewClosure()
+    $lv.Add_SelectedIndexChanged({ try { & $showSel } catch { Log "DIAG SELECT ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+
+    $start = {
+        if ($st.Run) { return }
+        $lv.Items.Clear(); $st.Results.Clear(); $txt.Text = ''
+        $btnFix.Enabled = $false; $btnAgain.Enabled = $false
+        $st.Run = Start-BackgroundScript -ScriptText $diagChecksSrc -ArgumentList @($TaskName)
+        & $updateTop
+        $timer.Start()
+    }.GetNewClosure()
+
+    $timer.Add_Tick({
+      try {
+        $run = $st.Run
+        if (-not $run) { $timer.Stop(); return }
+        while ($run.NextIndex -lt $run.Output.Count) {
+            $r = $run.Output[$run.NextIndex]; $run.NextIndex++
+            if ($r -isnot [string] -and $r.PSObject.Properties['Kind'] -and $r.Kind -eq 'diag') {
+                [void]$st.Results.Add($r)
+                $it = New-Object System.Windows.Forms.ListViewItem($labelFor[$r.Status])
+                [void]$it.SubItems.Add($r.Title)
+                [void]$it.SubItems.Add($(if ($r.Fix -and $r.Fix -notmatch '^(ui-|open-)') { "$($r.Finding)   [fix available]" } else { $r.Finding }))
+                $it.ForeColor = $colorFor[$r.Status]
+                $it.Tag = $r
+                # Problems first, then warnings, tips, OK -- in the order they arrived within each.
+                $rank = @{ FAIL = 0; WARN = 1; INFO = 2; OK = 3 }
+                $pos = $lv.Items.Count
+                for ($i = 0; $i -lt $lv.Items.Count; $i++) { if ($rank[$lv.Items[$i].Tag.Status] -gt $rank[$r.Status]) { $pos = $i; break } }
+                [void]$lv.Items.Insert($pos, $it)
+            }
+        }
+        if ($run.Async.IsCompleted) {
+            $timer.Stop()
+            try { $run.PS.EndInvoke($run.Async) | Out-Null } catch { Log "DIAG CHECKS ERROR: $($_.Exception.Message)" }
+            foreach ($e in $run.PS.Streams.Error) { Log "DIAG CHECKS ERROR: $e" }
+            $run.PS.Dispose()
+            $st.Run = $null
+            $btnAgain.Enabled = $true
+            Log "Diagnose: $(($st.Results | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ' ')"
+            if ($lv.Items.Count -gt 0 -and $lv.SelectedItems.Count -eq 0) { $lv.Items[0].Selected = $true }
+        }
+        & $updateTop
+      } catch { Log "DIAG TIMER ERROR: $($_.Exception.Message)"; $timer.Stop(); $st.Run = $null; $btnAgain.Enabled = $true }
+    }.GetNewClosure())
+
+    $btnAgain.Add_Click({ try { & $start } catch { Log "DIAG START ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+
+    $btnCopy.Add_Click({
+        try {
+            $lines = @("OpenClaw Diagnose & Fix -- $(Get-Date -Format 'yyyy-MM-dd HH:mm') -- tool v$toolVersion", '')
+            foreach ($it in $lv.Items) { $r = $it.Tag; $lines += ("[{0}] {1}: {2}" -f $labelFor[$r.Status], $r.Title, $r.Finding) }
+            Set-ClipboardText ((Protect-ReportText ($lines -join "`r`n")))
+            $lblTop.Text = "Copied (your Windows user name is replaced with <user>)."
+        } catch { Log "DIAG COPY ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $btnFix.Add_Click({
+      try {
+        if ($lv.SelectedItems.Count -eq 0) { return }
+        $r = $lv.SelectedItems[0].Tag
+        switch ($r.Fix) {
+            'ui-settings' { Show-SettingsDialog; & $start; return }
+            'ui-digests' { Show-DigestViewer; return }
+            'open-folder' { if (Test-Path $r.FixArg) { Start-Process explorer.exe "`"$($r.FixArg)`"" }; return }
+        }
+        $ok = [System.Windows.Forms.MessageBox]::Show("$($r.FixText)?`n`n$($r.Finding)", "Diagnose & Fix", "OKCancel", "Question")
+        if ($ok -ne 'OK') { return }
+        Log "Diagnose fix: $($r.Fix) $($r.FixArg)"
+        $st.Fixing = $true; $btnFix.Enabled = $false; $btnAgain.Enabled = $false
+        $lblTop.Text = "Fixing: $($r.FixText)..."; $lblTop.ForeColor = $colorText
+        $fixRun = Start-BackgroundScript -ScriptText $diagFixSrc -ArgumentList @($r.Fix, $r.FixArg, $TaskName)
+        $ft = New-Object System.Windows.Forms.Timer
+        $ft.Interval = 300
+        $ft.Add_Tick({
+          try {
+            if (-not $fixRun.Async.IsCompleted) { return }
+            $ft.Stop()
+            $err = $null
+            try { $fixRun.PS.EndInvoke($fixRun.Async) | Out-Null } catch { $err = $_.Exception.Message }
+            $out = @($fixRun.Output | ForEach-Object { "$_" })
+            foreach ($e in $fixRun.PS.Streams.Error) { $out += "ERROR: $e" }
+            if ($err) { $out += "ERROR: $err" }
+            if (-not $out) { $out = @("Nothing needed doing -- it had already sorted itself out.") }
+            $fixRun.PS.Dispose()
+            foreach ($l in $out) { Log "  fix: $l" }
+            $st.Fixing = $false
+            [System.Windows.Forms.MessageBox]::Show(($out -join "`n"), "Diagnose & Fix", "OK", $(if ($out -match '^(ERROR|FAILED)') { "Warning" } else { "Information" })) | Out-Null
+            try { Update-WatchdogButton; Invoke-StatusRefresh } catch {}
+            & $start
+          } catch { Log "DIAG FIX TIMER ERROR: $($_.Exception.Message)"; $ft.Stop(); $st.Fixing = $false; $btnAgain.Enabled = $true }
+        }.GetNewClosure())
+        $ft.Start()
+      } catch { Log "DIAG FIX ERROR: $($_.Exception.Message)"; $st.Fixing = $false; $btnAgain.Enabled = $true }
+    }.GetNewClosure())
+
+    $dlg.Add_Shown({ try { & $start } catch { Log "DIAG START ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $dlg.Add_FormClosed({ $timer.Stop(); if ($st.Run) { try { $st.Run.PS.Stop(); $st.Run.PS.Dispose() } catch {} } }.GetNewClosure())
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# --- Report for upstream ---------------------------------------------------------------------------
+# Puts together what an OpenClaw bug report needs -- versions, uptime, freezes and their causes,
+# start-up times, top errors -- from data the watchdog already keeps, with personal details taken
+# out. Shown in an editable box first; nothing is sent anywhere. Never reads openclaw.json.
+function Protect-ReportText([string]$t) {
+    $u = [regex]::Escape($env:USERNAME)
+    $t = $t -replace "(?i)\\Users\\$u\b", '\Users\<user>' -replace "(?i)/Users/$u\b", '/Users/<user>'
+    $t = $t -replace "(?i)\b$([regex]::Escape($env:COMPUTERNAME))\b", '<pc>'
+    $t = $t -replace '(?i)https?://(discord(app)?\.com/api/webhooks|hooks\.slack\.com)/\S+', '<webhook>'
+    $t = $t -replace '[\w.+-]+@[\w-]+\.[\w.-]+', '<email>'
+    $t = $t -replace '(?i)\b(token|key|secret|password|auth|bearer)\b(["'':=\s]+)[^\s"'',;]{8,}', '$1$2<redacted>'
+    $t = $t -replace '\b(sk|xox[abp]|ghp|gho|github_pat)[-_][A-Za-z0-9_-]{10,}', '<redacted>'
+    # Long random-looking strings (tokens, keys): 32+ characters mixing letters and digits.
+    $t = [regex]::Replace($t, '\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b', '<redacted>')
+    $t
+}
+
+function Get-UpstreamReport([string]$OpenClawVersion) {
+    $oc = Join-Path $env:USERPROFILE '.openclaw'
+    $L = New-Object System.Collections.Generic.List[string]
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $cpu = @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)[0]
+    $nodeV = try { "$(& node --version 2>$null)".Trim() } catch { '?' }
+    $L.Add('## Environment')
+    $L.Add("- OpenClaw: $OpenClawVersion")
+    $L.Add("- Node: $nodeV")
+    $L.Add("- Windows: $(if ($os) { "$($os.Caption) build $($os.BuildNumber)" } else { '?' })")
+    if ($cpu) { $L.Add(("- CPU: {0} ({1} cores / {2} threads), RAM {3:N0} GB" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors, ($os.TotalVisibleMemorySize / 1MB))) }
+    $L.Add("- Gateway runs as a Windows scheduled task; numbers below come from openclaw-upgrade-tool v$toolVersion's watchdog, which reads OpenClaw's own log.")
+    $L.Add('')
+
+    try {
+        $hist = Get-OutageHistory
+        $L.Add('## Uptime')
+        foreach ($w in @(@('7 days', 7), @('30 days', 30))) {
+            $u = Get-UptimePercent $hist $w[1]
+            if ($u) { $L.Add(("- {0}: {1:N2}% up, {2} outage(s), {3} down" -f $w[0], $u.Percent, $u.Count, (Format-Minutes $u.DownMinutes))) }
+        }
+        $L.Add('')
+    } catch {}
+
+    # Main-thread stalls: the last 7 days of digests.
+    $digs = @(Get-ChildItem (Join-Path $oc 'logs\daily') -Filter 'openclaw-*.json' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 7 |
+        ForEach-Object { try { Get-Content $_.FullName -Raw | ConvertFrom-Json } catch {} })
+    if ($digs) {
+        $L.Add('## Main-thread stalls (`main-thread stall: elapsedMs=` lines)')
+        $L.Add('| Day | Stalls | Frozen total | Per hour | Longest |')
+        $L.Add('|---|---|---|---|---|')
+        foreach ($d in $digs) {
+            $h = [math]::Max(1.0, ([datetime]$d.lastAt - [datetime]$d.firstAt).TotalHours)
+            $L.Add(("| {0} | {1} | {2:N0} s | {3:N0} s | {4:N1} s |" -f $d.date, $d.stalls.count, [double]$d.stalls.totalSec, ([double]$d.stalls.totalSec / $h), [double]$d.stalls.longestSec))
+        }
+        $L.Add('')
+        $hot = @{}
+        foreach ($d in $digs) { foreach ($s in @($d.hotSpots)) { if ($s.frame) { $k = Format-DigestFrame $s.frame; $hot[$k] = [double]$hot[$k] + [double]$s.sec } } }
+        if ($hot.Count) {
+            $tot = ($hot.Values | Measure-Object -Sum).Sum
+            $L.Add('Top self-time frames in `main-thread stall profile` lines over those days:')
+            foreach ($e in ($hot.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 8)) {
+                $L.Add(("- {0:N0}%  ``{1}``" -f (100 * $e.Value / $tot), $e.Key))
+            }
+            $L.Add('')
+        }
+    }
+
+    $sh = Join-Path $oc 'logs\startup-history.csv'
+    $starts = @(if (Test-Path $sh) { Import-Csv $sh | Select-Object -Last 8 })
+    if ($starts) {
+        $L.Add('## Gateway start-ups (`startup phase: ready` total, slowest `plugins.gateway-load.plugin.*`)')
+        $L.Add('| Ready at | Took | Slowest plugins |')
+        $L.Add('|---|---|---|')
+        foreach ($s in $starts) {
+            $sec = [double]$s.seconds
+            $L.Add(("| {0} | {1}m {2:00}s | {3} ({4} s) |" -f $s.ready, [math]::Floor($sec / 60), ($sec % 60), ($s.slowestPlugins -replace '\+', ', '), $s.slowestPluginSec))
+        }
+        $L.Add('')
+    }
+
+    $today = @($digs | Select-Object -Last 1)[0]
+    if ($today -and $today.errors -and @($today.errors.top).Count) {
+        $L.Add("## Most frequent errors on $($today.date) ($($today.errors.count) errors, $($today.errors.warnCount) warnings)")
+        foreach ($e in @($today.errors.top | Select-Object -First 8)) { $L.Add(("- {0}x  ``{1}``" -f $e.count, $e.msg)) }
+        $L.Add('')
+    }
+    Protect-ReportText ($L -join "`r`n")
+}
+
+function Show-UpstreamReport {
+    $ver = "$($lblCurrent.Text -replace '^Current version:\s*(OpenClaw\s+)?', '')"
+    if ($ver -match 'checking|could not') { $ver = '?' }
+    $text = Get-UpstreamReport $ver
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Report for OpenClaw upstream"
+    $dlg.Size = New-Object System.Drawing.Size(860, 680)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(640, 420)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location = New-Object System.Drawing.Point(15, 10)
+    $lbl.Size = New-Object System.Drawing.Size(815, 34)
+    $lbl.Anchor = "Top, Left, Right"
+    $lbl.Text = "What OpenClaw's developers usually ask for, from the data the watchdog keeps. Your user name, PC name, e-mail addresses, webhook URLs and anything that looks like a token or key are taken out; openclaw.json is never read. Edit freely, then copy it into an issue."
+    $dlg.Controls.Add($lbl)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(15, 48)
+    $txt.Size = New-Object System.Drawing.Size(815, 538)
+    $txt.Anchor = "Top, Left, Right, Bottom"
+    $txt.Multiline = $true; $txt.ScrollBars = "Both"; $txt.WordWrap = $false
+    $txt.Font = New-Object System.Drawing.Font("Consolas", 9)
+    $txt.Text = $text
+    $dlg.Controls.Add($txt)
+
+    $btnCopyR = New-Object System.Windows.Forms.Button
+    $btnCopyR.Location = New-Object System.Drawing.Point(15, 596)
+    $btnCopyR.Size = New-Object System.Drawing.Size(130, 30)
+    $btnCopyR.Anchor = "Left, Bottom"
+    $btnCopyR.Text = "Copy"
+    $dlg.Controls.Add($btnCopyR)
+    Set-FlatButtonStyle $btnCopyR -Primary $true
+    $btnIssues = New-Object System.Windows.Forms.Button
+    $btnIssues.Location = New-Object System.Drawing.Point(155, 596)
+    $btnIssues.Size = New-Object System.Drawing.Size(200, 30)
+    $btnIssues.Anchor = "Left, Bottom"
+    $btnIssues.Text = "Open OpenClaw's issue list"
+    $dlg.Controls.Add($btnIssues)
+    $btnCloseR = New-Object System.Windows.Forms.Button
+    $btnCloseR.Location = New-Object System.Drawing.Point(735, 596)
+    $btnCloseR.Size = New-Object System.Drawing.Size(95, 30)
+    $btnCloseR.Anchor = "Right, Bottom"
+    $btnCloseR.Text = "Close"
+    $btnCloseR.DialogResult = "Cancel"
+    $dlg.Controls.Add($btnCloseR)
+    $dlg.CancelButton = $btnCloseR
+    foreach ($b in @($btnIssues, $btnCloseR)) { Set-FlatButtonStyle $b }
+
+    $btnCopyR.Add_Click({ try { Set-ClipboardText ($txt.Text); $btnCopyR.Text = "Copied" } catch { Log "REPORT COPY ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    # Opens the issue list, not a pre-filled new issue: the text goes in by paste, never in a URL.
+    $btnIssues.Add_Click({ Start-Process 'https://github.com/openclaw/openclaw/issues?q=is%3Aissue+is%3Aopen+windows' })
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+$btnDiagnose.Add_Click({ try { Show-DiagnoseDialog } catch { Log "DIAGNOSE ERROR: $($_.Exception.Message)" } })
+$btnReport.Add_Click({ try { Show-UpstreamReport } catch { Log "REPORT ERROR: $($_.Exception.Message)" } })
 
 $btnUpgrade.Add_Click({
   try {

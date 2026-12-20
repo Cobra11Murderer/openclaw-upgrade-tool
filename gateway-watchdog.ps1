@@ -39,6 +39,9 @@ Behavior:
   line and a row in logs\startup-history.csv; one that took $SlowStartupMin+ minutes also sends a
   notification naming the plugins that held it up. -SlowStartupMin 0 turns that off.
 - Logs VERSION lines when the installed OpenClaw changes.
+- Watched OpenClaw issues (listed by the upgrade tool in upgrade-tool-issues.json): every 6 hours
+  while the gateway is up, notifies when one is closed or reopened, and names the first release
+  whose notes mention it or the pull request that fixed it. -IssuesOnly checks them right away.
 - If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
 
 Toast notifications use the BurntToast module if it's installed, otherwise Windows' own toast
@@ -83,7 +86,10 @@ param(
     # Just print the before/after comparison for every known upgrade as JSON and exit (used by the
     # upgrade tool's Uptime window). -RunsLog adds the upgrade tool's own run log as a source.
     [switch]$ImpactOnly,
-    [string]$RunsLog = ''
+    [string]$RunsLog = '',
+    # Just check the watched OpenClaw issues now, record what changed (no notifications) and print
+    # it as JSON (used by the upgrade tool's Watched Issues window).
+    [switch]$IssuesOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -442,6 +448,171 @@ function Get-UpgradeImpact([switch]$LastOnly) {
     }
 }
 
+# --- Watched OpenClaw issues --------------------------------------------------------------------
+# The upgrade tool keeps a list of OpenClaw GitHub issues in upgrade-tool-issues.json (by default
+# #211588, the plugin-loading stalls, and #170956, Windows restarts and updates). Every 6 hours while
+# the gateway is up, or on demand (-IssuesOnly), each one is checked: closed (and why) or reopened,
+# and the first release whose notes mention it -- or, once it's closed as fixed, the first release
+# that lists the pull request or commit that closed it. An issue's first check only records where
+# it stands, so adding an old issue doesn't announce its history.
+$issuesFile = "$env:USERPROFILE\.openclaw\upgrade-tool-issues.json"
+$ghRepo = 'openclaw/openclaw'
+function Get-GitHubJson([string]$url) {
+    Invoke-RestMethod -Uri $url -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool'; 'Accept' = 'application/vnd.github+json' } -TimeoutSec 15
+}
+# OpenClaw's stable releases (since about 2026.12.6) carry only links in their GitHub release body;
+# the notes are in CHANGELOG/<version>.md. Same as in upgrade-gui.ps1 ($releaseNotesSrc) -- keep the
+# two in step.
+function Get-ReleaseNotesText($rel) {
+    $body = "$($rel.body)"
+    $m = [regex]::Match($body, 'https://raw\.githubusercontent\.com/openclaw/openclaw/[\w./-]+/CHANGELOG/[\w.-]+\.md')
+    if ($m.Success) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($m.Value)
+            $req.UserAgent = 'OpenClawUpgradeTool'; $req.Timeout = 15000; $req.ReadWriteTimeout = 15000
+            $resp = $req.GetResponse()
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $t = $sr.ReadToEnd(); $sr.Dispose(); $resp.Close()
+            if ($t.Trim()) { return $t }
+        } catch {}
+    }
+    $body
+}
+function Set-IssueField($i, [string]$name, $value) { $i | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
+function Get-IssueField($i, [string]$name) { if ($i.PSObject.Properties[$name]) { $i.$name } else { $null } }
+# pwsh 7 turns ISO dates in JSON into DateTime, Windows PowerShell leaves them as text.
+function ConvertTo-IsoText($v) { if ($null -eq $v -or "$v" -eq '') { '' } elseif ($v -is [datetime]) { $v.ToUniversalTime().ToString('o') } else { "$v" } }
+# The first of $refs ('#123' or a 7-character commit) found in release notes, with the item it's in.
+function Find-IssueRef([string]$text, [string[]]$refs) {
+    foreach ($ref in $refs) {
+        $pat = if ($ref -match '^#(\d+)$') { "(?<![\w#])#$($Matches[1])(?!\d)|/(?:issues|pull)/$($Matches[1])(?!\d)" } else { "(?<![0-9a-f])$ref" }
+        $m = [regex]::Match($text, $pat)
+        if (-not $m.Success) { continue }
+        $quote = ''
+        $lines = $text.Substring(0, $m.Index) -split "`r?`n"
+        for ($k = $lines.Count - 1; $k -ge [math]::Max(0, $lines.Count - 40); $k--) {
+            if ($lines[$k] -match '^ ?[-*]\s+(.+)$') { $quote = $Matches[1]; break }
+        }
+        $quote = (($quote -replace '\[([^\]]+)\]\([^)]+\)', '$1') -replace '\s*\(#\d+[^)]*\).*$', '').Trim()
+        if ($quote.Length -gt 200) { $quote = $quote.Substring(0, 197) + '...' }
+        return [pscustomobject]@{ Ref = $ref; Quote = $quote }
+    }
+    $null
+}
+function Get-PlainVer3([string]$v) { if ($v -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+# Checks every watched issue, saves what it found, and returns one event per issue that changed.
+function Update-WatchedIssues {
+    $w = $null
+    if (Test-Path $issuesFile) { $w = Get-Content $issuesFile -Raw -ErrorAction Stop | ConvertFrom-Json }
+    if (-not $w -or -not @($w.issues).Count) { return }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $installed = ''
+    try { $installed = "$((Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw | ConvertFrom-Json).version)" } catch {}
+    $rels = $null; $relText = @{}
+    foreach ($i in @($w.issues)) {
+        $n = 0; [void][int]::TryParse("$($i.number)", [ref]$n)
+        if ($n -le 0) { continue }
+        try { $g = Get-GitHubJson "https://api.github.com/repos/$ghRepo/issues/$n" }
+        catch { Set-IssueField $i 'error' "$($_.Exception.Message)"; continue }
+        $first = -not (Get-IssueField $i 'checked')
+        $state = "$($g.state)"; $reason = "$($g.state_reason)"
+        if ($g.pull_request -and $g.pull_request.merged_at) { $state = 'closed'; $reason = 'merged' }
+        $prev = "$(Get-IssueField $i 'state')"; $prevReason = "$(Get-IssueField $i 'reason')"
+        Set-IssueField $i 'title' "$($g.title)"; Set-IssueField $i 'url' "$($g.html_url)"
+        Set-IssueField $i 'state' $state; Set-IssueField $i 'reason' $reason; Set-IssueField $i 'comments' ([int]$g.comments)
+        Set-IssueField $i 'updated' (ConvertTo-IsoText $g.updated_at); Set-IssueField $i 'closed' (ConvertTo-IsoText $g.closed_at)
+        Set-IssueField $i 'checked' (Get-Date).ToString('o'); Set-IssueField $i 'error' ''
+        if ($null -eq (Get-IssueField $i 'seenComments')) { Set-IssueField $i 'seenComments' ([int]$g.comments) }
+        $msgs = New-Object System.Collections.ArrayList
+        if (-not $first -and $prev -and ($prev -ne $state -or ($state -eq 'closed' -and $prevReason -ne $reason))) {
+            if ($state -eq 'closed') {
+                $how = switch ($reason) { 'completed' { 'closed as fixed' } 'merged' { 'merged' } 'not_planned' { 'closed as not planned' } 'duplicate' { 'closed as a duplicate' } default { 'closed' } }
+                [void]$msgs.Add("It was $how.")
+            } else { [void]$msgs.Add("It was reopened.") }
+        }
+        # What to look for in release notes. An open issue's number also turns up in "Related #n"
+        # notes, which aren't fixes, so once it's closed as fixed: the pull requests and commits that
+        # closed it (from its timeline), falling back to its own number if none are linked.
+        $refs = @("#$n")
+        $fixed = ($state -eq 'closed' -and $reason -in 'completed', 'merged')
+        if ($fixed) {
+            $fr = Get-IssueField $i 'fixRefs'
+            if ($null -eq $fr) {
+                try {
+                    $fr = @(); $page = 1
+                    do {
+                        $raw = Get-GitHubJson "https://api.github.com/repos/$ghRepo/issues/$n/timeline?per_page=100&page=$page"
+                        $evs = @($raw | ForEach-Object { $_ })
+                        foreach ($ev in $evs) {
+                            if ($ev.event -eq 'cross-referenced' -and $ev.source.issue.pull_request -and $ev.source.issue.pull_request.merged_at -and
+                                "$($ev.source.issue.repository.full_name)" -eq $ghRepo) { $fr += "#$($ev.source.issue.number)" }
+                            elseif ($ev.event -in 'closed', 'referenced' -and $ev.commit_id -and "$($ev.commit_url)" -match "/repos/$ghRepo/") { $fr += "$($ev.commit_id)".Substring(0, 7) }
+                        }
+                        $page++
+                    } while ($evs.Count -eq 100 -and $page -le 5)
+                    $fr = @($fr | Select-Object -Unique)
+                    Set-IssueField $i 'fixRefs' $fr
+                    Set-IssueField $i 'scanned' @()
+                } catch { $fr = @() }
+            }
+            if (@($fr).Count) { $refs = @($fr) }
+        } elseif ($null -ne (Get-IssueField $i 'fixRefs')) {
+            # Reopened: back to looking for its own number.
+            $i.PSObject.Properties.Remove('fixRefs'); Set-IssueField $i 'scanned' @()
+            foreach ($f in 'fixedIn', 'betaIn', 'fixQuote') { Set-IssueField $i $f '' }
+        }
+        if ($null -eq $rels) {
+            $raw = Get-GitHubJson "https://api.github.com/repos/$ghRepo/releases?per_page=20"
+            $rels = @($raw | ForEach-Object { $_ } | Where-Object { -not $_.draft -and $_.published_at } | Sort-Object { [datetime]$_.published_at })
+        }
+        $scanned = New-Object System.Collections.ArrayList
+        foreach ($t in @(Get-IssueField $i 'scanned')) { if ($t) { [void]$scanned.Add("$t") } }
+        $created = [datetime]::MinValue
+        try { $created = [datetime]$g.created_at } catch {}
+        $betaMsg = $null; $stableNow = $false
+        foreach ($r in $rels) {
+            $tag = "$($r.tag_name)"
+            if ($scanned.Contains($tag)) { continue }
+            [void]$scanned.Add($tag)
+            if ([datetime]$r.published_at -lt $created) { continue }
+            if (-not $relText.ContainsKey($tag)) { $relText[$tag] = Get-ReleaseNotesText $r }
+            $hit = Find-IssueRef $relText[$tag] $refs
+            if (-not $hit) { continue }
+            $ver = $tag -replace '^v', ''
+            $q = $(if ($hit.Quote) { " (`"$($hit.Quote)`")" } else { '' })
+            if (-not $fixed) {
+                if (-not (Get-IssueField $i 'mentionIn')) {
+                    Set-IssueField $i 'mentionIn' $ver; Set-IssueField $i 'mentionQuote' $hit.Quote
+                    if (-not $first) { [void]$msgs.Add("OpenClaw $ver's notes mention it, though it's still open$q.") }
+                }
+            } elseif ($r.prerelease) {
+                if (-not (Get-IssueField $i 'betaIn') -and -not (Get-IssueField $i 'fixedIn')) {
+                    Set-IssueField $i 'betaIn' $ver
+                    if (-not $first) { $betaMsg = "The fix is in the beta $ver, not in a stable release yet$q." }
+                }
+            } elseif (-not (Get-IssueField $i 'fixedIn')) {
+                Set-IssueField $i 'fixedIn' $ver; Set-IssueField $i 'fixQuote' $hit.Quote; $stableNow = $true
+                $have = $(if ($installed -and (Get-PlainVer3 $installed) -ge (Get-PlainVer3 $ver)) { " You have it ($installed)." } elseif ($installed) { " You have $installed, so upgrade to get it." } else { '' })
+                if (-not $first) { [void]$msgs.Add("The fix is in OpenClaw $ver$q.$have") }
+            }
+        }
+        Set-IssueField $i 'scanned' @($scanned | Select-Object -Last 60)
+        if ($betaMsg -and -not $stableNow) { [void]$msgs.Add($betaMsg) }
+        # Where it stood when first seen; the upgrade tool shows later changes as news (same format
+        # as Get-IssueSig in upgrade-gui.ps1 -- keep them in step).
+        if ($first) { Set-IssueField $i 'seenStatus' ('{0}|{1}|{2}|{3}|{4}' -f $state, $reason, (Get-IssueField $i 'fixedIn'), (Get-IssueField $i 'betaIn'), (Get-IssueField $i 'mentionIn')) }
+        if ($fixed -and $msgs.Count -and "$($msgs[0])" -like 'It was*' -and -not (Get-IssueField $i 'fixedIn') -and -not (Get-IssueField $i 'betaIn')) {
+            [void]$msgs.Add("It isn't in a release yet; you'll be told when it is.")
+        }
+        if ($msgs.Count) {
+            $t = "$($g.title)"; if ($t.Length -gt 100) { $t = $t.Substring(0, 97) + '...' }
+            [pscustomobject]@{ Number = $n; Title = "OpenClaw issue #$n"; Text = "$($msgs -join ' ') ($t)"; Url = "$($g.html_url)" }
+        }
+    }
+    $w | Add-Member -NotePropertyName lastCheck -NotePropertyValue (Get-Date).ToString('o') -Force
+    ($w | ConvertTo-Json -Depth 6) | Set-Content -Path $issuesFile -Encoding UTF8
+}
+
 if ($ImpactOnly) {
     try { ConvertTo-Json -InputObject @(Get-UpgradeImpact) -Depth 5 -Compress } catch { Write-Output ("ERROR: " + $_.Exception.Message) }
     exit 0
@@ -453,8 +624,12 @@ if ($ImpactOnly) {
 # reading stale state and both firing a restart. Confirmed live: multiple restart attempts
 # within under two minutes despite the cooldown below, because two instances each read
 # lastRestartAttempt as null before either had written it back.
-$mutex = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog')
-if (-not $mutex.WaitOne(0)) {
+# An elevated upgrade tool can hold the mutex too; if this run can't even open it, another run has it.
+try { $mutex = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog') } catch { if ($IssuesOnly) { 'ERROR: the watchdog is busy -- try again in a minute' }; exit 0 }
+$got = $false
+try { $got = $mutex.WaitOne($(if ($IssuesOnly) { 60000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) {
+    if ($IssuesOnly) { 'ERROR: the watchdog is busy -- try again in a minute' }
     exit 0
 }
 try {
@@ -515,6 +690,16 @@ function Send-Alert([string]$event, [string]$title, [string]$text) {
         $null = Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 10
         Write-Log "alert sent ($event): $title"
     } catch { Write-Log "alert failed ($event): $($_.Exception.Message)" }
+}
+
+if ($IssuesOnly) {
+    try {
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        $evs = @(Update-WatchedIssues)
+        foreach ($ev in $evs) { Write-Log "ISSUE: #$($ev.Number) $($ev.Text)" }
+        ConvertTo-Json -InputObject ([pscustomobject]@{ ok = $true; events = $evs }) -Depth 4 -Compress
+    } catch { "ERROR: $($_.Exception.Message)" }
+    exit 0
 }
 
 # Main-thread stalls in OpenClaw's own log over the last $Minutes minutes. Short stalls (1-3 s)
@@ -927,6 +1112,21 @@ if ($up) {
             Write-Log "version check failed: $($_.Exception.Message)"
         }
     }
+
+    # Watched OpenClaw issues, every 6 hours while the gateway is up.
+    try {
+        $iw = $null
+        if (Test-Path $issuesFile) { $iw = Get-Content $issuesFile -Raw | ConvertFrom-Json }
+        $lastIss = $null
+        if ($iw -and $iw.PSObject.Properties['lastCheck'] -and $iw.lastCheck) { try { $lastIss = [datetime]$iw.lastCheck } catch {} }
+        if ($iw -and @($iw.issues).Count -and (-not $lastIss -or ($now - $lastIss).TotalHours -ge 6)) {
+            foreach ($ev in @(Update-WatchedIssues)) {
+                Write-Log "ISSUE: #$($ev.Number) $($ev.Text)"
+                Send-Toast $ev.Title ($ev.Text -replace '\s*\("[^"]*"\)', '')
+                Send-Alert 'issues' $ev.Title "$($ev.Text)`n$($ev.Url)"
+            }
+        }
+    } catch { Write-Log "watched issues check failed: $($_.Exception.Message)" }
 } else {
     $firstFailure = ($state.lastKnownUp -ne $false -or -not $state.downSince)
     if ($firstFailure) {

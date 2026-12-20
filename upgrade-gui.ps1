@@ -133,7 +133,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.14.0"
+$toolVersion = "1.15.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -487,28 +487,36 @@ $form.Controls.Add($lblVersionFooter)
 
 $linkAbout = New-Object System.Windows.Forms.LinkLabel
 $linkAbout.Location = New-Object System.Drawing.Point(70, 619)
-$linkAbout.Size = New-Object System.Drawing.Size(50, 20)
+$linkAbout.Size = New-Object System.Drawing.Size(37, 20)
 $linkAbout.Text = "About"
 $linkAbout.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkAbout)
 
 $linkTour = New-Object System.Windows.Forms.LinkLabel
-$linkTour.Location = New-Object System.Drawing.Point(125, 619)
-$linkTour.Size = New-Object System.Drawing.Size(85, 20)
+$linkTour.Location = New-Object System.Drawing.Point(109, 619)
+$linkTour.Size = New-Object System.Drawing.Size(68, 20)
 $linkTour.Text = "Take a Tour"
 $linkTour.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkTour)
 
 $linkUptime = New-Object System.Windows.Forms.LinkLabel
 $linkSettings = New-Object System.Windows.Forms.LinkLabel
-$linkSettings.Location = New-Object System.Drawing.Point(215, 619)
-$linkSettings.Size = New-Object System.Drawing.Size(55, 20)
+$linkSettings.Location = New-Object System.Drawing.Point(180, 619)
+$linkSettings.Size = New-Object System.Drawing.Size(49, 20)
 $linkSettings.Text = "Settings"
 $linkSettings.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkSettings)
 
-$linkUptime.Location = New-Object System.Drawing.Point(275, 619)
-$linkUptime.Size = New-Object System.Drawing.Size(120, 20)
+# Watched OpenClaw issues (Show-WatchedIssues); bold with a count while there's news.
+$linkIssues = New-Object System.Windows.Forms.LinkLabel
+$linkIssues.Location = New-Object System.Drawing.Point(231, 619)
+$linkIssues.Size = New-Object System.Drawing.Size(56, 20)
+$linkIssues.Text = "Issues"
+$linkIssues.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($linkIssues)
+
+$linkUptime.Location = New-Object System.Drawing.Point(289, 619)
+$linkUptime.Size = New-Object System.Drawing.Size(106, 20)
 $linkUptime.Text = "Uptime history"
 $linkUptime.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkUptime)
@@ -2720,7 +2728,7 @@ $alertConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-alerts.jso
 function Get-AlertConfig {
     $c = $null
     try { if (Test-Path $alertConfigFile) { $c = Get-Content $alertConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json } } catch {}
-    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true }
+    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true }
     if ($c -and $c.events) { foreach ($k in @($events.Keys)) { if ($c.events.PSObject.Properties[$k]) { $events[$k] = [bool]$c.events.$k } } }
     [pscustomobject]@{ Webhook = $(if ($c -and $c.webhook) { "$($c.webhook)" } else { '' }); Events = $events }
 }
@@ -3246,7 +3254,7 @@ function Save-WatchdogPrefs($p) { ($p | ConvertTo-Json) | Set-Content -Path $wat
 function Show-SettingsDialog {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "OpenClaw Upgrade - Settings"
-    $dlg.Size = New-Object System.Drawing.Size(600, 790)
+    $dlg.Size = New-Object System.Drawing.Size(600, 814)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
@@ -3297,7 +3305,7 @@ function Show-SettingsDialog {
 
     # Phone alerts
     $alertCfg = Get-AlertConfig
-    $g3 = & $mk GroupBox $dlg 12 290 560 200 "Phone alerts (Discord webhook)"
+    $g3 = & $mk GroupBox $dlg 12 290 560 224 "Phone alerts (Discord webhook)"
     $lblHook = & $mk Label $g3 12 24 95 20 "Webhook URL:"
     $txtHook = & $mk TextBox $g3 110 21 340 22 $null
     $txtHook.UseSystemPasswordChar = $true
@@ -3305,7 +3313,8 @@ function Show-SettingsDialog {
     $lblHookState = & $mk Label $g3 110 46 440 18 $(if ($alertCfg.Webhook) { "A webhook is saved (encrypted for your Windows account). Paste a new one to replace it." } else { "Not set up. In Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy URL." })
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
     $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
-                @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'))
+                @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'),
+                @('issues', 'Watched issues'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
         $x = 12 + ($i % 4) * 137; $y = 72 + [math]::Floor($i / 4) * 24
@@ -3313,17 +3322,17 @@ function Show-SettingsDialog {
         $c.Checked = [bool]$alertCfg.Events[$evDefs[$i][0]]
         $evChecks[$evDefs[$i][0]] = $c
     }
-    $btnTest = & $mk Button $g3 12 128 120 26 "Send test"
-    $btnRemove = & $mk Button $g3 138 128 120 26 "Remove webhook"
+    $btnTest = & $mk Button $g3 12 152 120 26 "Send test"
+    $btnRemove = & $mk Button $g3 138 152 120 26 "Remove webhook"
     Set-FlatButtonStyle $btnTest; Set-FlatButtonStyle $btnRemove
     $btnRemove.Enabled = [bool]$alertCfg.Webhook
-    $lblTest = & $mk Label $g3 265 133 285 20 ""
+    $lblTest = & $mk Label $g3 265 157 285 20 ""
     $lblTest.Font = $small
-    $lblAlertNote = & $mk Label $g3 12 160 540 34 "The watchdog sends these too, so they arrive even when this tool isn't running. Alerts include this PC's name; the webhook URL is never logged."
+    $lblAlertNote = & $mk Label $g3 12 184 540 34 "The watchdog sends these too, so they arrive even when this tool isn't running. Alerts include this PC's name; the webhook URL is never logged."
     $lblAlertNote.ForeColor = $gray; $lblAlertNote.Font = $small
 
     # Weekly report
-    $g4 = & $mk GroupBox $dlg 12 496 560 120 "Weekly report"
+    $g4 = & $mk GroupBox $dlg 12 520 560 120 "Weekly report"
     $chkReport = & $mk CheckBox $g4 12 22 160 22 "Weekly health report on"
     $cmbDay = & $mk ComboBox $g4 175 21 105 22 $null
     $cmbDay.DropDownStyle = "DropDownList"
@@ -3347,7 +3356,7 @@ function Show-SettingsDialog {
 
     # Gateway watchdog
     $wdPrefs = Get-WatchdogPrefs
-    $g5 = & $mk GroupBox $dlg 12 622 560 82 "Gateway watchdog"
+    $g5 = & $mk GroupBox $dlg 12 646 560 82 "Gateway watchdog"
     $chkPreempt = & $mk CheckBox $g5 12 22 352 22 "Restart the gateway early when it has been struggling for"
     $numPreempt = & $mk NumericUpDown $g5 366 22 50 22 $null
     $numPreempt.Minimum = 10; $numPreempt.Maximum = 120; $numPreempt.Increment = 5; $numPreempt.Value = [int]$wdPrefs.preemptAfterMin
@@ -3358,8 +3367,8 @@ function Show-SettingsDialog {
     $syncPre = { foreach ($c in @($numPreempt, $lblPreMin)) { $c.Enabled = $chkPreempt.Checked } }.GetNewClosure()
     $chkPreempt.Add_CheckedChanged($syncPre); & $syncPre
 
-    $btnSave = & $mk Button $dlg 372 714 95 28 "Save"
-    $btnCancel = & $mk Button $dlg 477 714 95 28 "Cancel"
+    $btnSave = & $mk Button $dlg 372 738 95 28 "Save"
+    $btnCancel = & $mk Button $dlg 477 738 95 28 "Cancel"
     Set-FlatButtonStyle $btnSave $true; Set-FlatButtonStyle $btnCancel
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnCancel
@@ -3506,8 +3515,10 @@ $form.Add_Shown({
         $btnDiagnose.Enabled = $true
         $btnPluginTimes.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
+        try { Initialize-WatchedIssues; Update-IssuesLink } catch { Log "WATCHED ISSUES START ERROR: $($_.Exception.Message)" }
+        # First launch: Quick setup (which offers the tour) instead of going straight into the tour.
         if (-not $script:tourShownBefore -and $form.Visible) {
-            try { Show-Tour } catch { Log "AUTO-TOUR ERROR: $($_.Exception.Message)" }
+            try { Show-QuickSetup } catch { Log "QUICK SETUP ERROR: $($_.Exception.Message)" }
         }
         Log "Shown handler completed"
     } catch {
@@ -4115,7 +4126,71 @@ function Confirm-OtherOpenClawProcesses([string]$Action) {
 # version's release notes. Nothing changes until "Upgrade" is pressed there, so it's also the
 # dry run. It replaces the separate "close other OpenClaw programs?" prompt for these two jobs.
 # The version shown is the version installed: "latest" is resolved here and passed on pinned.
-$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + @'
+# OpenClaw's stable releases (since about 2026.12.6) carry only links in their GitHub release body:
+# the notes themselves are in CHANGELOG/<version>.md, linked from it. Betas still have them inline.
+# The watchdog has its own copy of Get-ReleaseNotesText (it must run on its own) -- keep them in step.
+$releaseNotesSrc = @'
+function Get-ReleaseNotesText($rel) {
+    $body = "$($rel.body)"
+    $m = [regex]::Match($body, 'https://raw\.githubusercontent\.com/openclaw/openclaw/[\w./-]+/CHANGELOG/[\w.-]+\.md')
+    if ($m.Success) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($m.Value)
+            $req.UserAgent = 'OpenClawUpgradeTool'; $req.Timeout = 15000; $req.ReadWriteTimeout = 15000
+            $resp = $req.GetResponse()
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $t = $sr.ReadToEnd(); $sr.Dispose(); $resp.Close()
+            if ($t.Trim()) { return $t }
+        } catch {}
+    }
+    $body
+}
+$noteLinkOnly = '^(\[[^\]]+\]\(https?://[^)]+\)[\s,.;]*)+$'
+# Every top-level "- " item, with the headings it sits under. Its indented follow-on lines and any
+# "Technical details" note after it go in More; PR/commit link lines and Thanks lines are dropped.
+function Get-NoteItems([string]$Text) {
+    $Text = [regex]::Replace($Text, '(?s)<!--.*?-->', '')
+    $items = New-Object System.Collections.ArrayList
+    $heads = @{}; $cur = $null
+    foreach ($l in ($Text -split "`r?`n")) {
+        if ($l -match '^(#{1,6})\s+(.*)$') {
+            $ht = $Matches[2].Trim(); $lvl = $Matches[1].Length
+            if ($ht -match '(?i)^technical details') { continue }
+            $heads[$lvl] = $ht
+            foreach ($k in @($heads.Keys)) { if ($k -gt $lvl) { $heads.Remove($k) } }
+            $cur = $null; continue
+        }
+        if ($l -match '^ ?[-*]\s+(.+)$') {
+            $cur = [pscustomobject]@{ Head = (@($heads.Keys | Sort-Object | ForEach-Object { $heads[$_] }) -join ' / '); Text = $Matches[1].Trim(); More = '' }
+            [void]$items.Add($cur); continue
+        }
+        $t = $l.Trim()
+        if (-not $cur -or -not $t -or $t -match '^Thanks\b' -or $t -match $noteLinkOnly) { continue }
+        $cur.More += ' ' + $t
+    }
+    $items
+}
+# The notes as plain text for the pre-flight window: no HTML comments, Thanks lines, link-only
+# lines or "Technical details" notes; links reduced to their text; blank lines only before headings
+# and plain paragraphs, not between list items.
+function Format-NotesForDisplay([string]$Text) {
+    $Text = [regex]::Replace($Text, '(?s)<!--.*?-->', '')
+    $out = New-Object System.Collections.Generic.List[string]; $skip = $false; $blank = $true
+    foreach ($l in ($Text -split "`r?`n")) {
+        $t = $l.Trim()
+        if ($l -match '^#{1,6}\s') { $skip = ($t -match '(?i)technical details'); if ($skip) { continue } }
+        elseif ($skip) { if ($l -match '^[-*]\s') { $skip = $false } else { continue } }
+        if ($t -match '^Thanks\b' -or $t -match $noteLinkOnly) { continue }
+        if (-not $t) { $blank = $true; continue }
+        if ($blank -and $out.Count -and $l -notmatch '^\s*[-*]\s|^\s{2,}\S') { $out.Add('') }
+        $blank = $false
+        $out.Add(($l.TrimEnd() -replace '\[([^\]]+)\]\(https?://[^)]+\)', '$1'))
+    }
+    ($out -join "`n").Trim()
+}
+'@
+
+$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + $releaseNotesSrc + @'
 
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -4144,6 +4219,7 @@ function Test-VersionRange([string]$range, [version]$v) {
 }
 $warn = 0
 function Warn([string]$m) { $script:warn++; "  ! $m" }
+$notesCache = @{}
 
 $installed = $null
 try { $installed = "$((Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw | ConvertFrom-Json).version)" } catch {}
@@ -4244,21 +4320,24 @@ if ($tv -and (-not $iv -or $tv -gt $iv)) {
         $span = @($rels | Where-Object { $rv = Get-PlainVersion "$($_.tag_name)"; $rv -and $rv -le $tv -and (-not $iv -or $rv -gt $iv) } | Sort-Object { Get-PlainVersion "$($_.tag_name)" })
         if (-not $span) { "  --  no GitHub releases found in that range" }
         foreach ($r in $span) {
-            $breaking = @(); $notable = @(); $inBreaking = $false
-            foreach ($l in ("$($r.body)" -split "`r?`n")) {
-                $t = $l.Trim()
-                if ($t -match '^#{1,6}\s') { $inBreaking = ($t -match '(?i)breaking'); continue }
-                if (-not $t) { continue }
-                $item = ($t -replace '^[-*]\s+', '') -replace '\s*\(#\d+\).*$', ''
+            $text = Get-ReleaseNotesText $r
+            $notesCache["$($r.tag_name)"] = $text
+            $breaking = @(); $winItems = @(); $otherItems = @()
+            foreach ($it in (Get-NoteItems $text)) {
+                $item = $it.Text -replace '\s*\(#\d+[^)]*\).*$', ''
                 if ($item.Length -gt 150) { $item = $item.Substring(0, 147) + '...' }
-                if ($inBreaking -or $t -match '(?i)\bbreaking\b') { $breaking += $item }
-                elseif ($t -match '(?i)\bwindows\b|\bmigrat|\bschema\b|\bnode\s*(\d+|version)|requires\b') { $notable += $item }
+                $all = "$($it.Text) $($it.More)"
+                # "breaking" alone isn't enough: "fixes updates breaking links" is a fix, not a breaking change.
+                if ($it.Head -match '(?i)breaking' -or $it.Text -match '(?i)^\W*breaking\b|breaking change') { $breaking += $item }
+                elseif ($it.Head -match '(?i)\bwindows\b' -or $all -match '(?i)\bwindows\b|\bwin32\b') { $winItems += $item }
+                elseif ($all -match '(?i)\bmigrat|\bschema\b|\bnode(\.js)?\s*(\d+|version)|\brequires?\b') { $otherItems += $item }
             }
+            $notable = @($winItems) + @($otherItems)
             if ($breaking.Count) {
                 Warn ("$($r.tag_name) lists $($breaking.Count) breaking change$(if ($breaking.Count -ne 1) { 's' }) -- read the notes first:")
                 foreach ($b in ($breaking | Select-Object -First 4)) { "        $b" }
             } elseif ($notable.Count) {
-                "  --  $($r.tag_name) mentions Windows / migrations / requirements:"
+                "  --  $($r.tag_name): $($winItems.Count) item(s) about Windows, $($otherItems.Count) about migrations / requirements:"
             } else {
                 "  ok  $($r.tag_name): nothing about breaking changes, Windows or migrations"
             }
@@ -4291,11 +4370,13 @@ if ($resolved) {
     try {
         $rel = Get-Json "https://api.github.com/repos/openclaw/openclaw/releases/tags/v$resolved"
         if ($rel.published_at) { "__PUBLISHED__:" + ([datetime]$rel.published_at).ToUniversalTime().ToString('o') }
-        $body = "$($rel.body)".Trim()
+        $text = $(if ($notesCache.ContainsKey("$($rel.tag_name)")) { $notesCache["$($rel.tag_name)"] } else { Get-ReleaseNotesText $rel })
+        $body = Format-NotesForDisplay $text
+        $full = [regex]::Match("$($rel.body)", 'https://docs\.openclaw\.ai/releases/[\w.-]+').Value
+        if (-not $full) { $full = "$($rel.html_url)" }
         if (-not $body) { "  (the release has no notes)" }
         else {
-            if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n... (cut -- full notes: $($rel.html_url))" }
-            $body = [regex]::Replace($body, '(?s)<!--.*?-->', '').Trim()
+            if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n... (cut -- full notes: $full)" }
             foreach ($l in ($body -split "`r?`n")) { "  $l" }
         }
     } catch { "  (no GitHub release found for v$resolved)" }
@@ -4558,7 +4639,7 @@ if ($up) {
 $wt = Get-ScheduledTask -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction SilentlyContinue
 $wdScript = Join-Path $oc 'gateway-watchdog.ps1'
 if (-not $wt) {
-    New-DiagResult 'watchdog' 'INFO' 'Watchdog' "The gateway watchdog isn't installed." "The watchdog checks the gateway every 5 minutes and restarts it when it's down or stuck. To add it, run this tool's installer again and leave 'Install the OpenClaw Gateway Watchdog' ticked."
+    New-DiagResult 'watchdog' 'INFO' 'Watchdog' "The gateway watchdog isn't installed." "The watchdog checks the gateway every 5 minutes and restarts it when it's down or stuck, and says why it went down. Install it from here (it goes in $oc and runs as your user), or run this tool's installer again with 'Install the OpenClaw Gateway Watchdog' ticked." 'ui-install-watchdog' 'Install the watchdog' 
 } elseif (-not (Test-Path $wdScript)) {
     New-DiagResult 'watchdog' 'FAIL' 'Watchdog' "The watchdog task exists but its script is missing ($wdScript)." "Run this tool's installer again with the watchdog option ticked to put the script back."
 } elseif ("$($wt.State)" -eq 'Disabled') {
@@ -4867,6 +4948,17 @@ function Show-DiagnoseDialog {
             'ui-settings' { Show-SettingsDialog; & $start; return }
             'ui-digests' { Show-DigestViewer; return }
             'ui-node' { Show-NodeUpdate; return }
+            'ui-install-watchdog' {
+                if (-not (Get-WatchdogSourceDir)) {
+                    [void][System.Windows.Forms.MessageBox]::Show("The watchdog's files aren't next to this tool, so it can't be installed from here. Run this tool's installer again with 'Install the OpenClaw Gateway Watchdog' ticked.", "Diagnose & Fix", "OK", "Information")
+                    return
+                }
+                $a = [System.Windows.Forms.MessageBox]::Show("Install the gateway watchdog?`n`nIt's copied into $env:USERPROFILE\.openclaw and runs every 5 minutes (and at logon) as a scheduled task under your account.", "Diagnose & Fix", "OKCancel", "Question")
+                if ($a -ne 'OK') { return }
+                try { Install-GatewayWatchdog; Update-WatchdogButton }
+                catch { [void][System.Windows.Forms.MessageBox]::Show("Couldn't install it: $($_.Exception.Message)", "Diagnose & Fix", "OK", "Warning") }
+                & $start; return
+            }
             'open-folder' { if (Test-Path $r.FixArg) { Start-Process explorer.exe "`"$($r.FixArg)`"" }; return }
         }
         $ok = [System.Windows.Forms.MessageBox]::Show("$($r.FixText)?`n`n$($r.Finding)", "Diagnose & Fix", "OKCancel", "Question")
@@ -5035,6 +5127,12 @@ function Show-UpstreamReport {
     $btnIssues.Anchor = "Left, Bottom"
     $btnIssues.Text = "Open OpenClaw's issue list"
     $dlg.Controls.Add($btnIssues)
+    $btnWatchR = New-Object System.Windows.Forms.Button
+    $btnWatchR.Location = New-Object System.Drawing.Point(365, 596)
+    $btnWatchR.Size = New-Object System.Drawing.Size(150, 30)
+    $btnWatchR.Anchor = "Left, Bottom"
+    $btnWatchR.Text = "Watched issues..."
+    $dlg.Controls.Add($btnWatchR)
     $btnCloseR = New-Object System.Windows.Forms.Button
     $btnCloseR.Location = New-Object System.Drawing.Point(735, 596)
     $btnCloseR.Size = New-Object System.Drawing.Size(95, 30)
@@ -5043,11 +5141,12 @@ function Show-UpstreamReport {
     $btnCloseR.DialogResult = "Cancel"
     $dlg.Controls.Add($btnCloseR)
     $dlg.CancelButton = $btnCloseR
-    foreach ($b in @($btnIssues, $btnCloseR)) { Set-FlatButtonStyle $b }
+    foreach ($b in @($btnIssues, $btnWatchR, $btnCloseR)) { Set-FlatButtonStyle $b }
 
     $btnCopyR.Add_Click({ try { Set-ClipboardText ($txt.Text); $btnCopyR.Text = "Copied" } catch { Log "REPORT COPY ERROR: $($_.Exception.Message)" } }.GetNewClosure())
     # Opens the issue list, not a pre-filled new issue: the text goes in by paste, never in a URL.
     $btnIssues.Add_Click({ Start-Process 'https://github.com/openclaw/openclaw/issues?q=is%3Aissue+is%3Aopen+windows' })
+    $btnWatchR.Add_Click({ try { Show-WatchedIssues } catch { Log "ISSUES ERROR: $($_.Exception.Message)" } })
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -5448,6 +5547,581 @@ function Start-NodeJob([string]$Version, $Info) {
     $script:bgRun = Start-BackgroundScript -ScriptText $nodeJobScriptText -ArgumentList @($Version, $Info.Kind, $Info.NodeDir, $Info.Arch, $TaskName)
     $script:timer.Start()
 }
+
+# ---- Watched OpenClaw issues (v1.15.0) ----------------------------------------------------------
+# OpenClaw GitHub issues to keep an eye on, in ~\.openclaw\upgrade-tool-issues.json: by default
+# #211588 (plugin loading on the gateway's main thread -- the slow start-ups and stalls) and #170956
+# (Windows restarts and updates). The watchdog checks them every 6 hours while the gateway is up and
+# notifies when one is closed or reopened, or a release's notes list it or the pull request that
+# fixed it (gateway-watchdog.ps1, Update-WatchedIssues). This window lists them, adds and removes
+# them, and checks right away (-IssuesOnly). The footer's Issues link turns bold while there's news.
+$issuesFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-issues.json'
+$defaultWatchedIssues = @(
+    @{ number = 211588; note = 'Plugin loading on the gateway main thread: slow start-ups and stalls' },
+    @{ number = 170956; note = 'Windows: slow start-up and unreliable restarts and updates' }
+)
+function Get-WatchedIssues {
+    try { if (Test-Path -LiteralPath $issuesFile) { return (Get-Content -LiteralPath $issuesFile -Raw -ErrorAction Stop | ConvertFrom-Json) } }
+    catch { Log "Watched issues: can't read the list: $($_.Exception.Message)" }
+    $null
+}
+function Set-IssueProp($i, [string]$name, $value) { $i | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
+# Rewrites the list under the watchdog's own mutex, so a watchdog check running at the same moment
+# can't overwrite the change. $Change gets the current issues and returns the new list.
+function Update-WatchedIssueFile([scriptblock]$Change, [int]$WaitMs = 5000) {
+    $m = $null; $owned = $false
+    try {
+        $m = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog')
+        try { $owned = $m.WaitOne($WaitMs) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { Log "Watched issues: the watchdog is busy, list not saved"; return $false }
+        $w = Get-WatchedIssues
+        if (-not $w) { $w = [pscustomobject]@{} }
+        $cur = @()
+        if ($w.PSObject.Properties['issues']) { $cur = @($w.issues | Where-Object { $_ }) }
+        $new = @(& $Change $cur)
+        $w | Add-Member -NotePropertyName issues -NotePropertyValue $new -Force
+        ConvertTo-Json -InputObject $w -Depth 6 | Set-Content -LiteralPath $issuesFile -Encoding UTF8
+        $true
+    } catch { Log "Watched issues: couldn't save the list: $($_.Exception.Message)"; $false }
+    finally { if ($owned) { try { $m.ReleaseMutex() } catch {} }; if ($m) { $m.Dispose() } }
+}
+# First start of v1.15.0 or later: watch the two issues behind this tool's Windows workarounds.
+function Initialize-WatchedIssues {
+    if (Test-Path -LiteralPath $issuesFile) { return }
+    if (Update-WatchedIssueFile { param($l) foreach ($d in $defaultWatchedIssues) { [pscustomobject]$d } }) {
+        Log "Watched issues: now watching #211588 and #170956"
+    }
+}
+function Get-IssueVer([string]$s) { if ($s -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+function Get-InstalledOpenClawVer {
+    try { Get-IssueVer "$((Get-Content (Join-Path $env:APPDATA 'npm\node_modules\openclaw\package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } catch { $null }
+}
+# Same signature as the watchdog sets as seenStatus on an issue's first check -- keep them in step.
+function Get-IssueSig($i) { "$($i.state)|$($i.reason)|$($i.fixedIn)|$($i.betaIn)|$($i.mentionIn)" }
+# What's new since this window was last opened: new comments, or a change of status or fix.
+function Get-IssueNews($i) {
+    if ($null -ne $i.comments -and $null -ne $i.seenComments -and [int]$i.comments -gt [int]$i.seenComments) {
+        $c = [int]$i.comments - [int]$i.seenComments
+        "$c new comment$(if ($c -ne 1) { 's' })"
+    }
+    if ($i.PSObject.Properties['seenStatus'] -and "$($i.seenStatus)" -and "$($i.seenStatus)" -ne (Get-IssueSig $i)) { 'status changed' }
+}
+function Get-IssueStatusText($i) {
+    if ("$($i.error)") { return $(if ("$($i.error)" -match '404') { 'not found' } else { 'check failed' }) }
+    if (-not "$($i.state)") { return 'not checked yet' }
+    if ($i.state -eq 'open') { return 'Open' }
+    switch ("$($i.reason)") { 'completed' { 'Closed: fixed' } 'merged' { 'Merged' } 'not_planned' { 'Closed: not planned' } 'duplicate' { 'Closed: duplicate' } default { 'Closed' } }
+}
+function Get-IssueFixText($i, $installed) {
+    if ("$($i.fixedIn)") {
+        $v = Get-IssueVer "$($i.fixedIn)"
+        return "in $($i.fixedIn)" + $(if ($installed -and $v) { if ($installed -ge $v) { ' (you have it)' } else { ' (not installed)' } })
+    }
+    if ("$($i.betaIn)") { return "beta $($i.betaIn) only" }
+    if ($i.state -eq 'closed' -and $i.reason -in 'completed', 'merged') { return 'not released yet' }
+    if ("$($i.mentionIn)") { return "mentioned in $($i.mentionIn)" }
+    '-'
+}
+$fontFooterBold = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+function Update-IssuesLink {
+    try {
+        $w = Get-WatchedIssues
+        $news = @(@($w.issues) | Where-Object { $_ -and @(Get-IssueNews $_).Count })
+        $linkIssues.Text = $(if ($news.Count) { "Issues ($($news.Count))" } else { 'Issues' })
+        $linkIssues.Font = $(if ($news.Count) { $fontFooterBold } else { $linkAbout.Font })
+        $toolTip.SetToolTip($linkIssues, $(if ($news.Count) { "News on $($news.Count) watched OpenClaw issue(s) -- click to see." } else { "OpenClaw GitHub issues you're watching (#211588 and #170956 by default): you're told when one is closed or its fix ships." }))
+    } catch { Log "ISSUES LINK ERROR: $($_.Exception.Message)" }
+}
+
+$issueCheckSrc = @'
+param($Wd)
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Wd`" -IssuesOnly"
+$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+$p = [System.Diagnostics.Process]::Start($psi)
+$o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+if (-not $p.WaitForExit(180000)) { try { $p.Kill() } catch {}; [pscustomobject]@{ Out = ''; Err = 'timed out after 3 minutes' }; return }
+[pscustomobject]@{ Out = $o.GetAwaiter().GetResult(); Err = $e.GetAwaiter().GetResult() }
+'@
+# The installed watchdog if it knows -IssuesOnly, else the copy the installer puts next to this tool.
+function Get-IssueCheckScript {
+    foreach ($p in @((Join-Path $env:USERPROFILE '.openclaw\gateway-watchdog.ps1'), (Join-Path $PSScriptRoot 'gateway-watchdog.ps1'))) {
+        try { if ((Test-Path -LiteralPath $p -PathType Leaf) -and (Select-String -LiteralPath $p -Pattern 'IssuesOnly' -SimpleMatch -Quiet)) { return $p } } catch {}
+    }
+    $null
+}
+
+# Asks for an issue number or link (openclaw/openclaw only) and an optional note.
+function Read-IssueNumber($Owner) {
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text = "Watch an OpenClaw issue"
+    $d.Size = New-Object System.Drawing.Size(470, 215)
+    $d.StartPosition = "CenterParent"; $d.FormBorderStyle = "FixedDialog"; $d.MaximizeBox = $false; $d.MinimizeBox = $false
+    $d.Font = New-Object System.Drawing.Font("Segoe UI", 9); $d.BackColor = $colorBg
+    if ($form.Icon) { $d.Icon = $form.Icon }
+    $l1 = New-Object System.Windows.Forms.Label; $l1.Location = New-Object System.Drawing.Point(15, 14); $l1.Size = New-Object System.Drawing.Size(430, 20)
+    $l1.Text = "Issue number or link (github.com/openclaw/openclaw/issues/...):"
+    $t1 = New-Object System.Windows.Forms.TextBox; $t1.Location = New-Object System.Drawing.Point(15, 36); $t1.Size = New-Object System.Drawing.Size(425, 23)
+    $l2 = New-Object System.Windows.Forms.Label; $l2.Location = New-Object System.Drawing.Point(15, 68); $l2.Size = New-Object System.Drawing.Size(430, 20)
+    $l2.Text = "Why you're watching it (optional):"
+    $t2 = New-Object System.Windows.Forms.TextBox; $t2.Location = New-Object System.Drawing.Point(15, 90); $t2.Size = New-Object System.Drawing.Size(425, 23)
+    $err = New-Object System.Windows.Forms.Label; $err.Location = New-Object System.Drawing.Point(15, 124); $err.Size = New-Object System.Drawing.Size(225, 36)
+    $err.ForeColor = [System.Drawing.Color]::DarkRed; $err.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+    $ok = New-Object System.Windows.Forms.Button; $ok.Location = New-Object System.Drawing.Point(250, 128); $ok.Size = New-Object System.Drawing.Size(90, 28); $ok.Text = "Watch"
+    $cancel = New-Object System.Windows.Forms.Button; $cancel.Location = New-Object System.Drawing.Point(350, 128); $cancel.Size = New-Object System.Drawing.Size(90, 28); $cancel.Text = "Cancel"
+    $cancel.DialogResult = "Cancel"
+    $d.Controls.AddRange(@($l1, $t1, $l2, $t2, $err, $ok, $cancel))
+    Set-FlatButtonStyle $ok $true; Set-FlatButtonStyle $cancel
+    $d.AcceptButton = $ok; $d.CancelButton = $cancel
+    $ok.Add_Click({
+        $s = $t1.Text.Trim(); $n = 0
+        if ($s -match 'github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)') {
+            if ($Matches[1] -ne 'openclaw/openclaw') { $err.Text = "Only issues in openclaw/openclaw can be watched."; return }
+            $n = [int]$Matches[2]
+        } elseif ($s -match '^#?(\d{1,9})$') { $n = [int]$Matches[1] }
+        if ($n -le 0) { $err.Text = "Type an issue number (like 211588) or paste its link."; return }
+        $d.Tag = [pscustomobject]@{ Number = $n; Note = $t2.Text.Trim() }
+        $d.DialogResult = "OK"
+    }.GetNewClosure())
+    $res = $null
+    if ($d.ShowDialog($Owner) -eq [System.Windows.Forms.DialogResult]::OK) { $res = $d.Tag }
+    $d.Dispose()
+    $res
+}
+
+function Show-WatchedIssues {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Upgrade - Watched OpenClaw issues"
+    $dlg.Size = New-Object System.Drawing.Size(880, 500)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(720, 420)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblTop = New-Object System.Windows.Forms.Label
+    $lblTop.Location = New-Object System.Drawing.Point(15, 10)
+    $lblTop.Size = New-Object System.Drawing.Size(835, 36)
+    $lblTop.Anchor = "Top, Left, Right"
+    $lblTop.Text = "OpenClaw issues you're watching on GitHub. The watchdog checks them every 6 hours while the gateway is up and tells you (and Discord, if set up) when one is closed or reopened, or a release ships its fix. Double-click one to open it."
+    $dlg.Controls.Add($lblTop)
+
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Location = New-Object System.Drawing.Point(15, 50)
+    $list.Size = New-Object System.Drawing.Size(835, 190)
+    $list.Anchor = "Top, Left, Right"
+    $list.View = "Details"; $list.FullRowSelect = $true; $list.HideSelection = $false; $list.MultiSelect = $false
+    foreach ($c in @(@('Issue', 70), @('Title', 325), @('Status', 120), @('Fix', 185), @('Comments', 110))) { [void]$list.Columns.Add($c[0], $c[1]) }
+    $dlg.Controls.Add($list)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(15, 248)
+    $txt.Size = New-Object System.Drawing.Size(835, 140)
+    $txt.Anchor = "Top, Bottom, Left, Right"
+    $txt.Multiline = $true; $txt.ReadOnly = $true; $txt.ScrollBars = "Vertical"; $txt.BackColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($txt)
+
+    $mkBtn = {
+        param($x, $w, $text)
+        $b = New-Object System.Windows.Forms.Button
+        $b.Location = New-Object System.Drawing.Point($x, 398); $b.Size = New-Object System.Drawing.Size($w, 30)
+        $b.Anchor = "Bottom, Left"; $b.Text = $text
+        $dlg.Controls.Add($b); Set-FlatButtonStyle $b
+        $b
+    }
+    $btnAdd = & $mkBtn 15 110 "&Add issue..."
+    $btnRemove = & $mkBtn 131 90 "&Remove"
+    $btnOpen = & $mkBtn 227 125 "&Open on GitHub"
+    $btnCheck = & $mkBtn 358 105 "&Check now"
+    $lblState = New-Object System.Windows.Forms.Label
+    $lblState.Location = New-Object System.Drawing.Point(473, 404)
+    $lblState.Size = New-Object System.Drawing.Size(272, 20)
+    $lblState.Anchor = "Bottom, Left, Right"
+    $lblState.AutoEllipsis = $true
+    $dlg.Controls.Add($lblState)
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Location = New-Object System.Drawing.Point(755, 398); $btnClose.Size = New-Object System.Drawing.Size(95, 30)
+    $btnClose.Anchor = "Bottom, Right"; $btnClose.Text = "Close"; $btnClose.DialogResult = "Cancel"
+    $dlg.Controls.Add($btnClose); Set-FlatButtonStyle $btnClose
+    $dlg.CancelButton = $btnClose
+
+    $st = @{ Run = $null; Data = $null; Started = $null; Events = @{}; Checked = $false }
+    $fill = {
+        $w = Get-WatchedIssues
+        $st.Data = $w
+        $sel = $(if ($list.SelectedItems.Count) { [int]$list.SelectedItems[0].Tag.number } else { 0 })
+        $inst = Get-InstalledOpenClawVer
+        $list.BeginUpdate(); $list.Items.Clear()
+        foreach ($i in @(@($w.issues) | Where-Object { $_ })) {
+            $news = @(Get-IssueNews $i)
+            $com = ''
+            if ($null -ne $i.comments) {
+                $com = "$($i.comments)"
+                if ($null -ne $i.seenComments -and [int]$i.comments -gt [int]$i.seenComments) { $com += " (+$([int]$i.comments - [int]$i.seenComments) new)" }
+            }
+            $it = New-Object System.Windows.Forms.ListViewItem("#$($i.number)")
+            [void]$it.SubItems.Add($(if ("$($i.title)") { "$($i.title)" } elseif ("$($i.note)") { "$($i.note)" } else { '(not checked yet)' }))
+            [void]$it.SubItems.Add((Get-IssueStatusText $i))
+            [void]$it.SubItems.Add((Get-IssueFixText $i $inst))
+            [void]$it.SubItems.Add($com)
+            $it.Tag = $i
+            if ($news.Count -or $st.Events.ContainsKey([int]$i.number)) { $it.Font = New-Object System.Drawing.Font($list.Font, [System.Drawing.FontStyle]::Bold) }
+            if ("$($i.error)") { $it.ForeColor = [System.Drawing.Color]::DarkRed }
+            elseif ("$($i.fixedIn)") { $it.ForeColor = [System.Drawing.Color]::DarkGreen }
+            elseif ($i.state -eq 'closed') { $it.ForeColor = [System.Drawing.Color]::DimGray }
+            [void]$list.Items.Add($it)
+            if ($sel -and [int]$i.number -eq $sel) { $it.Selected = $true }
+        }
+        $list.EndUpdate()
+        if ($list.Items.Count -and -not $list.SelectedItems.Count) { $list.Items[0].Selected = $true }
+        if (-not $list.Items.Count) { $txt.Text = "No issues watched. Add one with Add issue... (a number like 211588, or a github.com/openclaw/openclaw/issues/... link)."; $btnRemove.Enabled = $false; $btnOpen.Enabled = $false }
+        if (-not $st.Run) {
+            $lc = ''
+            if ($w -and $w.PSObject.Properties['lastCheck'] -and $w.lastCheck) { try { $lc = ([datetime]$w.lastCheck).ToString('MMM d, h:mm tt') } catch {} }
+            $lblState.ForeColor = [System.Drawing.Color]::DimGray
+            if (-not $st.Checked) { $lblState.Text = $(if ($lc) { "Last checked $lc." } else { "Not checked yet -- click Check now." }) }
+        }
+    }.GetNewClosure()
+    $show = {
+        if (-not $list.SelectedItems.Count) { $btnRemove.Enabled = $false; $btnOpen.Enabled = $false; return }
+        $btnRemove.Enabled = -not $st.Run; $btnOpen.Enabled = $true
+        $i = $list.SelectedItems[0].Tag
+        $inst = Get-InstalledOpenClawVer
+        $L = New-Object System.Collections.Generic.List[string]
+        $L.Add("#$($i.number)   $(Get-IssueStatusText $i)$(if ($null -ne $i.comments) { "   $($i.comments) comment$(if ([int]$i.comments -ne 1) { 's' })" })")
+        if ("$($i.title)") { $L.Add("$($i.title)") }
+        $L.Add($(if ("$($i.url)") { "$($i.url)" } else { "https://github.com/openclaw/openclaw/issues/$($i.number)" }))
+        if ("$($i.note)") { $L.Add("Why it's watched: $($i.note)") }
+        if ($st.Events.ContainsKey([int]$i.number)) { $L.Add("Just found: $($st.Events[[int]$i.number])") }
+        else { $news = @(Get-IssueNews $i); if ($news.Count) { $L.Add("New since you last looked: $($news -join ', ')") } }
+        $L.Add('')
+        $q = { param($t) if ("$t") { " Release notes: `"$t`"" } else { '' } }
+        if ("$($i.fixedIn)") {
+            $v = Get-IssueVer "$($i.fixedIn)"
+            $have = $(if ($inst -and $v) { if ($inst -ge $v) { " You have it ($inst)." } else { " You have $inst; upgrade to get it." } } else { '' })
+            $L.Add("Fixed in OpenClaw $($i.fixedIn).$have$(& $q $i.fixQuote)")
+        } elseif ("$($i.betaIn)") { $L.Add("The fix is in the beta $($i.betaIn), not in a stable release yet. You'll be told when a stable release has it.") }
+        elseif ($i.state -eq 'closed' -and $i.reason -in 'completed', 'merged') { $L.Add("Closed as fixed, but the fix isn't in a release yet. You'll be told when it is.") }
+        elseif ($i.state -eq 'closed') { $L.Add("Closed without a fix ($((Get-IssueStatusText $i) -replace '^Closed: ', '')). Remove it if you don't need it any more.") }
+        elseif ("$($i.mentionIn)") { $L.Add("Still open, but the notes for OpenClaw $($i.mentionIn) mention it.$(& $q $i.mentionQuote)") }
+        elseif ($i.state -eq 'open') { $L.Add("No fix yet. You'll be told when it's closed, or a release's notes mention it.") }
+        if (@($i.fixRefs | Where-Object { $_ }).Count) { $L.Add("Release notes are searched for what closed it: $(@($i.fixRefs) -join ', ')") }
+        if ("$($i.error)") { $L.Add("The last check failed: $($i.error)") }
+        $times = @()
+        if ("$($i.updated)") { try { $times += "last activity on GitHub $(([datetime]$i.updated).ToString('MMM d, h:mm tt'))" } catch {} }
+        if ("$($i.checked)") { try { $times += "checked $(([datetime]$i.checked).ToString('MMM d, h:mm tt'))" } catch {} }
+        if ($times.Count) { $L.Add(($times -join '; ').Substring(0, 1).ToUpper() + ($times -join '; ').Substring(1) + '.') }
+        $txt.Text = $L -join "`r`n"
+    }.GetNewClosure()
+    $list.Add_SelectedIndexChanged($show)
+    $openSel = { if ($list.SelectedItems.Count) { $i = $list.SelectedItems[0].Tag; Start-Process $(if ("$($i.url)") { "$($i.url)" } else { "https://github.com/openclaw/openclaw/issues/$([int]$i.number)" }) } }.GetNewClosure()
+    $list.Add_DoubleClick($openSel)
+    $btnOpen.Add_Click($openSel)
+
+    $dlgTimer = New-Object System.Windows.Forms.Timer
+    $dlgTimer.Interval = 300
+    $startCheck = {
+        if ($st.Run) { return }
+        $wd = Get-IssueCheckScript
+        if (-not $wd) { $lblState.ForeColor = [System.Drawing.Color]::DarkRed; $lblState.Text = "Can't check: the watchdog script isn't installed."; return }
+        $st.Run = Start-BackgroundScript -ScriptText $issueCheckSrc -ArgumentList @($wd)
+        $st.Started = Get-Date
+        $lblState.ForeColor = $colorText; $lblState.Text = "Checking GitHub..."
+        foreach ($b in @($btnCheck, $btnAdd, $btnRemove)) { $b.Enabled = $false }
+        $dlgTimer.Start()
+    }.GetNewClosure()
+    $dlgTimer.Add_Tick({
+        try {
+            $r = $st.Run
+            if (-not $r) { $dlgTimer.Stop(); return }
+            if (-not $r.Async.IsCompleted) { $lblState.Text = "Checking GitHub... $([int]((Get-Date) - $st.Started).TotalSeconds)s"; return }
+            $dlgTimer.Stop()
+            $res = @($r.Output) | Select-Object -Last 1
+            try { $r.PS.EndInvoke($r.Async) | Out-Null } catch {}
+            $r.PS.Dispose(); $st.Run = $null; $st.Checked = $true
+            $btnCheck.Enabled = $true; $btnAdd.Enabled = $true
+            $line = "$(@("$($res.Out)" -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1)"
+            if ($line -match '^\{') {
+                $j = $line | ConvertFrom-Json
+                $evs = @($j.events | Where-Object { $_ })
+                foreach ($ev in $evs) { $st.Events[[int]$ev.Number] = "$($ev.Text)"; Log "Watched issues: #$($ev.Number) $($ev.Text)" }
+                $lblState.ForeColor = $(if ($evs.Count) { [System.Drawing.Color]::DarkGreen } else { [System.Drawing.Color]::DimGray })
+                $lblState.Text = $(if ($evs.Count) { "Checked just now: $($evs.Count) change$(if ($evs.Count -ne 1) { 's' }), shown in bold." } else { "Checked just now: nothing new." })
+            } else {
+                $msg = $(if ($line -match '^ERROR: (.+)') { $Matches[1] } elseif ("$($res.Err)".Trim()) { "Check failed: $(@("$($res.Err)".Trim() -split "`r?`n")[0])" } else { "Check failed (no answer)." })
+                Log "Watched issues: check failed: $msg"
+                $lblState.ForeColor = [System.Drawing.Color]::DarkRed; $lblState.Text = $msg
+            }
+            & $fill; & $show
+        } catch { $dlgTimer.Stop(); Log "ISSUE CHECK ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $btnCheck.Add_Click($startCheck)
+
+    $btnAdd.Add_Click({
+        try {
+            $n = Read-IssueNumber $dlg
+            if (-not $n) { return }
+            if (@(@($st.Data.issues) | Where-Object { $_ -and [int]$_.number -eq $n.Number }).Count) {
+                [void][System.Windows.Forms.MessageBox]::Show($dlg, "You're already watching #$($n.Number).", "Watched issues", "OK", "Information"); return
+            }
+            $num = $n.Number; $note = $n.Note
+            if (-not (Update-WatchedIssueFile ({ param($l) @($l) + @([pscustomobject]@{ number = $num; note = $note }) }.GetNewClosure()))) {
+                [void][System.Windows.Forms.MessageBox]::Show($dlg, "Couldn't save the list (the watchdog may be busy). Try again in a minute.", "Watched issues", "OK", "Warning"); return
+            }
+            Log "Watched issues: added #$num"
+            & $fill
+            foreach ($it in $list.Items) { if ([int]$it.Tag.number -eq $num) { $it.Selected = $true; $it.EnsureVisible() } }
+            & $startCheck
+        } catch { Log "ISSUE ADD ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $btnRemove.Add_Click({
+        try {
+            if (-not $list.SelectedItems.Count) { return }
+            $num = [int]$list.SelectedItems[0].Tag.number
+            if (-not (Update-WatchedIssueFile ({ param($l) @($l | Where-Object { [int]$_.number -ne $num }) }.GetNewClosure()))) {
+                [void][System.Windows.Forms.MessageBox]::Show($dlg, "Couldn't save the list (the watchdog may be busy). Try again in a minute.", "Watched issues", "OK", "Warning"); return
+            }
+            Log "Watched issues: removed #$num"
+            $st.Events.Remove($num)
+            & $fill; & $show
+        } catch { Log "ISSUE REMOVE ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    # Closing counts as having looked: new comments and status changes stop being "new".
+    $dlg.Add_FormClosed({
+        try {
+            $dlgTimer.Stop()
+            $w = Get-WatchedIssues
+            $pending = @(@($w.issues) | Where-Object { $_ -and ("$($_.checked)" -and (@(Get-IssueNews $_).Count -or -not $_.PSObject.Properties['seenStatus'])) })
+            if ($pending.Count) {
+                [void](Update-WatchedIssueFile {
+                    param($l)
+                    foreach ($i in $l) {
+                        if ("$($i.checked)") {
+                            if ($null -ne $i.comments) { Set-IssueProp $i 'seenComments' ([int]$i.comments) }
+                            Set-IssueProp $i 'seenStatus' (Get-IssueSig $i)
+                        }
+                        $i
+                    }
+                } 2000)
+            }
+            Update-IssuesLink
+        } catch { Log "ISSUES CLOSE ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    & $fill
+    & $show
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# ---- Quick setup (v1.15.0) ----------------------------------------------------------------------
+# Shown once on the very first launch (instead of going straight into the tour), and from the tray
+# menu: the choices that matter most on one page. Nothing changes until Apply; all of it is also in
+# Settings.
+$watchdogTaskName = "OpenClaw Gateway Watchdog"
+# The installer also puts the watchdog's files next to this script, so a watchdog that was skipped
+# at install time (or whose task never got registered) can be set up from here.
+function Get-WatchdogSourceDir {
+    foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'install-watchdog-task.ps1') { if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $f))) { return $null } }
+    $PSScriptRoot
+}
+# 'on', 'off' (task turned off), 'missing' (can be installed from here) or 'unavailable'.
+function Get-WatchdogSetupState {
+    try { $t = Get-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop; return $(if ($t.State -eq 'Disabled') { 'off' } else { 'on' }) } catch {}
+    $(if (Get-WatchdogSourceDir) { 'missing' } else { 'unavailable' })
+}
+# Copies the watchdog into ~\.openclaw (unless it's already there) and registers its task with the
+# installer's own script.
+function Install-GatewayWatchdog {
+    $src = Get-WatchdogSourceDir
+    if (-not $src) { throw "the watchdog's files aren't next to this tool" }
+    $dst = Join-Path $env:USERPROFILE '.openclaw'
+    if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
+    foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs') {
+        $d = Join-Path $dst $f
+        if (-not (Test-Path -LiteralPath $d)) { Copy-Item -LiteralPath (Join-Path $src $f) -Destination $d -ErrorAction Stop }
+    }
+    $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $src 'install-watchdog-task.ps1')`"",
+        '-WatchdogVbsPath', "`"$(Join-Path $dst 'gateway-watchdog.vbs')`"" -WindowStyle Hidden -Wait -PassThru
+    if ($p.ExitCode -ne 0 -or (Get-WatchdogSetupState) -ne 'on') { throw "registering its scheduled task failed (exit code $($p.ExitCode))" }
+    Log "Setup: watchdog installed in $dst"
+}
+
+function Show-QuickSetup {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Upgrade - Quick setup"
+    $dlg.Size = New-Object System.Drawing.Size(620, 668)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+    $gray = [System.Drawing.Color]::DimGray
+    $small = New-Object System.Drawing.Font("Segoe UI", 8)
+    $mk = {
+        param($type, $parent, $x, $y, $w, $h, $text)
+        $c = New-Object "System.Windows.Forms.$type"
+        $c.Location = New-Object System.Drawing.Point($x, $y)
+        $c.Size = New-Object System.Drawing.Size($w, $h)
+        if ($null -ne $text) { $c.Text = $text }
+        $parent.Controls.Add($c)
+        $c
+    }
+    $lblHead = & $mk Label $dlg 15 12 575 26 "Welcome to OpenClaw Upgrade"
+    $lblHead.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $lblSub = & $mk Label $dlg 15 40 575 34 "A few choices to get the most out of it. Nothing changes until you click Apply, and all of it can be changed later in Settings (or here again: tray menu > Quick setup)."
+    $lblSub.ForeColor = $gray
+
+    # Your OpenClaw
+    $g0 = & $mk GroupBox $dlg 12 78 580 70 "Your OpenClaw"
+    $gwTaskOk = $false
+    try { $gwTaskOk = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop) } catch {}
+    $ok = [string][char]0x2713
+    $l01 = & $mk Label $g0 12 20 555 20 $(if ($gwTaskOk) { "$ok  Gateway task '$TaskName' found" } else { "!  No '$TaskName' task: set up OpenClaw's gateway service first (openclaw gateway install)" })
+    $l01.ForeColor = $(if ($gwTaskOk) { [System.Drawing.Color]::DarkGreen } else { [System.Drawing.Color]::DarkOrange })
+    $l02 = & $mk Label $g0 12 42 555 20 $(if ($script:gatewayUp) { "$ok  Gateway answering on port 18789" } else { "!  Gateway not answering right now (it may still be starting)" })
+    $l02.ForeColor = $(if ($script:gatewayUp) { [System.Drawing.Color]::DarkGreen } else { [System.Drawing.Color]::DarkOrange })
+
+    # Keep it running
+    $wdState = Get-WatchdogSetupState
+    $g1 = & $mk GroupBox $dlg 12 154 580 150 "Keep it running"
+    $chkWd = & $mk CheckBox $g1 12 20 555 22 "Gateway watchdog: checks every 5 minutes, restarts the gateway if it's down, and says why"
+    $lblWd = & $mk Label $g1 30 42 535 16 ''
+    $lblWd.ForeColor = $gray; $lblWd.Font = $small
+    switch ($wdState) {
+        'on'      { $chkWd.Checked = $true; $chkWd.Enabled = $false; $lblWd.Text = "Installed and on." }
+        'off'     { $chkWd.Checked = $true; $lblWd.Text = "Installed but turned off -- leave this ticked to turn it back on." }
+        'missing' { $chkWd.Checked = $true; $lblWd.Text = "Not installed -- leave this ticked to install it (in your .openclaw folder)." }
+        default   { $chkWd.Checked = $false; $chkWd.Enabled = $false; $lblWd.Text = "Not installed, and its files aren't next to this tool: reinstall the tool with the watchdog option." }
+    }
+    $chkStart = & $mk CheckBox $g1 12 62 555 22 "Start with Windows, hidden in the tray (no UAC prompt at logon)"
+    $chkStart.Checked = $true
+    $chkNotify = & $mk CheckBox $g1 12 86 555 22 "Notify me about new OpenClaw and tool versions"
+    $chkNotify.Checked = $script:updateNotify
+    $chkAuto = & $mk CheckBox $g1 12 110 262 22 "Install new OpenClaw releases overnight at"
+    $cmbHour = & $mk ComboBox $g1 278 109 80 22 $null
+    $cmbHour.DropDownStyle = "DropDownList"
+    for ($h = 0; $h -lt 24; $h++) { [void]$cmbHour.Items.Add((Get-Date -Hour $h -Minute 0).ToString('h tt')) }
+    $cmbHour.SelectedIndex = [int]$script:cfg.autoUpgradeHour
+    $chkAuto.Checked = [bool]$script:cfg.autoUpgrade
+    $lblAuto = & $mk Label $g1 365 113 205 32 "after a day's wait and the pre-flight check; rolls back if unhealthy"
+    $lblAuto.ForeColor = $gray; $lblAuto.Font = $small
+    $toolTip.SetToolTip($chkStart, "Needed for overnight upgrades and the weekly report, which run inside the tool.")
+
+    # Phone alerts
+    $alertCfg = Get-AlertConfig
+    $g2 = & $mk GroupBox $dlg 12 310 580 92 "Phone alerts (optional)"
+    $lblHook = & $mk Label $g2 12 25 138 20 "Discord webhook URL:"
+    $txtHook = & $mk TextBox $g2 152 22 283 22 $null
+    $txtHook.UseSystemPasswordChar = $true
+    $btnTest = & $mk Button $g2 445 20 120 26 "Send test"
+    Set-FlatButtonStyle $btnTest
+    $lnkHow = & $mk LinkLabel $g2 152 52 95 18 "How to get one"
+    $lblTest = & $mk Label $g2 252 52 318 34 $(if ($alertCfg.Webhook) { "A webhook is already saved; paste a new one only to replace it." } else { "Gateway down, back up and fixed alerts on your phone, even when this tool isn't running." })
+    $lblTest.ForeColor = $gray; $lblTest.Font = $small
+
+    # OpenClaw's own fixes
+    $w0 = Get-WatchedIssues
+    $watchingDefaults = (-not $w0) -or (@(@($w0.issues) | Where-Object { $_ -and [int]$_.number -in 211588, 170956 }).Count -gt 0)
+    $g3 = & $mk GroupBox $dlg 12 408 580 66 "OpenClaw's own fixes"
+    $chkIssues = & $mk CheckBox $g3 12 18 555 42 "Watch #211588 (slow plugin loading) and #170956 (Windows restarts and updates) on GitHub, and tell me when they're closed or a release fixes them"
+    $chkIssues.Checked = $watchingDefaults
+
+    # Then
+    $g4 = & $mk GroupBox $dlg 12 480 580 74 "Then"
+    $chkDiag = & $mk CheckBox $g4 12 20 555 22 "Check for known problems (Diagnose && Fix: about 15 seconds; it asks before fixing anything)"
+    $chkDiag.Checked = $true
+    $chkTour = & $mk CheckBox $g4 12 44 555 22 "Show me around the main window (a short tour)"
+    $chkTour.Checked = $true
+
+    $btnApply = & $mk Button $dlg 392 570 95 30 "Apply"
+    $btnSkip = & $mk Button $dlg 497 570 95 30 "Skip for now"
+    Set-FlatButtonStyle $btnApply $true; Set-FlatButtonStyle $btnSkip
+    $btnSkip.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnSkip
+
+    $hookPattern = '^https://(ptb\.|canary\.)?discord(app)?\.com/api/webhooks/\d+/[\w-]+'
+    $lnkHow.Add_Click({ Start-Process 'https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks' })
+    $btnTest.Add_Click({
+        try {
+            $url = $txtHook.Text.Trim()
+            if (-not $url) { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = "Paste a webhook URL first."; return }
+            if ($url -notmatch $hookPattern) { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = "That isn't a Discord webhook URL."; return }
+            $lblTest.ForeColor = $colorText; $lblTest.Text = "Sending..."; $dlg.Cursor = 'WaitCursor'; $dlg.Refresh()
+            $res = Send-AlertNow '' 'Test from OpenClaw Upgrade Tool' 'Phone alerts are set up. Gateway down / back up / auto-fix messages will arrive here.' $url
+            $dlg.Cursor = 'Default'
+            if ($res -eq 'sent') { $lblTest.ForeColor = [System.Drawing.Color]::Green; $lblTest.Text = "Sent -- check Discord." }
+            else { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = $res }
+        } catch { $dlg.Cursor = 'Default'; $lblTest.Text = "failed: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $btnApply.Add_Click({
+        $url = $txtHook.Text.Trim()
+        if ($url -and $url -notmatch $hookPattern) {
+            [void][System.Windows.Forms.MessageBox]::Show($dlg, "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/...). Clear it to skip phone alerts.", "Quick setup", "OK", "Warning")
+            return
+        }
+        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    }.GetNewClosure())
+
+    $result = $dlg.ShowDialog($form)
+    $applied = ($result -eq [System.Windows.Forms.DialogResult]::OK)
+    $done = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    if ($applied) {
+        if ($chkWd.Enabled -and $chkWd.Checked) {
+            try {
+                if ($wdState -eq 'off') { Enable-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop | Out-Null; $done.Add('watchdog turned on') }
+                elseif ($wdState -eq 'missing') { Install-GatewayWatchdog; $done.Add('watchdog installed') }
+            } catch { $failed.Add("Gateway watchdog: $($_.Exception.Message)") }
+        }
+        try {
+            if ($chkStart.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStart.Checked; $done.Add("start with Windows $(if ($chkStart.Checked) { 'on' } else { 'off' })") }
+        } catch { $failed.Add("Start with Windows: $($_.Exception.Message)") }
+        if ($chkStart.Checked) { $script:trayMode = $true; $notifyIcon.Visible = $true }
+        $script:updateNotify = $chkNotify.Checked
+        $script:cfg.autoUpgrade = $chkAuto.Checked
+        $script:cfg.autoUpgradeHour = $cmbHour.SelectedIndex
+        if ($chkAuto.Checked) { $done.Add("overnight upgrades at $($cmbHour.SelectedItem)") }
+        if ($txtHook.Text.Trim()) {
+            try { Save-AlertConfig (Protect-Webhook $txtHook.Text.Trim()) $alertCfg.Events; $done.Add('phone alerts') }
+            catch { $failed.Add("Phone alerts: $($_.Exception.Message)") }
+        }
+        $want = $chkIssues.Checked
+        $saved = Update-WatchedIssueFile ({
+            param($l)
+            $others = @($l | Where-Object { [int]$_.number -notin 211588, 170956 })
+            if (-not $want) { return $others }
+            $have = @($l | Where-Object { [int]$_.number -in 211588, 170956 })
+            $haveNums = @($have | ForEach-Object { [int]$_.number })
+            @($have) + @($defaultWatchedIssues | Where-Object { $_.number -notin $haveNums } | ForEach-Object { [pscustomobject]$_ }) + $others
+        }.GetNewClosure())
+        if (-not $saved) { $failed.Add("Watched issues: couldn't save the list (try again from the Issues link)") }
+        elseif ($want -ne $watchingDefaults) { $done.Add("$(if ($want) { 'watching' } else { 'not watching' }) #211588 and #170956") }
+        Log "Quick setup applied: $(if ($done.Count) { $done -join ', ' } else { 'nothing to change' })$(if ($failed.Count) { "; FAILED: $($failed -join '; ')" })"
+    } else { Log "Quick setup: skipped" }
+    $script:tourShownBefore = $true
+    Save-Prefs
+    $dlg.Dispose()
+    Update-WatchdogButton
+    Update-IssuesLink
+    if ($failed.Count) {
+        [void][System.Windows.Forms.MessageBox]::Show($form, "Some of the setup didn't work:`n`n$($failed -join "`n")`n`nThe rest is done.", "Quick setup", "OK", "Warning")
+    }
+    if ($applied -and $chkDiag.Checked) { try { Show-DiagnoseDialog } catch { Log "SETUP DIAGNOSE ERROR: $($_.Exception.Message)" } }
+    if ($applied -and $chkTour.Checked) { try { Show-Tour } catch { Log "SETUP TOUR ERROR: $($_.Exception.Message)" } }
+}
+
+$linkIssues.Add_Click({ try { Show-WatchedIssues } catch { Log "ISSUES ERROR: $($_.Exception.Message)" } })
+$form.Add_Activated({ Update-IssuesLink })
+$miIssues = New-Object System.Windows.Forms.ToolStripMenuItem("Watched OpenClaw issues...")
+$miIssues.Add_Click({ try { Show-MainWindow; Show-WatchedIssues } catch { Log "ISSUES ERROR: $($_.Exception.Message)" } })
+$trayMenu.Items.Insert($trayMenu.Items.IndexOf($miSettings) + 1, $miIssues)
+$miSetup = New-Object System.Windows.Forms.ToolStripMenuItem("Quick setup...")
+$miSetup.Add_Click({ try { Show-MainWindow; Show-QuickSetup } catch { Log "SETUP ERROR: $($_.Exception.Message)" } })
+$trayMenu.Items.Insert($trayMenu.Items.IndexOf($miIssues) + 1, $miSetup)
 
 # ---- Upgrade Results (v1.13.0) -----------------------------------------------------------------
 # Each OpenClaw version change: the week before it vs the days since. Worked out by the watchdog

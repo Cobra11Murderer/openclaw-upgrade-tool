@@ -10,10 +10,12 @@ this script never sends anything.
 #>
 param(
     [Parameter(Mandatory)] [string]$Version,
-    [string]$OutDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\winget'),
+    [string]$OutDir = '',
     [switch]$Verify
 )
 $ErrorActionPreference = 'Stop'
+# Not as the parameter's default: Windows PowerShell has no $PSScriptRoot there with a mandatory parameter.
+if (-not $OutDir) { $OutDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\winget' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $repo = 'Cobra11Murderer/openclaw-upgrade-tool'; $id = 'Cobra11Murderer.OpenClawUpgradeTool'; $schema = '1.28.0'
 $hdr = @{ 'User-Agent' = 'OpenClawUpgradeTool' }

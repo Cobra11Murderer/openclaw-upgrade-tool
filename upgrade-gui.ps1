@@ -11,6 +11,9 @@ param(
 )
 
 $logFile = "$PSScriptRoot\upgrade-gui.log"
+# What this process is running, taken before anything else so a copy replaced later is noticed
+# (Test-NewToolCopy).
+$script:ownHash = $(try { (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash } catch { '' })
 # Persisted copy of every job's output (Upgrade/Plugins/Doctor/Restart) -- the on-screen log
 # textbox vanishes when the window closes, which cost real time this build: the backup-path
 # failure, the empty $TaskName bug, and others all had to be reproduced live to even see what
@@ -133,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.15.0"
+$toolVersion = "1.16.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -1671,7 +1674,12 @@ function Test-NewerToolVersion([string]$tag) {
 
 function Set-UpdateLinkIdle {
     $linkCheckUpdate.Enabled = $true
-    if ($script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) {
+    if ($script:newCopy) {
+        $linkCheckUpdate.Text = "Restart for v$($script:newCopy.Version)"
+        $linkCheckUpdate.LinkColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
+        $linkCheckUpdate.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+        $toolTip.SetToolTip($linkCheckUpdate, "v$($script:newCopy.Version) is installed, but this window is still running v$toolVersion. Click to restart the tool.")
+    } elseif ($script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) {
         $linkCheckUpdate.Text = "Update to v$($script:toolRelease.Tag)"
         $linkCheckUpdate.LinkColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
         $linkCheckUpdate.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
@@ -1786,7 +1794,8 @@ $toolUpdateTimer.Add_Tick({
 
 $linkCheckUpdate.Add_Click({
     try {
-        if ($script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) { Request-ToolUpdateInstall }
+        if ($script:newCopy) { Request-ToolRestart }
+        elseif ($script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) { Request-ToolUpdateInstall }
         else { Start-ToolUpdateCheck 'manual' }
     } catch {
         Log "UPDATE CHECK ERROR: $($_.Exception.Message)"
@@ -2672,6 +2681,7 @@ $notifyIcon.Add_BalloonTipClicked({
         $script:balloonAction = $null
         if ("$action" -like 'open:*') { Start-Process $action.Substring(5); return }
         Show-MainWindow
+        if ($action -eq 'tool-restart' -and $script:newCopy) { Request-ToolRestart; return }
         if ($action -eq 'tool-update' -and $script:toolRelease -and (Test-NewerToolVersion $script:toolRelease.Tag)) { Request-ToolUpdateInstall }
     } catch { Log "BALLOON CLICK ERROR: $($_.Exception.Message)" }
 })
@@ -2707,9 +2717,98 @@ $form.Add_FormClosed({ $notifyIcon.Visible = $false; $notifyIcon.Dispose() })
 $instanceTimer = New-Object System.Windows.Forms.Timer
 $instanceTimer.Interval = 400
 $instanceTimer.Add_Tick({
-    try { if ($script:showEvent -and $script:showEvent.WaitOne(0)) { Show-MainWindow } } catch {}
+    try {
+        if ($script:showEvent -and $script:showEvent.WaitOne(0)) {
+            Show-MainWindow
+            # Opening the tool to get at a version that was just installed: say why it isn't there.
+            Test-NewToolCopy
+            if ($script:newCopy -and -not @([System.Windows.Forms.Application]::OpenForms | Where-Object { $_.Modal }).Count) { Request-ToolRestart }
+        }
+    } catch { Log "SHOW EVENT ERROR: $($_.Exception.Message)" }
 })
 $instanceTimer.Start()
+
+# --- A newer copy of this tool on disk (v1.16.0) -------------------------------------------------
+# The tool stays in the tray for days, and opening it only brings the running copy forward. So after
+# its file is replaced (an installer run by hand, a copied script) the old version keeps running
+# unnoticed: on this PC v1.14.0 did for two days after v1.15.0 was installed. The file is checked
+# once a minute, and when the tool is opened; a changed one is offered as a restart. It's never
+# loaded without a click: this process is elevated, and the file is one any program could replace.
+$script:newCopy = $null          # @{ Hash; Version } once the file on disk isn't what's running
+$script:newCopyStamp = ''        # time and size of the file as last looked at
+$script:newCopyNoticed = ''      # hash a notification was already shown for
+$script:restartAsking = $false
+function Test-NewToolCopy {
+    try {
+        if (-not $script:ownHash) { return }
+        $fi = Get-Item -LiteralPath $PSCommandPath -ErrorAction Stop
+        $stamp = "$($fi.LastWriteTimeUtc.Ticks)|$($fi.Length)"
+        if ($stamp -eq $script:newCopyStamp) { return }
+        $hash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($hash -eq $script:ownHash) {
+            $script:newCopyStamp = $stamp
+            if ($script:newCopy) { $script:newCopy = $null; $miNewCopy.Visible = $false; Set-UpdateLinkIdle }
+            return
+        }
+        # Half-copied or broken: look again in a minute.
+        $errs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$errs)
+        $m = Select-String -LiteralPath $PSCommandPath -Pattern '^\$toolVersion = "([\d.]+)"' | Select-Object -First 1
+        if (@($errs).Count -or -not $m) { Log "New tool copy: the file on disk isn't complete yet"; return }
+        $script:newCopyStamp = $stamp
+        $script:newCopy = [pscustomobject]@{ Hash = $hash; Version = $m.Matches[0].Groups[1].Value }
+        Log "New tool copy: v$($script:newCopy.Version) is on disk, running v$toolVersion"
+        $miNewCopy.Text = "Restart to load v$($script:newCopy.Version)..."
+        $miNewCopy.Visible = $true
+        if (-not $script:toolUpdateRun) { Set-UpdateLinkIdle }
+        if ($script:newCopyNoticed -ne $hash) {
+            $script:newCopyNoticed = $hash
+            if ($script:updateNotify -and -not (Test-WindowInFront)) {
+                Show-TrayBalloon "OpenClaw Upgrade v$($script:newCopy.Version) is installed" "The copy in the tray is still v$toolVersion. Click to restart it." ([System.Windows.Forms.ToolTipIcon]::Info)
+                $script:balloonAction = 'tool-restart'
+            }
+        }
+    } catch { Log "NEW COPY CHECK ERROR: $($_.Exception.Message)" }
+}
+# Starts the tool again once this process is gone. The new one is started the way the launcher exe
+# does it, so its window shows; it's elevated already, like this one, so there's no UAC prompt.
+function Restart-Tool {
+    $q = { param($t) "'" + ("$t" -replace "'", "''") + "'" }
+    $toolArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Version `"$Version`" -TaskName `"$TaskName`""
+    $cmd = "Wait-Process -Id $PID -Timeout 60 -ErrorAction SilentlyContinue; if (Get-Process -Id $PID -ErrorAction SilentlyContinue) { exit 1 }; " +
+           "`$i = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', $(& $q $toolArgs); `$i.UseShellExecute = `$false; `$i.CreateNoWindow = `$true; " +
+           "`$i.WorkingDirectory = $(& $q $PSScriptRoot); [void][System.Diagnostics.Process]::Start(`$i)"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cmd))
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    [void][System.Diagnostics.Process]::Start($psi)
+    Log "Restarting to load v$($script:newCopy.Version)"
+    $script:reallyExit = $true
+    $form.Close()
+}
+function Request-ToolRestart {
+    if ($script:restartAsking -or -not $script:newCopy) { return }
+    $script:restartAsking = $true
+    try {
+        $v = $script:newCopy.Version
+        $busy = $(if ($script:bgRun) { "A job is still running" } elseif ($script:health) { "The health check after the last upgrade is still running (up to $healthGiveUpMin minutes)" } elseif ($script:autoRun) { "The overnight upgrade check is still running" })
+        if ($busy) {
+            [void][System.Windows.Forms.MessageBox]::Show("v$v of this tool is installed, but this window is still running v$toolVersion.`n`n$busy, so restart it after that: the orange link at the bottom right.", "Restart OpenClaw Upgrade", "OK", "Information")
+            return
+        }
+        $a = [System.Windows.Forms.MessageBox]::Show("v$v of this tool is installed, but this window is still running v$toolVersion.`n`nRestart the tool now? The gateway isn't touched.", "Restart OpenClaw Upgrade", "YesNo", "Question")
+        if ($a -eq [System.Windows.Forms.DialogResult]::Yes) { Restart-Tool }
+    } finally { $script:restartAsking = $false }
+}
+$miNewCopy = New-Object System.Windows.Forms.ToolStripMenuItem("Restart to load the new version...")
+$miNewCopy.Visible = $false
+$miNewCopy.Add_Click({ try { Request-ToolRestart } catch { Log "TRAY NEW COPY ERROR: $($_.Exception.Message)" } })
+$trayMenu.Items.Insert(1, $miNewCopy)
+$newCopyTimer = New-Object System.Windows.Forms.Timer
+$newCopyTimer.Interval = 60000
+$newCopyTimer.Add_Tick({ Test-NewToolCopy })
+$newCopyTimer.Start()
 
 function Show-JobFinishedNotice([string]$verb, [string]$statusText, [bool]$ok) {
     if (Test-WindowInFront) { return }
@@ -3052,6 +3151,7 @@ foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs" -Filter 'watchd
         elseif ($m -like 'PREEMPT: stopped*') { $ev.preempt++ }
         elseif ($m -like 'STRUGGLING: *') { $ev.struggling++ }
         elseif ($m -match '^VERSION: OpenClaw (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): $($Matches[1]) -> $($Matches[2])") }
+        elseif ($m -match '^NODE: Node (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): Node $($Matches[1]) -> $($Matches[2])") }
         elseif ($m -match '^UPDATE: OpenClaw (\S+) is available' -and -not ($releases | Where-Object { $_ -like "$($Matches[1]) *" })) { $releases.Add("$($Matches[1]) (noticed $($t.ToString('ddd MMM d')))") }
     }
 }
@@ -5597,7 +5697,12 @@ function Get-InstalledOpenClawVer {
     try { Get-IssueVer "$((Get-Content (Join-Path $env:APPDATA 'npm\node_modules\openclaw\package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } catch { $null }
 }
 # Same signature as the watchdog sets as seenStatus on an issue's first check -- keep them in step.
-function Get-IssueSig($i) { "$($i.state)|$($i.reason)|$($i.fixedIn)|$($i.betaIn)|$($i.mentionIn)" }
+function Get-IssueSig($i) {
+    $r = @(@($i.related) | Where-Object { $_ -and "$($_.fixedIn)" } | Sort-Object { [int]$_.number } | ForEach-Object { "#$($_.number)@$($_.fixedIn)" })
+    "$($i.state)|$($i.reason)|$($i.fixedIn)|$($i.betaIn)|$($i.mentionIn)$(if ($r.Count) { '|' + ($r -join ',') })"
+}
+# Fixes that mention a still-open issue and have shipped, newest release first.
+function Get-ShippedRelated($i) { @(@($i.related) | Where-Object { $_ -and "$($_.fixedIn)" } | Sort-Object { Get-IssueVer "$($_.fixedIn)" } -Descending) }
 # What's new since this window was last opened: new comments, or a change of status or fix.
 function Get-IssueNews($i) {
     if ($null -ne $i.comments -and $null -ne $i.seenComments -and [int]$i.comments -gt [int]$i.seenComments) {
@@ -5619,6 +5724,7 @@ function Get-IssueFixText($i, $installed) {
     }
     if ("$($i.betaIn)") { return "beta $($i.betaIn) only" }
     if ($i.state -eq 'closed' -and $i.reason -in 'completed', 'merged') { return 'not released yet' }
+    if ($i.state -eq 'open') { $sh = @(Get-ShippedRelated $i); if ($sh.Count) { return "partial, in $($sh[0].fixedIn)" } }
     if ("$($i.mentionIn)") { return "mentioned in $($i.mentionIn)" }
     '-'
 }
@@ -5704,7 +5810,7 @@ function Show-WatchedIssues {
     $lblTop.Location = New-Object System.Drawing.Point(15, 10)
     $lblTop.Size = New-Object System.Drawing.Size(835, 36)
     $lblTop.Anchor = "Top, Left, Right"
-    $lblTop.Text = "OpenClaw issues you're watching on GitHub. The watchdog checks them every 6 hours while the gateway is up and tells you (and Discord, if set up) when one is closed or reopened, or a release ships its fix. Double-click one to open it."
+    $lblTop.Text = "OpenClaw issues you're watching on GitHub. The watchdog checks them every 6 hours while the gateway is up and tells you (and Discord, if set up) when one is closed or reopened, or a release ships its fix or part of it. Double-click one to open it."
     $dlg.Controls.Add($lblTop)
 
     $list = New-Object System.Windows.Forms.ListView
@@ -5804,8 +5910,20 @@ function Show-WatchedIssues {
         } elseif ("$($i.betaIn)") { $L.Add("The fix is in the beta $($i.betaIn), not in a stable release yet. You'll be told when a stable release has it.") }
         elseif ($i.state -eq 'closed' -and $i.reason -in 'completed', 'merged') { $L.Add("Closed as fixed, but the fix isn't in a release yet. You'll be told when it is.") }
         elseif ($i.state -eq 'closed') { $L.Add("Closed without a fix ($((Get-IssueStatusText $i) -replace '^Closed: ', '')). Remove it if you don't need it any more.") }
+        elseif ($i.state -eq 'open' -and @(@($i.related) | Where-Object { $_ }).Count) { $L.Add("Not fully fixed yet: it's still open, but part of it may be. You'll be told when it's closed, or another related fix ships.") }
         elseif ("$($i.mentionIn)") { $L.Add("Still open, but the notes for OpenClaw $($i.mentionIn) mention it.$(& $q $i.mentionQuote)") }
         elseif ($i.state -eq 'open') { $L.Add("No fix yet. You'll be told when it's closed, or a release's notes mention it.") }
+        if ($i.state -eq 'open') {
+            $rel = @(@($i.related) | Where-Object { $_ })
+            if ($rel.Count) {
+                $L.Add("Related fixes merged so far:")
+                foreach ($r in (@(Get-ShippedRelated $i) + @($rel | Where-Object { -not "$($_.fixedIn)" } | Sort-Object { [int]$_.number } -Descending))) {
+                    $v = Get-IssueVer "$($r.fixedIn)"
+                    $where = $(if ($v) { "in OpenClaw $($r.fixedIn)$(if ($inst) { if ($inst -ge $v) { ' (you have it)' } else { ' (not installed)' } })" } elseif ("$($r.betaIn)") { "in the beta $($r.betaIn) only" } else { "merged $(try { ([datetime]$r.merged).ToString('MMM d') } catch { '' })" })
+                    $L.Add("   #$($r.number)  $($where): $($r.title)")
+                }
+            }
+        }
         if (@($i.fixRefs | Where-Object { $_ }).Count) { $L.Add("Release notes are searched for what closed it: $(@($i.fixRefs) -join ', ')") }
         if ("$($i.error)") { $L.Add("The last check failed: $($i.error)") }
         $times = @()
@@ -6161,22 +6279,22 @@ function Show-UpgradeImpact {
     $lv.Size = New-Object System.Drawing.Size(775, 210)
     $lv.Anchor = "Top, Left, Right"
     $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
-    [void]$lv.Columns.Add("Changed", 125)
-    [void]$lv.Columns.Add("Version", 190)
-    [void]$lv.Columns.Add("Days since", 75)
-    [void]$lv.Columns.Add("Result", 360)
+    [void]$lv.Columns.Add("Changed", 115)
+    [void]$lv.Columns.Add("What changed", 300)
+    [void]$lv.Columns.Add("Days since", 70)
+    [void]$lv.Columns.Add("Result", 268)
     $dlg.Controls.Add($lv)
 
     $lblRange = New-Object System.Windows.Forms.Label
     $lblRange.Location = New-Object System.Drawing.Point(15, 268)
-    $lblRange.Size = New-Object System.Drawing.Size(775, 36)
+    $lblRange.Size = New-Object System.Drawing.Size(775, 52)
     $lblRange.Anchor = "Top, Left, Right"
     $lblRange.ForeColor = [System.Drawing.Color]::DimGray
     $dlg.Controls.Add($lblRange)
 
     $grid = New-Object System.Windows.Forms.ListView
-    $grid.Location = New-Object System.Drawing.Point(15, 306)
-    $grid.Size = New-Object System.Drawing.Size(775, 196)
+    $grid.Location = New-Object System.Drawing.Point(15, 322)
+    $grid.Size = New-Object System.Drawing.Size(775, 180)
     $grid.Anchor = "Top, Bottom, Left, Right"
     $grid.View = "Details"; $grid.FullRowSelect = $true; $grid.GridLines = $true
     [void]$grid.Columns.Add("Measure", 140)
@@ -6190,7 +6308,7 @@ function Show-UpgradeImpact {
     $lblNote.Size = New-Object System.Drawing.Size(670, 80)
     $lblNote.Anchor = "Left, Right, Bottom"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
-    $lblNote.Text = "Start-up time is the median start-up. Frozen time is how many seconds per hour the gateway's main thread was stalled. Errors come from OpenClaw's own log, whole days only. A change under 15% counts as about the same, and under 2 days after a change is too early to tell. Start-up, frozen-time and error numbers only exist from upgrade tool v1.10-v1.11 on. The watchdog also sends this as a notification 3 days after each change."
+    $lblNote.Text = "Start-up time is the median start-up. Frozen time is how many seconds per hour the gateway's main thread was stalled. Errors come from OpenClaw's own log, whole days only. A change under 15% counts as about the same, and under 2 days after a change is too early to tell. Start-up, frozen-time and error numbers only exist from upgrade tool v1.10-v1.11 on. The watchdog also sends this as a notification 3 days after each change, or as soon as another change replaces it (after at least a day)."
     $dlg.Controls.Add($lblNote)
 
     $btnClose = New-Object System.Windows.Forms.Button
@@ -6215,6 +6333,7 @@ function Show-UpgradeImpact {
         $b = $r.Before; $a = $r.After
         $lblRange.Text = ("Before: {0} to {1} ({2} days, {3} start-up(s)).  Since: {4} to {5} ({6} days, {7} start-up(s))." -f
             (& $fmtT $b.From), (& $fmtT $b.To), $b.Days, $b.Startups, (& $fmtT $a.From), (& $fmtT $a.To), $a.Days, $a.Startups)
+        if ($r.Both) { $lblRange.Text += "`r`nOpenClaw and Node.js changed within a day of each other, so either could be the reason." }
         foreach ($row in $r.Rows) {
             $it = New-Object System.Windows.Forms.ListViewItem("$($row.Name)")
             [void]$it.SubItems.Add("$($row.Before)")
@@ -6250,7 +6369,7 @@ function Show-UpgradeImpact {
             $n++
             $early = [double]$r.After.Days -lt 2
             $it = New-Object System.Windows.Forms.ListViewItem((& $fmtT $r.At))
-            [void]$it.SubItems.Add($(if ($r.From) { "$($r.From) -> $($r.Version)" } else { "$($r.Version)" }))
+            [void]$it.SubItems.Add($(if ("$($r.Change)") { "$($r.Change)" } elseif ($r.From) { "$($r.From) -> $($r.Version)" } else { "$($r.Version)" }))
             [void]$it.SubItems.Add(("{0:N1}" -f [double]$r.After.Days))
             $changed = @($r.Rows | Where-Object { $_.Score -ne 0 } | ForEach-Object { "$($_.Name.ToLower()) $($_.Change)" })
             [void]$it.SubItems.Add("$($r.Verdict)$(if ($early) { ' (too early to tell)' })$(if ($changed) { ': ' + ($changed -join ', ') })")
@@ -6259,7 +6378,7 @@ function Show-UpgradeImpact {
             [void]$lv.Items.Insert(0, $it)   # newest first
         }
         if ($n) {
-            $lblTop.Text = "Each OpenClaw version change ($n found), comparing the week before it with the days since (up to a week, or until the next change). Select one for the numbers."
+            $lblTop.Text = "Each OpenClaw or Node.js change ($n found), comparing the week before it with the days since (up to a week, or until the next change). Select one for the numbers."
             $lv.Items[0].Selected = $true
         } else {
             $lblTop.Text = "No OpenClaw version changes found yet. The watchdog notes each one (and so does this tool's upgrade log); results show up here after the next upgrade."

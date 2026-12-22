@@ -38,7 +38,7 @@ Behavior:
   stalls per hour, the profiler's hottest code, start-ups and errors. New start-ups get a STARTUP
   line and a row in logs\startup-history.csv; one that took $SlowStartupMin+ minutes also sends a
   notification naming the plugins that held it up. -SlowStartupMin 0 turns that off.
-- Logs VERSION lines when the installed OpenClaw changes.
+- Logs VERSION lines when the installed OpenClaw changes, and NODE lines when the gateway's Node.js does.
 - Watched OpenClaw issues (listed by the upgrade tool in upgrade-tool-issues.json): every 6 hours
   while the gateway is up, notifies when one is closed or reopened, and names the first release
   whose notes mention it or the pull request that fixed it. -IssuesOnly checks them right away.
@@ -80,7 +80,7 @@ param(
     # While the gateway is down: turn its scheduled task back on if it's been turned off, and
     # remove a gateway lock left behind by a process that's gone. Once per outage. $false = off.
     [bool]$AutoFix = $true,
-    # Upgrade results: this many days after an OpenClaw version change, compare the week before
+    # Upgrade results: this many days after an OpenClaw or Node.js change, compare the week before
     # with the days since (start-up time, frozen time, outages, errors) and notify. 0 turns it off.
     [int]$ImpactAfterDays = 3,
     # Just print the before/after comparison for every known upgrade as JSON and exit (used by the
@@ -296,31 +296,54 @@ function Get-RunsLogPaths {
     @("$env:USERPROFILE\.openclaw\scripts\upgrade-gui-runs.log", "$env:LOCALAPPDATA\OpenClawUpgradeTool\upgrade-gui-runs.log", $RunsLog) |
         Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
 }
+# Every OpenClaw and Node.js version change, oldest first. An OpenClaw and a Node change within 24
+# hours of each other are one event: their effects can't be told apart (2026-12-19: OpenClaw 2026.12.16
+# at 11:24, Node 26.15.1 at 12:35), so the comparison names both. At is the first change, End the
+# last; the time in between belongs to neither side.
 function Get-UpgradeEvents {
     $ev = New-Object System.Collections.ArrayList
+    $add = { param($at, $kind, $from, $to) [void]$ev.Add([pscustomobject]@{ At = [datetime]::ParseExact($at, 'yyyy-MM-dd HH:mm:ss', $impactCulture); Kind = $kind; From = $from; To = $to }) }
     foreach ($f in @(Get-ChildItem $logDir -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue)) {
         foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
-            if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] VERSION: OpenClaw (\S+) -> (\S+)') {
-                [void]$ev.Add([pscustomobject]@{ At = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $impactCulture); From = $Matches[2]; To = $Matches[3] })
-            }
+            if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] VERSION: OpenClaw (\S+) -> (\S+)') { & $add $Matches[1] 'openclaw' $Matches[2] $Matches[3] }
+            elseif ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] NODE: Node (\S+) -> (\S+)') { & $add $Matches[1] 'node' $Matches[2] $Matches[3] }
         }
     }
     foreach ($rl in @(Get-RunsLogPaths)) {
+        $nodeRun = $null
         foreach ($line in [IO.File]::ReadAllLines($rl)) {
-            if ($line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  Installed: OpenClaw (\d[\w.-]*)') {
-                [void]$ev.Add([pscustomobject]@{ At = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $impactCulture); From = ''; To = $Matches[2] })
-            }
+            if ($line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  Installed: OpenClaw (\d[\w.-]*)') { & $add $Matches[1] 'openclaw' '' $Matches[2] }
+            elseif ($line -match '^\S+ \S+  ==== Node\.js update started: (\d\S*) -> (\d\S*) ') { $nodeRun = @($Matches[1], $Matches[2]) }
+            elseif ($nodeRun -and $line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  ==== Node\.js update finished: Node\.js update complete') { & $add $Matches[1] 'node' $nodeRun[0] $nodeRun[1]; $nodeRun = $null }
         }
     }
     $out = New-Object System.Collections.ArrayList
-    $prevTo = ''
+    $prevTo = @{ openclaw = ''; node = '' }
     foreach ($e in @($ev | Sort-Object At)) {
-        if ($e.To -eq $prevTo) { continue }   # seen by both sources, or reinstalled
-        if (-not $e.From) { $e.From = $prevTo }
-        [void]$out.Add($e)
-        $prevTo = $e.To
+        if ($e.To -eq $prevTo[$e.Kind]) { continue }   # seen by both sources, or reinstalled
+        if (-not $e.From) { $e.From = $prevTo[$e.Kind] }
+        $prevTo[$e.Kind] = $e.To
+        $last = $(if ($out.Count) { $out[$out.Count - 1] } else { $null })
+        if (-not $last -or $last.Changes.ContainsKey($e.Kind) -or ($e.At - $last.At).TotalHours -ge 24) {
+            $last = [pscustomobject]@{ At = $e.At; End = $e.At; Changes = @{}; Key = "$($e.To)@$($e.At.ToString('s'))" }
+            [void]$out.Add($last)
+        }
+        $last.Changes[$e.Kind] = $e
+        $last.End = $e.At
     }
     , $out
+}
+# How an event is named: "OpenClaw 2026.12.16 and Node 26.15.1", what it replaced, and the change
+# as the upgrade tool lists it.
+function Get-EventNames($e) {
+    $to = @(); $from = @(); $chg = @()
+    foreach ($k in 'openclaw', 'node') {
+        if (-not $e.Changes.ContainsKey($k)) { continue }
+        $c = $e.Changes[$k]; $p = $(if ($k -eq 'node') { 'Node ' } else { 'OpenClaw ' })
+        $to += "$p$($c.To)"; if ($c.From) { $from += "$p$($c.From)" }
+        $chg += "$(if ($k -eq 'node') { 'Node ' })$(if ($c.From) { "$($c.From) -> " })$($c.To)"
+    }
+    [pscustomobject]@{ To = $to -join ' and '; From = $from -join ' and '; Change = $chg -join ', '; Both = ($to.Count -gt 1) }
 }
 function Get-ImpactData {
     $d = @{ Outages = New-Object System.Collections.ArrayList; Stalls = New-Object System.Collections.ArrayList
@@ -422,30 +445,51 @@ function Compare-ImpactWindows($b, $a) {
     $verdict = if (-not $rated.Count) { 'not enough data yet' } elseif ($good -and -not $bad) { 'better' } elseif ($bad -and -not $good) { 'worse' } elseif ($good -and $bad) { 'mixed' } else { 'about the same' }
     [pscustomobject]@{ Verdict = $verdict; Rows = @($rows) }
 }
-function Get-UpgradeImpact([switch]$LastOnly) {
+# -Only: just the event with that index (the default is all of them).
+function Get-UpgradeImpact([int]$Only = -1) {
     $ev = Get-UpgradeEvents
     if (-not $ev.Count) { return @() }
     $d = Get-ImpactData
     $now = Get-Date
-    $first = if ($LastOnly) { $ev.Count - 1 } else { 0 }
-    for ($i = $first; $i -lt $ev.Count; $i++) {
-        $e = $ev[$i]
+    for ($i = 0; $i -lt $ev.Count; $i++) {
+        if ($Only -ge 0 -and $i -ne $Only) { continue }
+        $e = $ev[$i]; $nm = Get-EventNames $e
         $bA = $e.At.AddDays(-7)
-        if ($i -gt 0 -and $ev[$i - 1].At -gt $bA) { $bA = $ev[$i - 1].At }
-        $aB = $e.At.AddDays(7)
-        if ($i -lt $ev.Count - 1 -and $ev[$i + 1].At -lt $aB) { $aB = $ev[$i + 1].At }
-        if ($now -lt $aB) { $aB = $now }
+        if ($i -gt 0 -and $ev[$i - 1].End -gt $bA) { $bA = $ev[$i - 1].End }
+        $aB = $e.End.AddDays(7); $cut = $false
+        if ($i -lt $ev.Count - 1 -and $ev[$i + 1].At -lt $aB) { $aB = $ev[$i + 1].At; $cut = $true }
+        if ($now -lt $aB) { $aB = $now; $cut = $false }
         $before = Get-ImpactWindow $d $bA $e.At
-        $after = Get-ImpactWindow $d $e.At $aB
+        $after = Get-ImpactWindow $d $e.End $aB
         $cmp = Compare-ImpactWindows $before $after
         $changed = @($cmp.Rows | Where-Object { $_.Score -ne 0 } | ForEach-Object { "$($_.Name.ToLower()) $($_.Before) -> $($_.After) ($($_.Change))" })
-        $summary = "OpenClaw $($e.To)$(if ($e.From) { " vs $($e.From)" }) after {0:N1} days: {1}." -f $after.Days, $cmp.Verdict
-        if ($changed) { $summary += ' ' + (($changed -join '; ').Substring(0, 1).ToUpper()) + (($changed -join '; ').Substring(1)) + '.' }
+        $detail = ''
+        if ($changed) { $detail = (($changed -join '; ').Substring(0, 1).ToUpper()) + (($changed -join '; ').Substring(1)) + '.' }
+        elseif ($cmp.Verdict -ne 'not enough data yet') { $detail = 'No real change in start-up time, freezes, outages or errors.' }
+        if ($nm.Both) { $detail = "$detail Both changed within a day, so either could be the reason.".Trim() }
+        $summary = "$($nm.To)$(if ($nm.From) { " vs $($nm.From)" }) after {0:N1} days$(if ($cut) { ' (until the next change)' }): {1}. {2}" -f $after.Days, $cmp.Verdict, $detail
+        $oc = $e.Changes['openclaw']; $nd = $e.Changes['node']
         [pscustomobject]@{
-            Version = $e.To; From = $e.From; At = $e.At.ToString('yyyy-MM-ddTHH:mm:ss')
-            Verdict = $cmp.Verdict; Summary = $summary; Rows = $cmp.Rows; Before = $before; After = $after
+            Version = $(if ($oc) { $oc.To } else { "Node $($nd.To)" }); From = $(if ($oc) { $oc.From } elseif ($nd.From) { "Node $($nd.From)" } else { '' })
+            At = $e.At.ToString('yyyy-MM-ddTHH:mm:ss'); Name = $nm.To; Change = $nm.Change; Both = $nm.Both; Cut = $cut
+            Verdict = $cmp.Verdict; Summary = $summary.Trim(); Detail = $detail; Rows = $cmp.Rows; Before = $before; After = $after
         }
     }
+}
+# Which result is due for a notification: the latest change once it's $Days days old (and not more
+# than 2 days past that, so a first run doesn't announce old upgrades). Or, if it was replaced by
+# another change before then but after at least a day, the one before it, as soon as that happens.
+# $DoneKey is the last one announced. Returns its index, or -1.
+function Get-DueImpact($Events, [int]$Days, [string]$DoneKey, [datetime]$Now) {
+    $k = $Events.Count - 1
+    if ($k -lt 0) { return -1 }
+    $age = ($Now - $Events[$k].End).TotalDays
+    if ($age -ge $Days) { return $(if ($age -lt $Days + 2 -and $DoneKey -ne $Events[$k].Key) { $k } else { -1 }) }
+    if ($k -ge 1 -and $DoneKey -ne $Events[$k - 1].Key -and ($Now - $Events[$k].At).TotalDays -lt 2) {
+        $ran = ($Events[$k].At - $Events[$k - 1].End).TotalDays
+        if ($ran -ge 1 -and $ran -lt $Days + 2) { return $k - 1 }
+    }
+    -1
 }
 
 # --- Watched OpenClaw issues --------------------------------------------------------------------
@@ -500,6 +544,56 @@ function Find-IssueRef([string]$text, [string[]]$refs) {
     $null
 }
 function Get-PlainVer3([string]$v) { if ($v -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+# Watched from the start unless the list is changed. Same list as $defaultWatchedIssues in
+# upgrade-gui.ps1 -- keep the two in step.
+function Initialize-IssueFile {
+    if (Test-Path $issuesFile) { return }
+    [pscustomobject]@{ issues = @(
+        [pscustomobject]@{ number = 211588; note = 'Plugin loading on the gateway main thread: slow start-ups and stalls' },
+        [pscustomobject]@{ number = 170956; note = 'Windows: slow start-up and unreliable restarts and updates' }
+    ) } | ConvertTo-Json -Depth 6 | Set-Content -Path $issuesFile -Encoding UTF8
+}
+function Get-IssueTimeline([int]$n) {
+    $page = 1
+    do {
+        $raw = Get-GitHubJson "https://api.github.com/repos/$ghRepo/issues/$n/timeline?per_page=100&page=$page"
+        $evs = @($raw | ForEach-Object { $_ })
+        $evs
+        $page++
+    } while ($evs.Count -eq 100 -and $page -le 5)
+}
+# The merged pull requests that mention an issue, oldest first.
+function Get-MergedRefs($Timeline, [int]$Self) {
+    $seen = @{}
+    foreach ($ev in $Timeline) {
+        if ($ev.event -ne 'cross-referenced' -or -not $ev.source.issue.pull_request -or -not $ev.source.issue.pull_request.merged_at) { continue }
+        if ("$($ev.source.issue.repository.full_name)" -ne $ghRepo) { continue }
+        $k = [int]$ev.source.issue.number
+        if ($k -ne $Self -and -not $seen.ContainsKey($k)) { $seen[$k] = [pscustomobject]@{ Number = $k; Title = "$($ev.source.issue.title)"; Merged = [datetime]$ev.source.issue.pull_request.merged_at } }
+    }
+    @($seen.Values | Sort-Object Merged)
+}
+# What closed an issue as fixed: pull requests merged within minutes of it closing, else the commit
+# GitHub names, else the last pull request merged before it closed, else commits that mention it.
+# Not every linked pull request: #211588 had a partial fix (#226414) released while it was still
+# open, and matching that would have named the wrong release for the real fix.
+function Get-ClosingRefs($Timeline, [int]$Self, $ClosedAt) {
+    $prs = @(Get-MergedRefs $Timeline $Self)
+    $closed = [datetime]$ClosedAt
+    $near = @($prs | Where-Object { [math]::Abs(($_.Merged - $closed).TotalMinutes) -le 10 })
+    if ($near.Count) { return @($near | ForEach-Object { "#$($_.Number)" }) }
+    $sha = @{ closed = @(); referenced = @() }
+    foreach ($ev in $Timeline) { if ($ev.event -in 'closed', 'referenced' -and $ev.commit_id -and "$($ev.commit_url)" -match "/repos/$ghRepo/") { $sha["$($ev.event)"] += "$($ev.commit_id)".Substring(0, 7) } }
+    if ($sha.closed.Count) { return @($sha.closed | Select-Object -Last 1) }
+    $before = @($prs | Where-Object { $_.Merged -le $closed })
+    if ($before.Count) { return @("#$($before[-1].Number)") }
+    @($sha.referenced | Select-Object -Unique)
+}
+# "|#226414@2026.12.16": the related fixes that have shipped, or '' (part of an issue's signature).
+function Get-RelatedSig($i) {
+    $s = @(@(Get-IssueField $i 'related') | Where-Object { $_ -and "$($_.fixedIn)" } | Sort-Object { [int]$_.number } | ForEach-Object { "#$($_.number)@$($_.fixedIn)" })
+    if ($s.Count) { '|' + ($s -join ',') } else { '' }
+}
 # Checks every watched issue, saves what it found, and returns one event per issue that changed.
 function Update-WatchedIssues {
     $w = $null
@@ -508,7 +602,20 @@ function Update-WatchedIssues {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $installed = ''
     try { $installed = "$((Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw | ConvertFrom-Json).version)" } catch {}
-    $rels = $null; $relText = @{}
+    $haveIt = {
+        param($ver)
+        if (-not $installed) { '' }
+        elseif ((Get-PlainVer3 $installed) -ge (Get-PlainVer3 $ver)) { " You have it ($installed)." }
+        else { " You have $installed, so upgrade to get it." }
+    }
+    # One list of recent releases for every issue, oldest first. If GitHub won't give it (rate limit),
+    # the rest is still saved, so the next try is in 6 hours rather than in 5 minutes.
+    $rels = @(); $relsOk = $false; $relText = @{}
+    try {
+        $raw = Get-GitHubJson "https://api.github.com/repos/$ghRepo/releases?per_page=20"
+        $rels = @($raw | ForEach-Object { $_ } | Where-Object { -not $_.draft -and $_.published_at } | Sort-Object { [datetime]$_.published_at })
+        $relsOk = $rels.Count -gt 0
+    } catch {}
     foreach ($i in @($w.issues)) {
         $n = 0; [void][int]::TryParse("$($i.number)", [ref]$n)
         if ($n -le 0) { continue }
@@ -530,40 +637,25 @@ function Update-WatchedIssues {
                 [void]$msgs.Add("It was $how.")
             } else { [void]$msgs.Add("It was reopened.") }
         }
-        # What to look for in release notes. An open issue's number also turns up in "Related #n"
-        # notes, which aren't fixes, so once it's closed as fixed: the pull requests and commits that
-        # closed it (from its timeline), falling back to its own number if none are linked.
+        # What to look for in release notes: the issue's own number while it's open ("Related #n"),
+        # and once it's closed as fixed, whatever closed it (its own number if nothing is linked).
         $refs = @("#$n")
         $fixed = ($state -eq 'closed' -and $reason -in 'completed', 'merged')
+        $hasFixRefs = [bool]$i.PSObject.Properties['fixRefs']
+        $timeline = $null
+        if ($state -eq 'open' -or ($fixed -and $reason -ne 'merged' -and -not $hasFixRefs)) { try { $timeline = @(Get-IssueTimeline $n) } catch {} }
         if ($fixed) {
-            $fr = Get-IssueField $i 'fixRefs'
-            if ($null -eq $fr) {
-                try {
-                    $fr = @(); $page = 1
-                    do {
-                        $raw = Get-GitHubJson "https://api.github.com/repos/$ghRepo/issues/$n/timeline?per_page=100&page=$page"
-                        $evs = @($raw | ForEach-Object { $_ })
-                        foreach ($ev in $evs) {
-                            if ($ev.event -eq 'cross-referenced' -and $ev.source.issue.pull_request -and $ev.source.issue.pull_request.merged_at -and
-                                "$($ev.source.issue.repository.full_name)" -eq $ghRepo) { $fr += "#$($ev.source.issue.number)" }
-                            elseif ($ev.event -in 'closed', 'referenced' -and $ev.commit_id -and "$($ev.commit_url)" -match "/repos/$ghRepo/") { $fr += "$($ev.commit_id)".Substring(0, 7) }
-                        }
-                        $page++
-                    } while ($evs.Count -eq 100 -and $page -le 5)
-                    $fr = @($fr | Select-Object -Unique)
-                    Set-IssueField $i 'fixRefs' $fr
-                    Set-IssueField $i 'scanned' @()
-                } catch { $fr = @() }
+            if (-not $hasFixRefs -and ($reason -eq 'merged' -or $null -ne $timeline)) {
+                $fr = $(if ($reason -eq 'merged') { @() } else { @(Get-ClosingRefs $timeline $n $g.closed_at) })
+                Set-IssueField $i 'fixRefs' @($fr)
+                Set-IssueField $i 'scanned' @()
             }
-            if (@($fr).Count) { $refs = @($fr) }
-        } elseif ($null -ne (Get-IssueField $i 'fixRefs')) {
+            $fr = @(@(Get-IssueField $i 'fixRefs') | Where-Object { $_ })
+            if ($fr.Count) { $refs = $fr }
+        } elseif ($hasFixRefs) {
             # Reopened: back to looking for its own number.
             $i.PSObject.Properties.Remove('fixRefs'); Set-IssueField $i 'scanned' @()
             foreach ($f in 'fixedIn', 'betaIn', 'fixQuote') { Set-IssueField $i $f '' }
-        }
-        if ($null -eq $rels) {
-            $raw = Get-GitHubJson "https://api.github.com/repos/$ghRepo/releases?per_page=20"
-            $rels = @($raw | ForEach-Object { $_ } | Where-Object { -not $_.draft -and $_.published_at } | Sort-Object { [datetime]$_.published_at })
         }
         $scanned = New-Object System.Collections.ArrayList
         foreach ($t in @(Get-IssueField $i 'scanned')) { if ($t) { [void]$scanned.Add("$t") } }
@@ -592,16 +684,51 @@ function Update-WatchedIssues {
                 }
             } elseif (-not (Get-IssueField $i 'fixedIn')) {
                 Set-IssueField $i 'fixedIn' $ver; Set-IssueField $i 'fixQuote' $hit.Quote; $stableNow = $true
-                $have = $(if ($installed -and (Get-PlainVer3 $installed) -ge (Get-PlainVer3 $ver)) { " You have it ($installed)." } elseif ($installed) { " You have $installed, so upgrade to get it." } else { '' })
-                if (-not $first) { [void]$msgs.Add("The fix is in OpenClaw $ver$q.$have") }
+                if (-not $first) { [void]$msgs.Add("The fix is in OpenClaw $ver$q.$(& $haveIt $ver)") }
             }
         }
         Set-IssueField $i 'scanned' @($scanned | Select-Object -Last 60)
         if ($betaMsg -and -not $stableNow) { [void]$msgs.Add($betaMsg) }
+        # Partial fixes: merged fix/perf pull requests that mention a still-open issue, and the first
+        # release each one is in. Its notes name the pull request, not the issue, so without this an
+        # issue being fixed step by step just says "no fix yet".
+        if ($state -eq 'open' -and $null -ne $timeline) {
+            $hadRelated = [bool]$i.PSObject.Properties['related']
+            $old = @{}
+            foreach ($o in @(Get-IssueField $i 'related')) { if ($o) { $old[[int]$o.number] = $o } }
+            $related = New-Object System.Collections.ArrayList
+            foreach ($pr in @(Get-MergedRefs $timeline $n | Where-Object { $_.Title -match '^(fix|perf)\b' } | Select-Object -Last 10)) {
+                $o = $old[$pr.Number]
+                if (-not $o) { $o = [pscustomobject]@{ number = $pr.Number } }
+                Set-IssueField $o 'title' $pr.Title; Set-IssueField $o 'merged' $pr.Merged.ToUniversalTime().ToString('o')
+                if (-not (Get-IssueField $o 'fixedIn')) {
+                    $os = New-Object System.Collections.ArrayList
+                    foreach ($t in @(Get-IssueField $o 'scanned')) { if ($t) { [void]$os.Add("$t") } }
+                    foreach ($r in $rels) {
+                        $tag = "$($r.tag_name)"
+                        if ($os.Contains($tag)) { continue }
+                        [void]$os.Add($tag)
+                        if ([datetime]$r.published_at -lt $pr.Merged) { continue }
+                        if (-not $relText.ContainsKey($tag)) { $relText[$tag] = Get-ReleaseNotesText $r }
+                        $hit = Find-IssueRef $relText[$tag] @("#$($pr.Number)")
+                        if (-not $hit) { continue }
+                        $ver = $tag -replace '^v', ''
+                        if ($r.prerelease) { if (-not (Get-IssueField $o 'betaIn')) { Set-IssueField $o 'betaIn' $ver }; continue }
+                        Set-IssueField $o 'fixedIn' $ver; Set-IssueField $o 'quote' $hit.Quote
+                        $q = $(if ($hit.Quote) { " (`"$($hit.Quote)`")" } else { '' })
+                        if (-not $first -and $hadRelated) { [void]$msgs.Add("A related fix (#$($pr.Number)) is in OpenClaw $ver$q.$(& $haveIt $ver) The issue itself is still open.") }
+                        break
+                    }
+                    Set-IssueField $o 'scanned' @($os | Select-Object -Last 60)
+                }
+                [void]$related.Add($o)
+            }
+            Set-IssueField $i 'related' @($related)
+        }
         # Where it stood when first seen; the upgrade tool shows later changes as news (same format
         # as Get-IssueSig in upgrade-gui.ps1 -- keep them in step).
-        if ($first) { Set-IssueField $i 'seenStatus' ('{0}|{1}|{2}|{3}|{4}' -f $state, $reason, (Get-IssueField $i 'fixedIn'), (Get-IssueField $i 'betaIn'), (Get-IssueField $i 'mentionIn')) }
-        if ($fixed -and $msgs.Count -and "$($msgs[0])" -like 'It was*' -and -not (Get-IssueField $i 'fixedIn') -and -not (Get-IssueField $i 'betaIn')) {
+        if ($first) { Set-IssueField $i 'seenStatus' (('{0}|{1}|{2}|{3}|{4}' -f $state, $reason, (Get-IssueField $i 'fixedIn'), (Get-IssueField $i 'betaIn'), (Get-IssueField $i 'mentionIn')) + (Get-RelatedSig $i)) }
+        if ($relsOk -and $fixed -and $msgs.Count -and "$($msgs[0])" -like 'It was*' -and -not (Get-IssueField $i 'fixedIn') -and -not (Get-IssueField $i 'betaIn')) {
             [void]$msgs.Add("It isn't in a release yet; you'll be told when it is.")
         }
         if ($msgs.Count) {
@@ -914,6 +1041,16 @@ function Update-LogDigest {
     Get-ChildItem $dailyDir -Filter 'openclaw-*.json' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-180) } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+# The version of the node.exe that gateway.cmd names (or the one on PATH), from the file itself:
+# nothing is run. '' if there isn't one.
+function Get-GatewayNodeVersion {
+    $exe = ''
+    $cmd = "$env:USERPROFILE\.openclaw\gateway.cmd"
+    if (Test-Path -LiteralPath $cmd) { if ((Get-Content -LiteralPath $cmd -Raw) -match '(?im)^\s*"([^"\r\n]+\\node\.exe)"') { $exe = $Matches[1] } }
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { $c = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; $exe = $(if ($c) { $c.Source } else { '' }) }
+    if ($exe -and "$((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion)" -match '^\d+\.\d+\.\d+') { $Matches[0] } else { '' }
+}
+
 # New state fields are added on the fly, so a watchdog-state.json from an older version still loads.
 function Set-StateValue($name, $value) {
     $state | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
@@ -967,6 +1104,16 @@ if ($up) {
                 if ($known) { Write-Log "VERSION: OpenClaw $known -> $ver" }
                 Set-StateValue 'installedVersion' $ver
             }
+        }
+    } catch {}
+    # The same for the Node.js the gateway runs on: a Node update can change start-ups and freezes
+    # as much as an OpenClaw one, and Upgrade Results shouldn't credit the wrong one.
+    try {
+        $nv = Get-GatewayNodeVersion
+        $known = if ($state.PSObject.Properties['nodeVersion']) { "$($state.nodeVersion)" } else { '' }
+        if ($nv -and $nv -ne $known) {
+            if ($known) { Write-Log "NODE: Node $known -> $nv" }
+            Set-StateValue 'nodeVersion' $nv
         }
     } catch {}
 
@@ -1058,9 +1205,8 @@ if ($up) {
         } catch { Write-Log "pre-emptive restart failed: $($_.Exception.Message)" }
     }
 
-    # Upgrade results: $ImpactAfterDays days after an OpenClaw version change, say whether things got
-    # better or worse. Checked every 6 hours; only for a change made up to 2 days before that, so
-    # turning this on (or a first run) doesn't announce old upgrades.
+    # Upgrade results: $ImpactAfterDays days after an OpenClaw or Node.js change, say whether things
+    # got better or worse (Get-DueImpact picks which one is due). Checked every 6 hours.
     if ($ImpactAfterDays -gt 0) {
         $lastImp = $null
         if ($state.PSObject.Properties['lastImpactCheck'] -and $state.lastImpactCheck) { try { $lastImp = [datetime]$state.lastImpactCheck } catch {} }
@@ -1068,22 +1214,16 @@ if ($up) {
             Set-StateValue 'lastImpactCheck' $now.ToString('o')
             try {
                 $evs = Get-UpgradeEvents
-                if ($evs.Count) {
-                    $e = $evs[$evs.Count - 1]
-                    $age = ($now - $e.At).TotalDays
-                    $key = "$($e.To)@$($e.At.ToString('s'))"
-                    $doneKey = if ($state.PSObject.Properties['impactNotified']) { "$($state.impactNotified)" } else { '' }
-                    if ($age -ge $ImpactAfterDays -and $age -lt $ImpactAfterDays + 2 -and $doneKey -ne $key) {
-                        $r = @(Get-UpgradeImpact -LastOnly)[-1]
-                        Set-StateValue 'impactNotified' $key
-                        Write-Log "IMPACT: $($r.Summary)"
-                        if ($r.Verdict -ne 'not enough data yet') {
-                            $title = "OpenClaw $($r.Version): $($r.Verdict)"
-                            $short = ($r.Summary -replace '^OpenClaw \S+( vs \S+)? after [\d.,]+ days: [^.]+\.\s*', '')
-                            if (-not $short) { $short = "No real change in start-up time, freezes, outages or errors." }
-                            Send-Toast "$title after $([math]::Floor($age)) days" $short
-                            Send-Alert 'impact' "$title after $([math]::Floor($age)) days" $r.Summary
-                        }
+                $doneKey = if ($state.PSObject.Properties['impactNotified']) { "$($state.impactNotified)" } else { '' }
+                $due = Get-DueImpact $evs $ImpactAfterDays $doneKey $now
+                if ($due -ge 0) {
+                    $r = @(Get-UpgradeImpact -Only $due)[-1]
+                    Set-StateValue 'impactNotified' $evs[$due].Key
+                    Write-Log "IMPACT: $($r.Summary)"
+                    if ($r.Verdict -ne 'not enough data yet') {
+                        $title = "$($r.Name): $($r.Verdict) after $($r.After.Days) days"
+                        Send-Toast $title $r.Detail
+                        Send-Alert 'impact' $title $r.Summary
                     }
                 }
             } catch { Write-Log "upgrade results check failed: $($_.Exception.Message)" }
@@ -1115,8 +1255,8 @@ if ($up) {
 
     # Watched OpenClaw issues, every 6 hours while the gateway is up.
     try {
-        $iw = $null
-        if (Test-Path $issuesFile) { $iw = Get-Content $issuesFile -Raw | ConvertFrom-Json }
+        Initialize-IssueFile
+        $iw = Get-Content $issuesFile -Raw | ConvertFrom-Json
         $lastIss = $null
         if ($iw -and $iw.PSObject.Properties['lastCheck'] -and $iw.lastCheck) { try { $lastIss = [datetime]$iw.lastCheck } catch {} }
         if ($iw -and @($iw.issues).Count -and (-not $lastIss -or ($now - $lastIss).TotalHours -ge 6)) {

@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("OpenClaw Upgrade Tool")]
 [assembly: AssemblyProduct("OpenClaw Upgrade Tool")]
 [assembly: AssemblyCompany("Cobra11Murderer")]
-[assembly: AssemblyVersion("1.17.0.0")]
-[assembly: AssemblyFileVersion("1.17.0.0")]
+[assembly: AssemblyVersion("1.17.1.0")]
+[assembly: AssemblyFileVersion("1.17.1.0")]
 
 static class Launcher
 {

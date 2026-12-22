@@ -46,7 +46,7 @@ function Test-Unelevated {
     Set-Content "$dir\real.ps1" $real -Encoding ASCII; Set-Content "$dir\old.ps1" $old -Encoding ASCII
     try {
         foreach ($k in 'real', 'old') {
-            Set-Content "$dir\$k.cmd" "@echo off", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\$k.ps1`" -WatchdogVbsPath `"$dir\none.vbs`"", "(echo %ERRORLEVEL%)> `"$dir\$k.tmp`"", "net session >nul 2>&1 && (echo admin> `"$dir\$k.who`") || (echo user> `"$dir\$k.who`")", "ren `"$dir\$k.tmp`" $k.txt" -Encoding ASCII
+            Set-Content "$dir\$k.cmd" "@echo off", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\$k.ps1`" -WatchdogPath `"$dir\none.ps1`"", "(echo %ERRORLEVEL%)> `"$dir\$k.tmp`"", "net session >nul 2>&1 && (echo admin> `"$dir\$k.who`") || (echo user> `"$dir\$k.who`")", "ren `"$dir\$k.tmp`" $k.txt" -Encoding ASCII
             & runas.exe /trustlevel:0x20000 "`"$dir\$k.cmd`"" | Out-Null
             [void](Wait-For { Test-Path "$dir\$k.txt" } 60)
         }
@@ -82,15 +82,17 @@ Check 'nothing installed yet' (-not (Test-Path $app) -and -not (Get-Task $taskNa
 $log = Join-Path ([IO.Path]::GetTempPath()) 'ocut-install.log'
 $p = Start-Process $Installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"" -PassThru -Wait
 Check 'installer finished' ($p.ExitCode -eq 0) "exit $($p.ExitCode)"
-foreach ($f in 'OpenClawUpgradeTool.exe', 'upgrade-gui.ps1', 'upgrade-gui.vbs', 'elevate-hidden.vbs', 'app.ico', 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'openclaw-backup.ps1', 'install-watchdog-task.ps1', 'uninstall-watchdog-task.ps1') { Check "installed: $f" (Test-Path (Join-Path $app $f)) }
-foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'openclaw-backup.ps1') { Check "watchdog in .openclaw: $f" (Test-Path (Join-Path $oc $f)) }
+foreach ($f in 'OpenClawUpgradeTool.exe', 'upgrade-gui.ps1', 'upgrade-gui.vbs', 'elevate-hidden.vbs', 'app.ico', 'gateway-watchdog.ps1', 'openclaw-backup.ps1', 'install-watchdog-task.ps1', 'uninstall-watchdog-task.ps1') { Check "installed: $f" (Test-Path (Join-Path $app $f)) }
+foreach ($f in 'gateway-watchdog.ps1', 'openclaw-backup.ps1') { Check "watchdog in .openclaw: $f" (Test-Path (Join-Path $oc $f)) }
 
 Write-Host "The watchdog task"
 $t = Get-Task $taskName
 Check 'registered' $t
 if ($t) {
     $logon = @($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
-    Check 'runs the watchdog in .openclaw' ("$($t.Actions[0].Arguments)" -like "*$oc\gateway-watchdog.vbs*")
+    Check 'runs the watchdog in .openclaw' ("$($t.Actions[0].Arguments)" -like "*-File*$oc\gateway-watchdog.ps1*")
+    Check 'without VBScript' ("$($t.Actions[0].Execute)" -like '*\conhost.exe') "$($t.Actions[0].Execute)"
+    Check 'a hung run is stopped after 10 minutes' ("$($t.Settings.ExecutionTimeLimit)" -eq 'PT10M') "$($t.Settings.ExecutionTimeLimit)"
     Check 'every 5 minutes' (@($t.Triggers | Where-Object { $_.Repetition.Interval -eq 'PT5M' }).Count -eq 1)
     Check "at this user's logon only" ($logon.Count -eq 1 -and "$($logon[0].UserId)") "$($logon | ForEach-Object { $_.UserId })"
     Check 'also on battery' (-not $t.Settings.DisallowStartIfOnBatteries -and -not $t.Settings.StopIfGoingOnBatteries)
@@ -101,7 +103,7 @@ if ($t) { Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue 
 if (Wait-For { Test-Path $state } 60) { Check 'a run through the task works' $true }
 else {
     Note 'the task did not run the watchdog here (no logged-on desktop?), so it was started directly'
-    Start-Process wscript.exe -ArgumentList "`"$oc\gateway-watchdog.vbs`"" -Wait
+    Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$oc\gateway-watchdog.ps1`"" -WindowStyle Hidden -Wait
     Check 'a run works' (Wait-For { Test-Path $state } 90)
 }
 # There's no gateway here, so a working run has to end with the state saved as "down" and why.

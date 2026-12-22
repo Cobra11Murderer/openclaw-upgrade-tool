@@ -136,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.17.0"
+$toolVersion = "1.17.1"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -3597,6 +3597,7 @@ $form.Add_Shown({
         $btnDiagnose.Enabled = $true
         $btnPluginTimes.Enabled = $true
         $btnToggleWatchdog.Enabled = $true
+        Update-WatchdogTaskAction
         try { Initialize-WatchedIssues; Update-IssuesLink } catch { Log "WATCHED ISSUES START ERROR: $($_.Exception.Message)" }
         # First launch: Quick setup (which offers the tour) instead of going straight into the tour.
         if (-not $script:tourShownBefore -and $form.Visible) {
@@ -4734,7 +4735,9 @@ if (-not $wt) {
     $seen = @(Get-Item -LiteralPath (Join-Path $oc 'watchdog-state.json'), (Join-Path $oc 'logs\stall-history.csv') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)[-1]
     $age = $(if ($seen) { ((Get-Date) - $seen.LastWriteTime).TotalMinutes } else { -1 })
     $res = $(if ($wi) { [int64]$wi.LastTaskResult } else { 0 })
-    if ($res -ne 0 -and $res -ne 0x41301 -and $res -ne 0x41303) {
+    if ($res -eq 0x41306) {
+        New-DiagResult 'watchdog' 'WARN' 'Watchdog' 'Its last run hung and was stopped after 10 minutes.' "Last run: $($wi.LastRunTime). The next run clears up what's left of it. Once is nothing to worry about; if it keeps happening, look at the log in $oc\logs (View Live Log)."
+    } elseif ($res -ne 0 -and $res -ne 0x41301 -and $res -ne 0x41303) {
         New-DiagResult 'watchdog' 'WARN' 'Watchdog' ("Its last run failed (result 0x{0:X})." -f $res) "Last run: $($wi.LastRunTime). Its log is in $oc\logs (View Live Log)."
     } elseif ($age -gt 20) {
         New-DiagResult 'watchdog' 'WARN' 'Watchdog' ("Enabled, but it hasn't run for {0:N0} minutes." -f $age) "It normally runs every 5 minutes. Normal right after the PC wakes from sleep; otherwise check Task Scheduler for 'OpenClaw Gateway Watchdog'."
@@ -6036,13 +6039,29 @@ $watchdogTaskName = "OpenClaw Gateway Watchdog"
 # The installer also puts the watchdog's files next to this script, so a watchdog that was skipped
 # at install time (or whose task never got registered) can be set up from here.
 function Get-WatchdogSourceDir {
-    foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'install-watchdog-task.ps1') { if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $f))) { return $null } }
+    foreach ($f in 'gateway-watchdog.ps1', 'install-watchdog-task.ps1') { if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $f))) { return $null } }
     $PSScriptRoot
 }
 # 'on', 'off' (task turned off), 'missing' (can be installed from here) or 'unavailable'.
 function Get-WatchdogSetupState {
     try { $t = Get-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop; return $(if ($t.State -eq 'Disabled') { 'off' } else { 'on' }) } catch {}
     $(if (Get-WatchdogSourceDir) { 'missing' } else { 'unavailable' })
+}
+# A watchdog task from before v1.17.1 starts through a VBScript launcher, with a 3-day time limit. It's
+# switched to starting PowerShell directly, with a 10-minute one; its schedule, account and on/off
+# state stay. Same action as install-watchdog-task.ps1 -- keep the two in step.
+function Update-WatchdogTaskAction {
+    try {
+        $t = Get-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop
+        if ("$($t.Actions[0].Execute)" -notmatch 'wscript' -or "$($t.Actions[0].Arguments)" -notmatch '^\s*"?([^"]+\\gateway-watchdog)\.vbs"?\s*$') { return }
+        $ps1 = "$($Matches[1]).ps1"
+        if (-not (Test-Path -LiteralPath $ps1)) { return }
+        $sys = "$env:SystemRoot\System32"
+        $a = New-ScheduledTaskAction -Execute "$sys\conhost.exe" -Argument "--headless `"$sys\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`""
+        $t.Settings.ExecutionTimeLimit = 'PT10M'
+        Set-ScheduledTask -TaskName $watchdogTaskName -Action $a -Settings $t.Settings -ErrorAction Stop | Out-Null
+        Log "Watchdog task: now starts PowerShell directly instead of through VBScript"
+    } catch { Log "Watchdog task: not switched from VBScript: $($_.Exception.Message)" }
 }
 # Copies the watchdog into ~\.openclaw (unless it's already there) and registers its task with the
 # installer's own script.
@@ -6051,14 +6070,12 @@ function Install-GatewayWatchdog {
     if (-not $src) { throw "the watchdog's files aren't next to this tool" }
     $dst = Join-Path $env:USERPROFILE '.openclaw'
     if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
-    foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs') {
-        $d = Join-Path $dst $f
-        if (-not (Test-Path -LiteralPath $d)) { Copy-Item -LiteralPath (Join-Path $src $f) -Destination $d -ErrorAction Stop }
+    foreach ($f in 'gateway-watchdog.ps1', 'openclaw-backup.ps1') {
+        $s = Join-Path $src $f; $d = Join-Path $dst $f
+        if ((Test-Path -LiteralPath $s) -and -not (Test-Path -LiteralPath $d)) { Copy-Item -LiteralPath $s -Destination $d -ErrorAction Stop }
     }
-    $bs = Join-Path $src 'openclaw-backup.ps1'
-    if ((Test-Path -LiteralPath $bs) -and -not (Test-Path -LiteralPath (Join-Path $dst 'openclaw-backup.ps1'))) { Copy-Item -LiteralPath $bs -Destination $dst }
     $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $src 'install-watchdog-task.ps1')`"",
-        '-WatchdogVbsPath', "`"$(Join-Path $dst 'gateway-watchdog.vbs')`"" -WindowStyle Hidden -Wait -PassThru
+        '-WatchdogPath', "`"$(Join-Path $dst 'gateway-watchdog.ps1')`"" -WindowStyle Hidden -Wait -PassThru
     if ($p.ExitCode -ne 0 -or (Get-WatchdogSetupState) -ne 'on') { throw "registering its scheduled task failed (exit code $($p.ExitCode))" }
     Log "Setup: watchdog installed in $dst"
 }

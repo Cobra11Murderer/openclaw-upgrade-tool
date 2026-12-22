@@ -758,6 +758,19 @@ if ($ImpactOnly) {
 try { $mutex = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog') } catch { if ($IssuesOnly) { 'ERROR: the watchdog is busy -- try again in a minute' }; exit 0 }
 $got = $false
 try { $got = $mutex.WaitOne($(if ($IssuesOnly) { 60000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+# A run takes seconds, so one that has held the lock for 10+ minutes is hung, and would keep every
+# later run from doing anything. Task Scheduler's time limit doesn't free it: that ends only the
+# process the task started, not the PowerShell inside it. Only a scheduled run of this very script
+# is ended (no switches after the file name), never one the upgrade tool started.
+$endedStuck = @()
+if (-not $got -and -not $IssuesOnly) {
+    $mine = '(?i)-File\s+"?' + [regex]::Escape($PSCommandPath) + '"?\s*$'
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue)) {
+        if ($p.ProcessId -eq $PID -or "$($p.CommandLine)" -notmatch $mine -or ((Get-Date) - $p.CreationDate).TotalMinutes -lt 10) { continue }
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $endedStuck += "PID $($p.ProcessId), started $($p.CreationDate.ToString('MMM d HH:mm'))" } catch {}
+    }
+    if ($endedStuck.Count) { try { $got = $mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $got = $true } }
+}
 if (-not $got) {
     if ($IssuesOnly) { 'ERROR: the watchdog is busy -- try again in a minute' }
     exit 0
@@ -821,6 +834,8 @@ function Send-Alert([string]$event, [string]$title, [string]$text) {
         Write-Log "alert sent ($event): $title"
     } catch { Write-Log "alert failed ($event): $($_.Exception.Message)" }
 }
+
+if ($endedStuck.Count) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null; Write-Log "WATCHDOG: ended a watchdog run that was stuck ($($endedStuck -join '; '))." }
 
 if ($IssuesOnly) {
     try {

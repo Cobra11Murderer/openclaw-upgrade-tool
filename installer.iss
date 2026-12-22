@@ -4,7 +4,7 @@
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
 #define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.17.0"
+#define MyAppVersion "1.17.1"
 #define MyAppPublisher "Cobra11Murderer"
 #define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
 
@@ -54,7 +54,6 @@ Source: "uninstall-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; keeps running independently of this tool's own install/uninstall lifecycle -- removed
 ; explicitly by [UninstallRun] below instead.
 Source: "gateway-watchdog.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
-Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
 ; Backups are started by the watchdog, from next to it.
 Source: "openclaw-backup.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
 ; A copy of the watchdog and its task script always goes in {app} too: the [Run] entry below
@@ -62,9 +61,13 @@ Source: "openclaw-backup.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignor
 ; was skipped here. (Until v1.15.0 the task script was marked dontcopy with no [Code] to extract
 ; it, so the [Run] entry pointed at a file that didn't exist and the task was never registered.)
 Source: "gateway-watchdog.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "gateway-watchdog.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "openclaw-backup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "install-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; The VBScript launcher, gone since v1.17.1. The one in .openclaw stays: a watchdog task that isn't
+; re-registered by this install may still start through it, until the tool switches it over.
+Type: files; Name: "{app}\gateway-watchdog.vbs"
 
 [Icons]
 ; Shortcuts launch the exe, not upgrade-gui.vbs, so the UAC prompt shows this tool's name and
@@ -80,7 +83,7 @@ Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\OpenClawUpgradeTool.exe
 ; `skipifsilent` postinstall Run entry here was found, live, to still fire and trigger a real
 ; UAC prompt even under /SILENT -- removed rather than relied on.)
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-watchdog-task.ps1"" -WatchdogVbsPath ""{%USERPROFILE}\.openclaw\gateway-watchdog.vbs"""; Flags: runhidden; Tasks: installwatchdog
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-watchdog-task.ps1"" -WatchdogPath ""{%USERPROFILE}\.openclaw\gateway-watchdog.ps1"""; Flags: runhidden; Tasks: installwatchdog
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall-watchdog-task.ps1"""; Flags: runhidden; RunOnceId: "RemoveWatchdogTask"

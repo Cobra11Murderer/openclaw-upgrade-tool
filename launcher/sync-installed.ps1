@@ -10,7 +10,7 @@ foreach ($f in 'upgrade-gui.ps1','OpenClawUpgradeTool.exe','OpenClawUpgradeHelpe
     "  $f matches build: $same"
 }
 $ws = New-Object -ComObject WScript.Shell
-$lnks = @("$env:USERPROFILE\OneDrive\Desktop\OpenClaw Upgrade.lnk", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OpenClaw Upgrade Tool\OpenClaw Upgrade.lnk") | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ }
+$lnks = @("$env:USERPROFILE\OneDrive\Desktop\Unofficial Upgrade Tool for OpenClaw.lnk", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Unofficial Upgrade Tool for OpenClaw\Unofficial Upgrade Tool for OpenClaw.lnk", "$env:USERPROFILE\OneDrive\Desktop\OpenClaw Upgrade.lnk", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OpenClaw Upgrade Tool\OpenClaw Upgrade.lnk") | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ }
 foreach ($l in $lnks) {
     $s = $ws.CreateShortcut($l.FullName)
     "$($l.FullName)`n  was: $($s.TargetPath)"

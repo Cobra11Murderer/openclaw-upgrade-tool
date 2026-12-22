@@ -1,11 +1,13 @@
-# OpenClaw Upgrade Tool
+# Unofficial Upgrade Tool for OpenClaw
 
-[![Latest release](https://img.shields.io/github/v/release/Cobra11Murderer/openclaw-upgrade-tool?label=release)](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/Cobra11Murderer/openclaw-upgrade-tool/total)](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases)
+[![Latest release](https://img.shields.io/github/v/release/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw?label=release)](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/total)](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Build installer](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/actions/workflows/build-installer.yml/badge.svg)](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/actions/workflows/build-installer.yml)
+[![Build installer](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/actions/workflows/build-installer.yml/badge.svg)](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/actions/workflows/build-installer.yml)
 
 A one-click upgrade tool for a local [OpenClaw](https://github.com/openclaw/openclaw) gateway install on Windows, built after `openclaw update` / `openclaw update repair` got permanently stuck behind a Windows-specific limitation in the updater's own stale-lease cleanup (it can't verify old process IDs are dead on Windows: `Exact process command census is unavailable on win32` — see [openclaw/openclaw#170956](https://github.com/openclaw/openclaw/issues/170956)).
+
+**Unofficial** means just that: this is an independent project. It isn't made, endorsed or supported by the OpenClaw Foundation, and "OpenClaw" is used only to say what the tool works with. Problems with this tool belong in [its own issues](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/issues), not OpenClaw's.
 
 **At a glance:**
 - One window, one click, for the whole upgrade — no manual `npm install -g`, no remembering to stop/restart the gateway service, no guessing whether `doctor --fix` left the Scheduled Task disabled.
@@ -18,7 +20,7 @@ A one-click upgrade tool for a local [OpenClaw](https://github.com/openclaw/open
 
 ![Main window — gateway status, watchdog toggle, and every action in one place](docs/screenshot-main.png)
 
-The main window at a glance: live gateway status (up/down, port, last watchdog event) with a colored status dot, the current OpenClaw Gateway Watchdog state with a one-click toggle, current vs. latest-on-npm version, backup size, and every action (Upgrade Now, Update Plugins, Run Doctor, View Live Log, Recent Crashes, Restart Gateway, Rollback, Open Portal, Clear Cache, Diagnose & Fix, Upstream Report) in one window. Every button has a tooltip explaining exactly what it does before you click it.
+The main window at a glance: live gateway status (up/down, port, last watchdog event) with a colored status dot, the current OpenClaw Gateway Watchdog state with a one-click toggle, current vs. latest-on-npm version, backups, and every action (Upgrade, Update Plugins, Run Doctor, View Live Log, Recent Crashes, Restart Gateway, Rollback, Open Portal, Clear Cache, Diagnose & Fix, Upstream Report, Plugin Times) in one window. Every button has a tooltip explaining exactly what it does before you click it.
 
 Instead of `openclaw update`, this does a plain `npm install -g` of the package, sequenced to avoid two real failures hit while building it:
 
@@ -36,13 +38,14 @@ Instead of `openclaw update`, this does a plain `npm install -g` of the package,
 | `app.ico` | The tool's icon — window, taskbar, and Start Menu/desktop shortcuts. |
 | `elevate-hidden.vbs` | Used internally by `upgrade-gui.ps1` to request the UAC-elevated relaunch via `ShellExecute("runas", ...)` with a hidden window style, instead of a visible console that then hides itself — see the gotcha below. |
 | `OpenClawUpgradeHelper.dll` | Precompiled helper (just the console-hide P/Invoke signatures) that `upgrade-gui.ps1` loads instead of compiling the same code inline on every launch — see the gotcha below. Rebuilt automatically if missing. |
-| `installer.iss` | Inno Setup source for the installer. Build it yourself with `ISCC installer.iss` (produces `dist\OpenClawUpgradeTool-Setup-<version>.exe`), or just grab the prebuilt one from [Releases](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest) — a [GitHub Actions workflow](.github/workflows/build-installer.yml) builds it automatically and attaches it to the release whenever a `vX.Y.Z` tag is pushed. |
+| `installer.iss` | Inno Setup source for the installer. Build it yourself with `ISCC installer.iss` (produces `dist\OpenClawUpgradeTool-Setup-<version>.exe`), or just grab the prebuilt one from [Releases](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/releases/latest) — a [GitHub Actions workflow](.github/workflows/build-installer.yml) builds it automatically and attaches it to the release whenever a `vX.Y.Z` tag is pushed. |
 | `gateway-watchdog.ps1` | The optional Gateway Watchdog itself — see below. Installed to `%USERPROFILE%\.openclaw` (not `{app}`), so it keeps running independently of this tool's own install/uninstall. |
 | `install-watchdog-task.ps1` / `uninstall-watchdog-task.ps1` | Register/unregister the "OpenClaw Gateway Watchdog" Scheduled Task — run automatically by the installer/uninstaller (and by **Quick setup** or **Diagnose & Fix** if the watchdog was skipped at install time), not meant to be run by hand. A copy of the watchdog is kept in the install folder for that. |
 | `openclaw-backup.ps1` | Makes, tests and copies backups (see Backups below). Installed next to the watchdog in `%USERPROFILE%\.openclaw`; the watchdog starts it when a backup is due, and the tool's Backups window runs it on demand. |
 | `packaging/winget.ps1` | Writes the winget package files for a published release. |
 | `tests/check-syntax.ps1` | Parses every script, including the ones kept as text inside `upgrade-gui.ps1` for background jobs. |
-| `tests/install-test.ps1` | Run by the GitHub build on a clean Windows machine: installs the new installer, checks the files and the watchdog task, runs the watchdog once, starts the tool, and uninstalls. A release only gets its installer if it passes. |
+| `tests/run-tests.ps1` | Runs every `tests/*.test.ps1` under Windows PowerShell and PowerShell 7: the watchdog, backups, restore and the health check, against stand-ins for OpenClaw, GitHub and Discord. Needs Node.js 22.5+; doesn't touch your OpenClaw. |
+| `tests/install-test.ps1` | Run by the GitHub build on a clean Windows machine: installs the new installer, checks the files and the watchdog task, runs the watchdog once, starts the tool, uninstalls, then does an update from v1.17.1. A release only gets its installer if it passes. |
 
 ## Gateway Watchdog (optional)
 
@@ -67,6 +70,7 @@ The installer offers an "Install the OpenClaw Gateway Watchdog" checkbox (checke
 - **Daily digest of OpenClaw's log** in `%USERPROFILE%\.openclaw\logs\daily\openclaw-<date>.json`: stall time per hour, the stall profiler's hottest code, every start-up (time to "ready" and the slowest plugins), and error counts. OpenClaw deletes yesterday's log, so this is what keeps weeks of evidence. Refreshed about hourly and right after each start-up; kept for 180 days. The Uptime window's **Daily Digests** button shows them day by day: frozen time by hour, what the stall profiler caught, start-ups with their slowest plugins, and the most common errors.
 - **Start-up times:** each gateway start-up gets a `STARTUP` line (`gateway ready at 20:46 after 7m 07s (slowest plugins: ...)`) and a row in `logs\startup-history.csv`. Plugins load side by side, so every plugin within 20% of the slowest is named. The Uptime window shows the latest and the median; the weekly report the count, median and slowest, against the week before. A start-up that takes 15+ minutes (`-SlowStartupMin`, 0 = off) also sends a notification naming the plugins that held it up.
 - **Early restart** (off by default; tick it in the tool's **Settings**): when the gateway has been struggling for 20+ minutes in a row, restart it before it hangs or dies by itself. Never within 45 minutes of the gateway starting (start-up itself stalls heavily), at most once every 6 hours, with a snapshot first. A struggling episode in a gateway's first 45 minutes is logged but not announced, for the same reason. `-PreemptAfterMin <n>` on the task's command line overrides the setting (`0` = off).
+- **Low-disk warning:** notifies once when the drive with your user folder has less than 10 GB free, and again below 2 GB, with how much it had a week ago and what this tool can clear (npm's cache, old backups, what a restore set aside, old Node.js versions). Set the limit in the tool's **Settings** (0 = never). It keeps one line a day in `logs\disk-history.csv`.
 - **Scheduled backups** (off until you turn them on in the **Backups** window or Quick setup): starts `openclaw-backup.ps1` as its own low-priority process when one is due and the gateway is up and not struggling. One missed while the PC was off runs later; a failed one is tried again after 6 hours. You're told once when backups, or the second copy, start failing.
 - **Phone alerts:** if a Discord webhook is set up in the tool's **Settings**, it also posts the down alert (with its cause), "back up" (after an alerted outage), auto-fixes, auto-unblock and stuck restarts, struggling, slow start-ups, upgrade results, and new releases there, watched-issue changes, so you hear about them away from the PC, even when the tool isn't running.
 
@@ -79,11 +83,11 @@ Uninstalling the tool also removes the watchdog Scheduled Task, but leaves `gate
 **Settings** (footer link, or the tray menu) holds the features that run on their own:
 
 - **Start with Windows:** a logon task starts the tool hidden in the tray, elevated, so there's no UAC prompt at every logon. Needed for overnight upgrades and the weekly report, which run inside the tool.
-- **Health check after every upgrade and rollback:** the gateway listening isn't enough (after the 2026.12.12 upgrade it listened, then hung in "starting" ten minutes later). So after an upgrade the tool keeps probing it: 10 minutes of steady answers means healthy. If it stops answering for 6 minutes in a row, or never manages 10 good minutes within 25, the tool offers to roll back to the version you had, in one click.
+- **Health check after every upgrade and rollback:** the gateway listening isn't enough (after the 2026.12.12 upgrade it listened, then hung in "starting" ten minutes later). So after an upgrade the tool keeps probing it: 10 minutes of steady answers, once OpenClaw's log says it has finished starting, means healthy. If it then stops answering for 6 minutes in a row, never manages 10 good minutes within 25, or restarts itself three times, the tool offers to roll back to the version you had, in one click. While it's still starting, silence is normal (after the 2026.12.17 upgrade it was silent for 5.6 of its 17 minutes), so only 15 silent minutes count, or a start-up half as long again as this PC's slowest recent one (at least 25 minutes). Running Update Plugins or Restart Gateway meanwhile starts the check over.
 - **Overnight upgrades** (off by default): once a night at the hour you pick (or up to 2 hours later if the PC was asleep), runs the same pre-flight check as **Upgrade Now**. It upgrades only if there's a newer release that has been out long enough (24 hours by default, so a broken release is usually replaced before you get it) and the pre-flight check finds nothing wrong. Other OpenClaw programs being open don't stop it; they're closed first only if you tick that box. Then the health check runs, and rolls back by itself if it fails (unless you untick that). Every step is announced by notification and Discord.
 - **Phone alerts (Discord webhook):** paste a webhook URL (Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy URL), pick which alerts you want, and **Send test**. The URL is stored encrypted for your Windows account (DPAPI) in `%USERPROFILE%\.openclaw\upgrade-tool-alerts.json` and never logged. Alerts include the PC's name.
 - **Weekly report:** on the day and hour you pick, writes a Markdown report to `%USERPROFILE%\.openclaw\logs\reports` (and optionally a second folder, like an Obsidian vault). It covers uptime against the week before, outages with causes, the longest outage, watchdog fixes, struggling episodes, frozen time and start-up times (both against the week before), the top causes of main-thread freezes, OpenClaw's most common error, and version changes, with a notification (click to open it) and a Discord summary. **Create one now** makes one on demand.
-- **Gateway watchdog:** switches the watchdog's early restart on or off and sets how long the gateway must have been struggling first (stored in `%USERPROFILE%\.openclaw\upgrade-tool-watchdog.json`, read by the watchdog on every run).
+- **Gateway watchdog:** switches the watchdog's early restart on or off, sets how long the gateway must have been struggling first, and sets the limit for the low-disk warning (stored in `%USERPROFILE%\.openclaw\upgrade-tool-watchdog.json`, read by the watchdog on every run).
 - **Release risk in the pre-flight check:** before an upgrade (manual or overnight), the pre-flight lists every GitHub release between your version and the target, flags any that list breaking changes, quotes items about Windows (first), migrations or requirements, and counts open issues reported against the target since it came out. Since about 2026.12.6, OpenClaw's stable GitHub releases hold only a link to the notes, in `CHANGELOG/<version>.md`; the pre-flight reads that file (before v1.15.0 it saw only the link and found nothing to flag). Three or more about Windows, or any labelled regression, is a warning, and a warning means an overnight upgrade waits.
 
 ## Diagnose & Fix, Upstream Report and Plugin Times
@@ -126,7 +130,7 @@ OpenClaw runs on Node.js, and Node needs updating too. The main window shows the
 
 ## Usage
 
-**Installer (recommended):** download `OpenClawUpgradeTool-Setup-<version>.exe` from the [latest release](https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/latest) and run it. It installs per-user to `%LOCALAPPDATA%\OpenClawUpgradeTool` — no admin rights needed to install — and adds a Start Menu group (with an uninstaller) plus an optional desktop shortcut. The tool itself still self-elevates via UAC when you actually run an action, since stopping/starting the `OpenClaw Gateway` Scheduled Task requires admin rights.
+**Installer (recommended):** download `OpenClawUpgradeTool-Setup-<version>.exe` from the [latest release](https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/releases/latest) and run it. It installs per-user to `%LOCALAPPDATA%\OpenClawUpgradeTool` — no admin rights needed to install — and adds a Start Menu group (with an uninstaller) plus an optional desktop shortcut. The tool itself still self-elevates via UAC when you actually run an action, since stopping/starting the `OpenClaw Gateway` Scheduled Task requires admin rights.
 
 **After an update:** the tool stays in the tray, and opening it brings the running copy forward, so a version installed while it's running isn't loaded by itself. It notices within a minute, or as soon as you open it, and offers a restart: a notification, an orange **Restart for v...** link at the bottom right, and a tray menu item. It never restarts without your click, and it waits while a job or a health check is running.
 
@@ -163,6 +167,7 @@ These were all found and fixed live while building this tool — recorded here s
 
 ## Changelog
 
+- **v1.18.0** — **New name: Unofficial Upgrade Tool for OpenClaw** (it was OpenClaw Upgrade Tool), because it isn't made by the OpenClaw Foundation. It updates in place; settings, backups and the watchdog stay. **Low-disk warning:** the watchdog tells you when drive C: is running out of space, and what could be cleared. **Fairer health check after upgrades:** a slow start-up no longer counts as a failed upgrade, and Update Plugins during the check starts it over. The watchdog, backups, restore and health check now have tests that run on every change.
 - **v1.17.1** — The watchdog no longer starts through VBScript, which Windows is phasing out and which could hang and keep the watchdog from running. A hung run is stopped after 10 minutes, and the next one clears up what's left of it. The tool switches an existing watchdog task over the next time it starts.
 - **v1.17.0** — **Backups:** make one now or on a schedule, keep a second copy on another drive or a NAS, and have each one proven by unpacking it and opening its databases. **Restore** goes back to a backup, sets the current state aside, and undoes itself if the gateway doesn't come back up. You're told when backups start failing. The **Clear Backups** button is now part of the Backups window, where you pick which ones to delete.
 - **v1.16.0** — **Restart to load a new version:** a tool left running in the tray notices when it's been updated and offers a restart, instead of quietly staying on the old version. **Node.js counts in Upgrade Results:** a Node update gets its own before/after result, or shares one with an OpenClaw upgrade made within a day of it. A result that's replaced before its 3 days are up is now announced instead of dropped. **Partial fixes for watched issues:** you're told when a related fix ships while the issue is still open, and the final fix is matched to the pull request that closed the issue rather than the earliest related one. The watchdog now creates the watched-issues list itself. **Install test:** every build is installed, checked and uninstalled on a clean Windows machine before it's released.
@@ -200,3 +205,14 @@ If this saved you some time, you can [buy me a coffee via PayPal](https://www.pa
 - Windows, PowerShell 5.1+
 - Node/npm and `openclaw` on PATH
 - The gateway running as a Windows Scheduled Task (default: `OpenClaw Gateway`)
+
+## Licenses and credits
+
+This tool is released under the [MIT license](LICENSE). It contains no code or artwork from the projects it works with:
+
+- **[OpenClaw](https://github.com/openclaw/openclaw)** (MIT, copyright OpenClaw Foundation) isn't included. The tool runs the copy you installed, and gets new versions from npm. Release notes and issues it shows are read from GitHub, not copied into it.
+- **[Node.js](https://nodejs.org)** isn't included. Update Node.js downloads it from nodejs.org.
+- **[BurntToast](https://github.com/Windos/BurntToast)** isn't included. It's used for notifications if you already have it.
+- The installer is built with **[Inno Setup](https://jrsoftware.org/isinfo.php)** by Jordan Russell and Martijn Laan.
+
+OpenClaw, Node.js, Discord, Windows and other names belong to their owners. Much of the code was written with [Claude Code](https://claude.com/claude-code).

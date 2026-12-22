@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 # Not as the parameter's default: Windows PowerShell has no $PSScriptRoot there with a mandatory parameter.
 if (-not $OutDir) { $OutDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\winget' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$repo = 'Cobra11Murderer/openclaw-upgrade-tool'; $id = 'Cobra11Murderer.OpenClawUpgradeTool'; $schema = '1.28.0'
+$repo = 'Cobra11Murderer/unofficial-upgrade-tool-for-openclaw'; $id = 'Cobra11Murderer.UnofficialUpgradeToolForOpenClaw'; $schema = '1.28.0'
 $hdr = @{ 'User-Agent' = 'OpenClawUpgradeTool' }
 $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/v$Version" -Headers $hdr
 $asset = @($rel.assets | Where-Object { $_.name -eq "OpenClawUpgradeTool-Setup-$Version.exe" })[0]
@@ -30,7 +30,7 @@ if ($Verify) {
     finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 }
 $date = ([datetime]$rel.published_at).ToUniversalTime().ToString('yyyy-MM-dd')
-$dir = Join-Path $OutDir "manifests\c\Cobra11Murderer\OpenClawUpgradeTool\$Version"
+$dir = Join-Path $OutDir "manifests\c\Cobra11Murderer\UnofficialUpgradeToolForOpenClaw\$Version"
 New-Item -ItemType Directory -Force $dir | Out-Null
 function Save([string]$Name, [string]$Kind, [string]$Body) {
     $t = "# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$Kind.$schema.schema.json`n`nPackageIdentifier: $id`nPackageVersion: $Version`n$($Body.Trim() -replace "`r", '')`nManifestType: $Kind`nManifestVersion: $schema`n"
@@ -57,16 +57,16 @@ PackageLocale: en-US
 Publisher: Cobra11Murderer
 PublisherUrl: https://github.com/Cobra11Murderer
 PublisherSupportUrl: https://github.com/$repo/issues
-PackageName: OpenClaw Upgrade Tool
+PackageName: Unofficial Upgrade Tool for OpenClaw
 PackageUrl: https://github.com/$repo
 License: MIT
 LicenseUrl: https://github.com/$repo/blob/master/LICENSE
 ShortDescription: One-click upgrades, backups and a watchdog for a local OpenClaw gateway on Windows.
 Description: |-
-  Keeps a local OpenClaw gateway on Windows running and up to date. Not affiliated with OpenClaw.
+  Keeps a local OpenClaw gateway on Windows running and up to date. An independent project, not made, endorsed or supported by the OpenClaw Foundation.
   Upgrades OpenClaw in one click, with a pre-flight check, a backup first, and a roll-back if the gateway isn't healthy afterwards. A watchdog task (installed by default) checks the gateway every 5 minutes, restarts it when it's down and says why. Also backs OpenClaw up on a schedule with a restore test, updates Node.js, finds known Windows problems and offers fixes, and shows uptime, start-up times and freezes.
   Needs OpenClaw installed through npm. The tool asks for administrator rights when it starts, because it stops and starts the gateway's scheduled task.
-Moniker: openclaw-upgrade
+Moniker: unofficial-upgrade-tool-for-openclaw
 Tags:
 - backup
 - gateway
@@ -74,5 +74,8 @@ Tags:
 - updater
 - watchdog
 ReleaseNotesUrl: $($rel.html_url)
+InstallationNotes: |-
+  Needs OpenClaw installed through npm.
+  This adds a scheduled task, "OpenClaw Gateway Watchdog", that runs every 5 minutes under your account and restarts the OpenClaw gateway when it's down. You can turn it off in the tool; uninstalling removes it.
 "@
 Write-Output $dir

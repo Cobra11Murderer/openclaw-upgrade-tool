@@ -1,12 +1,14 @@
-; Inno Setup script for OpenClaw Upgrade Tool.
+; Inno Setup script for the Unofficial Upgrade Tool for OpenClaw. It was called OpenClaw Upgrade Tool until
+; v1.18.0. The AppId, the install folder and the exe and setup file names stay: that's how an older
+; version is found and updated, and older versions only accept an update with that file name.
 ; Installs per-user (no admin needed to install) -- the tool itself still
 ; self-elevates via UAC when actually run, since stopping/starting the
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
-#define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.17.1"
+#define MyAppName "Unofficial Upgrade Tool for OpenClaw"
+#define MyAppVersion "1.18.0"
 #define MyAppPublisher "Cobra11Murderer"
-#define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
+#define MyAppURL "https://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw"
 
 [Setup]
 AppId={{B4F3C6B0-6E8E-4C8C-9B6B-3B2D2E0B6B8A}
@@ -17,7 +19,8 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={localappdata}\OpenClawUpgradeTool
-DefaultGroupName=OpenClaw Upgrade Tool
+DefaultGroupName={#MyAppName}
+UsePreviousGroup=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=dist
@@ -68,14 +71,17 @@ Source: "install-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; The VBScript launcher, gone since v1.17.1. The one in .openclaw stays: a watchdog task that isn't
 ; re-registered by this install may still start through it, until the tool switches it over.
 Type: files; Name: "{app}\gateway-watchdog.vbs"
+; Shortcuts under the old name. The desktop one only if a new one takes its place.
+Type: filesandordirs; Name: "{userprograms}\OpenClaw Upgrade Tool"
+Type: files; Name: "{autodesktop}\OpenClaw Upgrade.lnk"; Tasks: desktopicon
 
 [Icons]
 ; Shortcuts launch the exe, not upgrade-gui.vbs, so the UAC prompt shows this tool's name and
 ; icon instead of Windows PowerShell's. AppUserModelID matches the one upgrade-gui.ps1 sets, so
 ; the running window groups with the shortcut on the taskbar.
-Name: "{group}\OpenClaw Upgrade"; Filename: "{app}\OpenClawUpgradeTool.exe"; WorkingDir: "{app}"; AppUserModelID: "Cobra11Murderer.OpenClawUpgradeTool"
-Name: "{group}\{cm:UninstallProgram,OpenClaw Upgrade Tool}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\OpenClaw Upgrade"; Filename: "{app}\OpenClawUpgradeTool.exe"; WorkingDir: "{app}"; AppUserModelID: "Cobra11Murderer.OpenClawUpgradeTool"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\OpenClawUpgradeTool.exe"; WorkingDir: "{app}"; AppUserModelID: "Cobra11Murderer.OpenClawUpgradeTool"
+Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\OpenClawUpgradeTool.exe"; WorkingDir: "{app}"; AppUserModelID: "Cobra11Murderer.OpenClawUpgradeTool"; Tasks: desktopicon
 
 ; No postinstall launch of upgrade-gui.vbs: the tool self-elevates via UAC and starts managing
 ; a live gateway, so it should only ever open when the user deliberately double-clicks it --

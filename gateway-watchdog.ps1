@@ -45,6 +45,8 @@ Behavior:
 - Scheduled backups (switched on in the upgrade tool's Backups window): starts openclaw-backup.ps1 as
   its own process when one is due and the gateway is up, and notifies once when backups or the second
   copy start failing.
+- Low disk space: notifies once when the system drive has less than $LowDiskGB GB free (and again under
+  2 GB), with what it was a week ago and what of OpenClaw's own could be cleared.
 - If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
 
 Toast notifications use the BurntToast module if it's installed, otherwise Windows' own toast
@@ -86,6 +88,9 @@ param(
     # Upgrade results: this many days after an OpenClaw or Node.js change, compare the week before
     # with the days since (start-up time, frozen time, outages, errors) and notify. 0 turns it off.
     [int]$ImpactAfterDays = 3,
+    # Low disk space: notify when the system drive has less than this many GB free. -1 = use the
+    # upgrade tool's Settings (upgrade-tool-watchdog.json; 10 unless changed there), 0 = off.
+    [int]$LowDiskGB = -1,
     # Just print the before/after comparison for every known upgrade as JSON and exit (used by the
     # upgrade tool's Uptime window). -RunsLog adds the upgrade tool's own run log as a source.
     [switch]$ImpactOnly,
@@ -540,7 +545,7 @@ function Find-IssueRef([string]$text, [string[]]$refs) {
         for ($k = $lines.Count - 1; $k -ge [math]::Max(0, $lines.Count - 40); $k--) {
             if ($lines[$k] -match '^ ?[-*]\s+(.+)$') { $quote = $Matches[1]; break }
         }
-        $quote = (($quote -replace '\[([^\]]+)\]\([^)]+\)', '$1') -replace '\s*\(#\d+[^)]*\).*$', '').Trim()
+        $quote = (($quote -replace '\[([^\]]+)\]\([^)]+\)', '$1') -replace '\s*\(#\d+[^)]*\).*$', '' -replace '[\s(\[]+$', '').Trim()
         if ($quote.Length -gt 200) { $quote = $quote.Substring(0, 197) + '...' }
         return [pscustomobject]@{ Ref = $ref; Quote = $quote }
     }
@@ -829,7 +834,7 @@ function Send-Alert([string]$event, [string]$title, [string]$text) {
         if ($cfg.events -and $cfg.events.PSObject.Properties[$event] -and -not $cfg.events.$event) { return }
         $url = (New-Object System.Net.NetworkCredential('', (ConvertTo-SecureString "$($cfg.webhook)"))).Password
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $body = @{ username = 'OpenClaw Watchdog'; content = "**$title** ($env:COMPUTERNAME)`n$text" } | ConvertTo-Json -Compress
+        $body = @{ username = 'Gateway watchdog (unofficial)'; content = "**$title** ($env:COMPUTERNAME)`n$text" } | ConvertTo-Json -Compress
         $null = Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 10
         Write-Log "alert sent ($event): $title"
     } catch { Write-Log "alert failed ($event): $($_.Exception.Message)" }
@@ -1059,6 +1064,62 @@ function Update-LogDigest {
     Get-ChildItem $dailyDir -Filter 'openclaw-*.json' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-180) } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+# --- Disk space ----------------------------------------------------------------------------------
+# On 2026-12-21 C: had been filling up for weeks and was down to 4 GB. Nothing had said so: the tool's
+# Diagnose window checks, but only when it's opened.
+function Get-LowDiskLimit {
+    if ($LowDiskGB -ge 0) { return $LowDiskGB }
+    try { $c = Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json" -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $c.lowDiskGB) { return [math]::Max(0, [int]$c.lowDiskGB) } } catch {}
+    10
+}
+function Get-FolderGB([string]$Path) {
+    $sum = 0L
+    if (Test-Path -LiteralPath $Path -PathType Container) { try { foreach ($f in (New-Object IO.DirectoryInfo $Path).EnumerateFiles('*', 'AllDirectories')) { $sum += $f.Length } } catch {} }
+    $sum / 1GB
+}
+# What this tool and OpenClaw leave behind that can safely be cleared, biggest first.
+function Get-ClearableSpace {
+    $l = @()
+    $l += [pscustomobject]@{ Name = "npm's download cache"; How = 'Clear Cache'; GB = Get-FolderGB "$env:LOCALAPPDATA\npm-cache" }
+    $l += [pscustomobject]@{ Name = 'OpenClaw backups'; How = 'Backups'; GB = Get-FolderGB "$env:USERPROFILE\OpenClawBackups" }
+    foreach ($d in @(Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(\.openclaw-before-restore-|OpenClawRestore-)' })) { $l += [pscustomobject]@{ Name = "$($d.Name), left by a restore"; How = 'delete it if all is well'; GB = Get-FolderGB $d.FullName } }
+    $cmd = "$env:USERPROFILE\.openclaw\gateway.cmd"
+    if ((Test-Path -LiteralPath $cmd) -and (Get-Content -LiteralPath $cmd -Raw) -match '(?im)^\s*"([^"\r\n]+)\\node\.exe"') {
+        $cur = $Matches[1]
+        foreach ($d in @(Get-ChildItem -LiteralPath (Split-Path $cur) -Directory -Filter 'node-*' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $cur -and (Test-Path -LiteralPath "$($_.FullName)\node.exe") })) { $l += [pscustomobject]@{ Name = "old $($d.Name)"; How = 'delete it if nothing uses it'; GB = Get-FolderGB $d.FullName } }
+    }
+    @($l | Where-Object { $_.GB -ge 0.1 } | Sort-Object GB -Descending)
+}
+# 0 = fine, 1 = under the limit, 2 = under 2 GB. Once warned, it takes a bit more than the limit to be
+# fine again, so a drive hovering around it doesn't warn every day.
+function Get-DiskLevel([double]$FreeGB, [double]$Limit, [int]$Before) {
+    if ($Limit -le 0) { return 0 }
+    if ($FreeGB -lt [math]::Min(2, $Limit) -or ($Before -eq 2 -and $FreeGB -lt [math]::Min(3, $Limit))) { return 2 }
+    if ($FreeGB -lt $Limit -or ($Before -ge 1 -and $FreeGB -lt $Limit * 1.2)) { return 1 }
+    0
+}
+# One line a day in logs\disk-history.csv, for "it was 29 GB a week ago".
+function Update-DiskHistory([double]$FreeGB, [datetime]$Now) {
+    $f = "$logDir\disk-history.csv"; $rows = @()
+    if (Test-Path -LiteralPath $f) { $rows = @([IO.File]::ReadAllLines($f) | Where-Object { $_ -match '^\d{4}-\d\d-\d\d,[\d.]+$' }) }
+    $day = $Now.ToString('yyyy-MM-dd')
+    if (-not @($rows | Where-Object { $_.StartsWith($day) }).Count) {
+        $rows += "$day," + $FreeGB.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+        [IO.File]::WriteAllLines($f, @('date,freeGB') + @($rows | Select-Object -Last 180))
+    }
+    $rows
+}
+function Get-DiskTrend($Rows, [double]$FreeGB, [datetime]$Now) {
+    foreach ($r in @($Rows)) {
+        $p = "$r" -split ','; $d = [datetime]::ParseExact($p[0], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture); $ago = ($Now.Date - $d).Days
+        if ($ago -gt 8) { continue }   # the oldest one from the last 8 days
+        $was = [double]::Parse($p[1], [Globalization.CultureInfo]::InvariantCulture)
+        if ($ago -ge 1 -and $was - $FreeGB -ge 1) { return "; it was {0:N0} GB {1}" -f $was, $(if ($ago -ge 6) { 'a week ago' } elseif ($ago -eq 1) { 'yesterday' } else { "$ago days ago" }) }
+        return ''
+    }
+    ''
+}
+
 # --- Scheduled backups ---------------------------------------------------------------------------
 $backupScript = "$PSScriptRoot\openclaw-backup.ps1"
 $backupConfigFile = "$env:USERPROFILE\.openclaw\upgrade-tool-backup.json"
@@ -1117,6 +1178,28 @@ try {
 }
 
 $now = Get-Date
+
+# Disk space, whether the gateway is up or not: a full drive is a reason for it to be down.
+try {
+    $limit = Get-LowDiskLimit
+    if ($limit -gt 0) {
+        $drive = New-Object System.IO.DriveInfo $env:SystemDrive
+        $freeGB = $drive.AvailableFreeSpace / 1GB
+        $hist = Update-DiskHistory $freeGB $now
+        $was = if ($state.PSObject.Properties['diskLevel']) { [int]$state.diskLevel } else { 0 }
+        $lvl = Get-DiskLevel $freeGB $limit $was
+        if ($lvl -gt $was) {
+            $clear = @(Get-ClearableSpace | Select-Object -First 3 | ForEach-Object { "{0} {1:N1} GB ({2})" -f $_.Name, $_.GB, $_.How })
+            $msg = ("Only {0:N1} GB free{1}. {2}" -f $freeGB, (Get-DiskTrend $hist $freeGB $now), $(if ($lvl -eq 2) { 'Upgrades, backups and Windows itself can fail now.' } else { 'Under about 2 GB, upgrades, backups and Windows itself can fail.' })) +
+                   $(if ($clear.Count) { " You could clear: $($clear -join '; ')." } else { " Little of it is OpenClaw's." })
+            Write-Log "DISK: $env:SystemDrive $msg"
+            $title = $(if ($lvl -eq 2) { "Drive $env:SystemDrive is nearly full" } else { "Drive $env:SystemDrive is getting full" })
+            Send-Toast $title $msg
+            Send-Alert 'disk' $title $msg
+        } elseif ($was -gt 0 -and $lvl -eq 0) { Write-Log ("DISK: {0} has {1:N0} GB free again." -f $env:SystemDrive, $freeGB) }
+        if ($lvl -ne $was) { Set-StateValue 'diskLevel' $lvl }
+    }
+} catch { Write-Log "disk space check failed: $($_.Exception.Message)" }
 
 if ($up) {
     if ($state.lastKnownUp -eq $false) {
@@ -1281,7 +1364,7 @@ if ($up) {
             if ($latest -and $installed -and $latest -ne $installed -and $latest -ne $notified -and
                 ([version]($latest -replace '[^\d.].*$', '')) -gt ([version]($installed -replace '[^\d.].*$', ''))) {
                 Write-Log "UPDATE: OpenClaw $latest is available (installed: $installed)."
-                Send-Toast 'OpenClaw update available' "Version $latest is out (you have $installed). Open OpenClaw Upgrade to see what's new and install it."
+                Send-Toast 'OpenClaw update available' "Version $latest is out (you have $installed). Open the upgrade tool to see what's new and install it."
                 Send-Alert 'upgrades' "OpenClaw $latest is out" "You have $installed."
                 Set-StateValue 'lastNotifiedVersion' $latest
             }
@@ -1405,8 +1488,8 @@ if ($up) {
                 $canRestart = $true
             } catch {
                 Write-Log "AUTOFIX FAILED: couldn't turn the '$GatewayTaskName' task back on: $($_.Exception.Message)"
-                Send-Toast 'OpenClaw gateway task is off' "The watchdog couldn't turn it back on. Open OpenClaw Upgrade > Diagnose & Fix."
-                Send-Alert 'autofix' 'OpenClaw gateway task is off' "The gateway's scheduled task is turned off and the watchdog couldn't turn it back on ($($_.Exception.Message)). Open OpenClaw Upgrade > Diagnose & Fix, or turn it on in Task Scheduler as an administrator."
+                Send-Toast 'OpenClaw gateway task is off' "The watchdog couldn't turn it back on. Open the upgrade tool > Diagnose & Fix."
+                Send-Alert 'autofix' 'OpenClaw gateway task is off' "The gateway's scheduled task is turned off and the watchdog couldn't turn it back on ($($_.Exception.Message)). Open the upgrade tool > Diagnose & Fix, or turn it on in Task Scheduler as an administrator."
             }
         } elseif ($cause.Code -eq 'stale-lock' -and $done -notmatch 'lock' -and $lh.Pid -and
                   $state.PSObject.Properties['staleLockPid'] -and [int]$state.staleLockPid -eq [int]$lh.Pid) {

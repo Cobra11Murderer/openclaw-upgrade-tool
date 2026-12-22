@@ -11,11 +11,11 @@ using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("OpenClaw Upgrade Tool")]
-[assembly: AssemblyProduct("OpenClaw Upgrade Tool")]
+[assembly: AssemblyTitle("Unofficial Upgrade Tool for OpenClaw")]
+[assembly: AssemblyProduct("Unofficial Upgrade Tool for OpenClaw")]
 [assembly: AssemblyCompany("Cobra11Murderer")]
-[assembly: AssemblyVersion("1.17.1.0")]
-[assembly: AssemblyFileVersion("1.17.1.0")]
+[assembly: AssemblyVersion("1.18.0.0")]
+[assembly: AssemblyFileVersion("1.18.0.0")]
 
 static class Launcher
 {
@@ -52,7 +52,7 @@ static class Launcher
         if (!File.Exists(script))
         {
             MessageBox.Show("upgrade-gui.ps1 was not found next to this launcher:\n\n" + dir,
-                "OpenClaw Upgrade Tool", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "Unofficial Upgrade Tool for OpenClaw", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
         var psi = new ProcessStartInfo("powershell.exe",

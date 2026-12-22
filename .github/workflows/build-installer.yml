@@ -43,6 +43,18 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\check-syntax.ps1
         shell: pwsh
 
+      - name: Set up Node.js
+        # The tests' stand-ins for OpenClaw, GitHub and Discord are small Node.js scripts.
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Tests
+        # The watchdog, backups, restore and health check, under Windows PowerShell and PowerShell 7.
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
+        timeout-minutes: 40
+        shell: pwsh
+
       - name: Build launcher exe
         run: powershell -NoProfile -ExecutionPolicy Bypass -File launcher\build.ps1
         shell: pwsh

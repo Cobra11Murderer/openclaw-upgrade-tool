@@ -82,6 +82,7 @@ Check 'nothing installed yet' (-not (Test-Path $app) -and -not (Get-Task $taskNa
 $log = Join-Path ([IO.Path]::GetTempPath()) 'ocut-install.log'
 $p = Start-Process $Installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"" -PassThru -Wait
 Check 'installer finished' ($p.ExitCode -eq 0) "exit $($p.ExitCode)"
+Check 'versions before v1.18.0 accept its file name' ((Split-Path $Installer -Leaf) -match '^OpenClawUpgradeTool-Setup-[\d.]+\.exe$') (Split-Path $Installer -Leaf)
 foreach ($f in 'OpenClawUpgradeTool.exe', 'upgrade-gui.ps1', 'upgrade-gui.vbs', 'elevate-hidden.vbs', 'app.ico', 'gateway-watchdog.ps1', 'openclaw-backup.ps1', 'install-watchdog-task.ps1', 'uninstall-watchdog-task.ps1') { Check "installed: $f" (Test-Path (Join-Path $app $f)) }
 foreach ($f in 'gateway-watchdog.ps1', 'openclaw-backup.ps1') { Check "watchdog in .openclaw: $f" (Test-Path (Join-Path $oc $f)) }
 
@@ -127,6 +128,7 @@ if (-not $g.HasExited) { Stop-Process -Id $g.Id -Force; [void]$g.WaitForExit(150
 $errs = @($text -split "`r?`n" | Where-Object { $_ -match 'ERROR' })
 if ($errs.Count) { Note "$($errs.Count) error line(s) in its log: $($errs[0])" }
 
+function Test-Uninstall {
 Write-Host "Uninstalling"
 $un = Get-ChildItem $app -Filter 'unins*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 Check 'uninstaller present' $un
@@ -135,6 +137,31 @@ if ($un) {
     Check 'program files removed' (Wait-For { -not (Test-Path (Join-Path $app 'OpenClawUpgradeTool.exe')) -and -not (Test-Path (Join-Path $app 'upgrade-gui.ps1')) } 60)
     Check 'watchdog task removed' (Wait-For { -not (Get-Task $taskName) } 30)
     Check 'watchdog files left in .openclaw' (Test-Path "$oc\gateway-watchdog.ps1")
+}
+}
+Test-Uninstall
+
+# Until v1.18.0 this was called OpenClaw Upgrade Tool. Updating from the last version with that name,
+# the way that version does it, has to replace it, not leave two tools or shortcuts to nothing.
+Write-Host "Updating from v1.17.1, under the old name"
+$old = Join-Path ([IO.Path]::GetTempPath()) 'OpenClawUpgradeTool-Setup-1.17.1.exe'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
+Invoke-WebRequest 'https://github.com/Cobra11Murderer/openclaw-upgrade-tool/releases/download/v1.17.1/OpenClawUpgradeTool-Setup-1.17.1.exe' -OutFile $old -UseBasicParsing
+$menu = [Environment]::GetFolderPath('Programs'); $desk = [Environment]::GetFolderPath('Desktop'); $new = 'Unofficial Upgrade Tool for OpenClaw'
+function Get-Installed { @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { "$($_.DisplayName)" -like '*Upgrade Tool*' }) }
+if ((Get-FileHash $old -Algorithm SHA256).Hash -ne '7BF1445DB647B9DF442D8792352603BC9F445B625506432AE5D036BA3FCF8509') { Check 'v1.17.1 downloaded' $false 'wrong checksum' }
+else {
+    $p = Start-Process $old -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="desktopicon,installwatchdog"' -PassThru -Wait
+    Check 'v1.17.1 installed, with its shortcuts' ($p.ExitCode -eq 0 -and (Test-Path "$menu\OpenClaw Upgrade Tool\OpenClaw Upgrade.lnk") -and (Test-Path "$desk\OpenClaw Upgrade.lnk")) "exit $($p.ExitCode)"
+    $p = Start-Process $Installer -ArgumentList '/SP-', '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru -Wait
+    $e = @(Get-Installed)
+    Check 'updated in place: one entry, under the new name' ($p.ExitCode -eq 0 -and $e.Count -eq 1 -and "$($e[0].DisplayName)" -like "$new*" -and "$($e[0].DisplayVersion)" -eq $ver) "$(@($e | ForEach-Object { "$($_.DisplayName) $($_.DisplayVersion)" }) -join '; ')"
+    Check 'shortcuts under the new name' ((Test-Path "$menu\$new\$new.lnk") -and (Test-Path "$desk\$new.lnk"))
+    Check 'none left under the old one' (-not (Test-Path "$menu\OpenClaw Upgrade Tool") -and -not (Test-Path "$desk\OpenClaw Upgrade.lnk"))
+    Check 'one watchdog task' (@(Get-ScheduledTask | Where-Object { $_.TaskName -like '*Gateway Watchdog*' }).Count -eq 1)
+    Test-Uninstall
+    Check 'new shortcuts removed too' (-not (Test-Path "$menu\$new") -and -not (Test-Path "$desk\$new.lnk"))
 }
 
 if ($script:failed) {

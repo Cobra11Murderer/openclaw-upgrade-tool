@@ -1,5 +1,5 @@
 <#
-  OpenClaw Upgrade - GUI wrapper around the same logic as upgrade.ps1.
+  Unofficial Upgrade Tool for OpenClaw - GUI wrapper around the same logic as upgrade.ps1.
   Double-click upgrade-gui.vbs to launch (hides the console, self-elevates via UAC).
 #>
 
@@ -136,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.17.1"
+$toolVersion = "1.18.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -173,7 +173,7 @@ function Set-FlatButtonStyle([System.Windows.Forms.Button]$btn, [bool]$Primary =
 }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "OpenClaw Upgrade"
+$form.Text = "Unofficial Upgrade Tool for OpenClaw"
 $form.Size = New-Object System.Drawing.Size(560, 688)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
@@ -535,8 +535,8 @@ $form.Controls.Add($linkCheckUpdate)
 
 $linkAbout.Add_Click({
     [System.Windows.Forms.MessageBox]::Show(
-        "OpenClaw Upgrade Tool`nVersion $toolVersion`n`nA one-click upgrade/maintenance GUI for a local OpenClaw gateway on Windows.`n`nhttps://github.com/Cobra11Murderer/openclaw-upgrade-tool`n`nPress F5 to refresh status, Esc to close (or hide to the tray).",
-        "About OpenClaw Upgrade Tool", "OK", "Information") | Out-Null
+        "Unofficial Upgrade Tool for OpenClaw`nVersion $toolVersion`n`nA one-click upgrade/maintenance GUI for a local OpenClaw gateway on Windows.`n`nNot made, endorsed or supported by the OpenClaw Foundation. MIT license.`n`nhttps://github.com/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw`n`nPress F5 to refresh status, Esc to close (or hide to the tray).",
+        "About", "OK", "Information") | Out-Null
 }.GetNewClosure())
 
 # --- Guided tour -------------------------------------------------------------------------
@@ -726,7 +726,7 @@ function Write-RunMarker([string]$text) {
 # with FileShare.ReadWrite so it never fights the watchdog task's own writer for the file.
 function Show-LiveLogViewer {
     $logForm = New-Object System.Windows.Forms.Form
-    $logForm.Text = "OpenClaw Watchdog Log (live)"
+    $logForm.Text = "Gateway Watchdog Log (live)"
     if ($form.Icon) { $logForm.Icon = $form.Icon }
     $logForm.Size = New-Object System.Drawing.Size(760, 520)
     $logForm.StartPosition = "CenterScreen"
@@ -1632,7 +1632,9 @@ function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
 $toolReleaseScriptText = @'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 try {
-    $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/Cobra11Murderer/openclaw-upgrade-tool/releases/latest' -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool' } -TimeoutSec 10
+    $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/Cobra11Murderer/unofficial-upgrade-tool-for-openclaw/releases/latest' -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool' } -TimeoutSec 10
+    # The file keeps its old name (and so do the install folder and the exe): versions before v1.18.0,
+    # when this was called OpenClaw Upgrade Tool, only accept that one.
     $asset = @($r.assets | Where-Object { $_.name -match '^OpenClawUpgradeTool-Setup-[\d.]+\.exe$' })[0]
     [PSCustomObject]@{ Tag = ("$($r.tag_name)" -replace '^v', ''); Page = $r.html_url; Url = $asset.browser_download_url
                        Name = $asset.name; Size = [long]$asset.size; Digest = "$($asset.digest)" }
@@ -1704,7 +1706,7 @@ function Start-ToolUpdateCheck([string]$Mode) {
 function Request-ToolUpdateInstall {
     $rel = $script:toolRelease
     if ($script:bgRun) {
-        [System.Windows.Forms.MessageBox]::Show("Wait for the current job to finish first -- installing the update closes this window.", "Update OpenClaw Upgrade Tool", "OK", "Information") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("Wait for the current job to finish first -- installing the update closes this window.", "Update Upgrade Tool for OpenClaw", "OK", "Information") | Out-Null
         return
     }
     if (-not $rel.Url) {
@@ -1713,7 +1715,7 @@ function Request-ToolUpdateInstall {
         return
     }
     $answer = [System.Windows.Forms.MessageBox]::Show(
-        "OpenClaw Upgrade Tool v$($rel.Tag) is available (you have v$toolVersion).`n`n" +
+        "Unofficial Upgrade Tool for OpenClaw v$($rel.Tag) is available (you have v$toolVersion).`n`n" +
         "Yes = download it ($([math]::Round($rel.Size / 1MB, 1)) MB), check its SHA-256 against the one GitHub publishes, then close this window, install it silently and reopen the tool.`n" +
         "No = open the release page instead.",
         "Update Available", "YesNoCancel", "Information")
@@ -1721,7 +1723,7 @@ function Request-ToolUpdateInstall {
     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     $linkCheckUpdate.Enabled = $false
     $linkCheckUpdate.Text = "Downloading v$($rel.Tag)..."
-    $lblStatus.Text = "Downloading OpenClaw Upgrade Tool v$($rel.Tag)..."
+    $lblStatus.Text = "Downloading Unofficial Upgrade Tool for OpenClaw v$($rel.Tag)..."
     $lblStatus.ForeColor = $colorText
     $script:toolUpdateMode = 'download'
     $script:toolUpdateRun = Start-BackgroundScript -ScriptText $toolDownloadScriptText -ArgumentList @($rel.Url, $rel.Name, $rel.Size, $rel.Digest)
@@ -2419,7 +2421,7 @@ $versionTimer.Add_Tick({
 # the gateway goes down, gets blocked, or comes back. With tray mode off, the icon only appears
 # briefly for "job finished" notifications, as before.
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-$notifyIcon.Text = "OpenClaw Upgrade Tool"
+$notifyIcon.Text = "Unofficial Upgrade Tool for OpenClaw"
 $baseIcon = $(if ($form.Icon) { $form.Icon } else { [System.Drawing.SystemIcons]::Application })
 $notifyIcon.Icon = $baseIcon
 $script:trayIcons = @{}
@@ -2533,10 +2535,10 @@ function Send-UpdateNotice([string]$kind, [string]$latest, [string]$installed) {
             Log "Update notice: $kind $latest shown in the open window"
         } elseif ($script:updateNotify) {
             if ($kind -eq 'openclaw') {
-                Show-TrayBalloon "OpenClaw $latest is out" "You have $installed. Click to open OpenClaw Upgrade, check what's new and upgrade." ([System.Windows.Forms.ToolTipIcon]::Info)
+                Show-TrayBalloon "OpenClaw $latest is out" "You have $installed. Click to open the upgrade tool, check what's new and upgrade." ([System.Windows.Forms.ToolTipIcon]::Info)
                 $script:balloonAction = 'openclaw-update'
             } else {
-                Show-TrayBalloon "OpenClaw Upgrade v$latest is out" "You have v$installed. Click to download and install it." ([System.Windows.Forms.ToolTipIcon]::Info)
+                Show-TrayBalloon "Upgrade Tool for OpenClaw v$latest is out" "You have v$installed. Click to download and install it." ([System.Windows.Forms.ToolTipIcon]::Info)
                 $script:balloonAction = 'tool-update'
             }
             Log "Update notice: notified about $kind $latest"
@@ -2607,7 +2609,7 @@ function Exit-Tool {
     if ($script:bgRun) {
         $a = [System.Windows.Forms.MessageBox]::Show(
             "A job is still running ($($lblStatus.Text)).`n`nIt runs inside this tool, so exiting now stops it partway -- for an upgrade that can leave OpenClaw half-installed or the gateway stopped.`n`nExit anyway?",
-            "Exit OpenClaw Upgrade?", "YesNo", "Warning")
+            "Exit Upgrade Tool for OpenClaw?", "YesNo", "Warning")
         if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     }
     $script:reallyExit = $true
@@ -2615,7 +2617,7 @@ function Exit-Tool {
 }
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
-$miOpen = $trayMenu.Items.Add("Open OpenClaw Upgrade")
+$miOpen = $trayMenu.Items.Add("Open Upgrade Tool for OpenClaw")
 $miOpen.Font = New-Object System.Drawing.Font($miOpen.Font, [System.Drawing.FontStyle]::Bold)
 $miOpen.Add_Click({ Show-MainWindow })
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -2681,14 +2683,14 @@ $form.Add_FormClosing({
             $notifyIcon.Visible = $true
             if (-not $script:trayHintShown) {
                 $script:trayHintShown = $true
-                Show-TrayBalloon "Still running in the tray" "OpenClaw Upgrade keeps watching the gateway. Right-click the icon for quick actions or Exit; untick 'Keep running in the tray' there to close normally." ([System.Windows.Forms.ToolTipIcon]::Info)
+                Show-TrayBalloon "Still running in the tray" "The upgrade tool keeps watching the gateway. Right-click the icon for quick actions or Exit; untick 'Keep running in the tray' there to close normally." ([System.Windows.Forms.ToolTipIcon]::Info)
             }
             return
         }
         if ($script:bgRun -and -not $script:reallyExit) {
             $a = [System.Windows.Forms.MessageBox]::Show(
                 "A job is still running ($($lblStatus.Text)).`n`nIt runs inside this tool, so closing now stops it partway -- for an upgrade that can leave OpenClaw half-installed or the gateway stopped.`n`nClose anyway?",
-                "Close OpenClaw Upgrade?", "YesNo", "Warning")
+                "Close Upgrade Tool for OpenClaw?", "YesNo", "Warning")
             if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { $e.Cancel = $true }
         }
     } catch { Log "FORM CLOSING ERROR: $($_.Exception.Message)" }
@@ -2746,7 +2748,7 @@ function Test-NewToolCopy {
         if ($script:newCopyNoticed -ne $hash) {
             $script:newCopyNoticed = $hash
             if ($script:updateNotify -and -not (Test-WindowInFront)) {
-                Show-TrayBalloon "OpenClaw Upgrade v$($script:newCopy.Version) is installed" "The copy in the tray is still v$toolVersion. Click to restart it." ([System.Windows.Forms.ToolTipIcon]::Info)
+                Show-TrayBalloon "Upgrade Tool for OpenClaw v$($script:newCopy.Version) is installed" "The copy in the tray is still v$toolVersion. Click to restart it." ([System.Windows.Forms.ToolTipIcon]::Info)
                 $script:balloonAction = 'tool-restart'
             }
         }
@@ -2774,12 +2776,12 @@ function Request-ToolRestart {
     $script:restartAsking = $true
     try {
         $v = $script:newCopy.Version
-        $busy = $(if ($script:bgRun) { "A job is still running" } elseif ($script:health) { "The health check after the last upgrade is still running (up to $healthGiveUpMin minutes)" } elseif ($script:autoRun) { "The overnight upgrade check is still running" })
+        $busy = $(if ($script:bgRun) { "A job is still running" } elseif ($script:health) { "The health check after the last upgrade is still running" } elseif ($script:autoRun) { "The overnight upgrade check is still running" })
         if ($busy) {
-            [void][System.Windows.Forms.MessageBox]::Show("v$v of this tool is installed, but this window is still running v$toolVersion.`n`n$busy, so restart it after that: the orange link at the bottom right.", "Restart OpenClaw Upgrade", "OK", "Information")
+            [void][System.Windows.Forms.MessageBox]::Show("v$v of this tool is installed, but this window is still running v$toolVersion.`n`n$busy, so restart it after that: the orange link at the bottom right.", "Restart Upgrade Tool for OpenClaw", "OK", "Information")
             return
         }
-        $a = [System.Windows.Forms.MessageBox]::Show("v$v of this tool is installed, but this window is still running v$toolVersion.`n`nRestart the tool now? The gateway isn't touched.", "Restart OpenClaw Upgrade", "YesNo", "Question")
+        $a = [System.Windows.Forms.MessageBox]::Show("v$v of this tool is installed, but this window is still running v$toolVersion.`n`nRestart the tool now? The gateway isn't touched.", "Restart Upgrade Tool for OpenClaw", "YesNo", "Question")
         if ($a -eq [System.Windows.Forms.DialogResult]::Yes) { Restart-Tool }
     } finally { $script:restartAsking = $false }
 }
@@ -2809,7 +2811,7 @@ $alertConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-alerts.jso
 function Get-AlertConfig {
     $c = $null
     try { if (Test-Path $alertConfigFile) { $c = Get-Content $alertConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json } } catch {}
-    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true; backup = $true }
+    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true; backup = $true; disk = $true }
     if ($c -and $c.events) { foreach ($k in @($events.Keys)) { if ($c.events.PSObject.Properties[$k]) { $events[$k] = [bool]$c.events.$k } } }
     [pscustomobject]@{ Webhook = $(if ($c -and $c.webhook) { "$($c.webhook)" } else { '' }); Events = $events }
 }
@@ -2830,7 +2832,7 @@ function Send-AlertNow([string]$Event, [string]$Title, [string]$Text, [string]$U
         }
         if ($Text.Length -gt 1800) { $Text = $Text.Substring(0, 1800) + ' ...' }
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $body = @{ username = 'OpenClaw Upgrade Tool'; content = "**$Title** ($env:COMPUTERNAME)`n$Text" } | ConvertTo-Json -Compress
+        $body = @{ username = 'Upgrade Tool for OpenClaw (unofficial)'; content = "**$Title** ($env:COMPUTERNAME)`n$Text" } | ConvertTo-Json -Compress
         $null = Invoke-RestMethod -Uri $Url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 10
         'sent'
     } catch { "failed: $($_.Exception.Message)" }
@@ -2866,8 +2868,14 @@ $instanceTimer.Add_Tick({ try { if ($script:alertRuns.Count) { Complete-AlertRun
 # gateway: it has to answer every probe for 10 minutes straight. Not answering for 6 minutes in a
 # row (once 5 minutes have passed), or never managing 10 good minutes within 25, means it failed,
 # and the tool offers to roll back -- or, overnight, rolls back by itself if that's switched on.
+# Not answering while it's still starting is normal, though: after the upgrade to 2026.12.17 it was
+# silent for 5.6 of its 17 minutes of start-up. So the clock runs from OpenClaw's own "ready" line in
+# its log; until then only 15 silent minutes in a row count (the watchdog's limit for a stuck
+# gateway), or a start-up well beyond this PC's slowest recent one. If the log shows no start-up
+# phases at all (another OpenClaw version), the times count from the start, as before v1.18.0.
 $healthyAfterMin = 10
 $healthFailDownMin = 6
+$healthFailDownStartMin = 15
 $healthGiveUpMin = 25
 $script:health = $null
 $script:healthProbe = $null
@@ -2878,17 +2886,82 @@ function Update-HealthLabel {
     $h = $script:health
     if (-not $h) { return }
     $mins = ((Get-Date) - $h.Started).TotalMinutes
-    $state = $(if ($h.UpSince) { "answering for $([int]((Get-Date) - $h.UpSince).TotalMinutes) of $healthyAfterMin min needed" }
+    $state = $(if ($h.Phases -and -not $h.Ready) { "still starting, which can take up to $($h.StartLimitMin) min here" }
+               elseif ($h.UpSince) { "answering for $([int]((Get-Date) - $h.UpSince).TotalMinutes) of $healthyAfterMin min needed" }
                elseif ($h.DownSince) { "NOT answering for $([int]((Get-Date) - $h.DownSince).TotalMinutes) min" }
                else { "starting" })
     $lblStatus.Text = "Checking OpenClaw $($h.To) after the $($h.Kind): gateway $state ($([int]$mins) min in)."
-    $lblStatus.ForeColor = $(if ($h.DownSince) { [System.Drawing.Color]::DarkOrange } else { $colorText })
+    $lblStatus.ForeColor = $(if ($h.DownSince -and ($h.Ready -or -not $h.Phases)) { [System.Drawing.Color]::DarkOrange } else { $colorText })
 }
 
+# How long a start-up may take: half as long again as the slowest of the last 10, 25 to 60 minutes.
+function Get-StartLimitMin([string]$File = (Join-Path $env:USERPROFILE '.openclaw\logs\startup-history.csv')) {
+    $max = 0.0
+    try { foreach ($l in @([IO.File]::ReadAllLines($File) | Select-Object -Skip 1 | Select-Object -Last 10)) { $s = [double]::Parse(($l -split ',')[1], [Globalization.CultureInfo]::InvariantCulture); if ($s -gt $max) { $max = $s } } } catch {}
+    [int][math]::Min(60, [math]::Max(25, [math]::Ceiling($max * 1.5 / 60)))
+}
+function New-HealthState([string]$Kind, [string]$From, [string]$To, [bool]$Auto, [datetime]$Now, [int]$StartLimitMin) {
+    [pscustomobject]@{ Kind = $Kind; From = $From; To = $To; Auto = $Auto; Started = $Now; UpSince = $null; DownSince = $null
+                       GatewaySince = ''; Restarts = 0; Phases = $false; Ready = $false; ReadyAt = $null; StartLimitMin = $StartLimitMin; Paused = $false }
+}
+# After a job of this tool that restarted the gateway (Update Plugins, say): that was no failure, and
+# the gateway is starting again.
+function Reset-HealthState($h, [datetime]$Now) {
+    $h.Started = $Now; $h.UpSince = $null; $h.DownSince = $null; $h.GatewaySince = ''; $h.Restarts = 0; $h.Ready = $false; $h.ReadyAt = $null; $h.Paused = $false
+}
+# One probe: $p.Ok (it answered), .GatewaySince (its process's start, '' if none), .Phases (its log
+# shows start-up phases), .Ready (and the last one). Returns '', 'healthy', or why it isn't.
+function Step-HealthState($h, $p, [datetime]$Now) {
+    if ("$($p.GatewaySince)" -and "$($p.GatewaySince)" -ne $h.GatewaySince) {
+        if ($h.GatewaySince) { $h.Restarts++ }
+        $h.GatewaySince = "$($p.GatewaySince)"; $h.Ready = $false; $h.ReadyAt = $null; $h.UpSince = $null; $h.DownSince = $null
+    }
+    if ($p.Phases) { $h.Phases = $true }
+    if ($p.Ready -and -not $h.Ready) { $h.Ready = $true; $h.ReadyAt = $Now; $h.UpSince = $null; $h.DownSince = $null }
+    $starting = $h.Phases -and -not $h.Ready -and "$($p.GatewaySince)"
+    $elapsed = ($Now - $h.Started).TotalMinutes
+    if ($p.Ok) {
+        $h.DownSince = $null
+        if (-not $h.UpSince) { $h.UpSince = $Now }
+        if (-not $starting -and ($Now - $h.UpSince).TotalMinutes -ge $healthyAfterMin) { return 'healthy' }
+    } else {
+        $h.UpSince = $null
+        if (-not $h.DownSince) { $h.DownSince = $Now }
+        $downFor = ($Now - $h.DownSince).TotalMinutes
+        if ($downFor -ge $(if ($starting) { $healthFailDownStartMin } else { $healthFailDownMin }) -and $elapsed -ge 5) { return ("$(if ($starting) { "didn't answer" } else { 'stopped answering' }) for {0:N0} minutes" -f $downFor) }
+    }
+    if ($h.Restarts -ge 3) { return "restarted $($h.Restarts) times by itself" }
+    if ($starting) { if (($Now - [datetime]$h.GatewaySince).TotalMinutes -ge $h.StartLimitMin) { return "still hadn't finished starting after $($h.StartLimitMin) minutes" } }
+    elseif (($Now - $(if ($h.ReadyAt) { $h.ReadyAt } else { $h.Started })).TotalMinutes -ge $healthGiveUpMin) { return "didn't stay up for $healthyAfterMin minutes in a row within $healthGiveUpMin minutes" }
+    ''
+}
+# Reads only the end of the log: it grows by megabytes during a start-up.
+$healthProbeSrc = @'
+param($Port, $LogDir)
+$ok = $false; $since = $null; $phases = $false; $ready = $false
+try { $ok = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/" -UseBasicParsing -TimeoutSec 10).StatusCode -eq 200 } catch {}
+$g = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' } | Sort-Object CreationDate)[0]
+if ($g) {
+    $since = $g.CreationDate
+    foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime -Descending | Select-Object -First 2)) {
+        try {
+            $s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+            try { [void]$s.Seek([math]::Max(0, $s.Length - 6MB), 'Begin'); $text = (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Dispose() }
+            foreach ($m in [regex]::Matches($text, '(?m)^.*"1":"startup phase: (ready )?.*$')) {
+                if ($m.Value -notmatch '"date":"([^"]+)"') { continue }
+                if ([datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal').ToLocalTime() -lt $since) { continue }
+                $phases = $true; if ($m.Groups[1].Success) { $ready = $true }
+            }
+        } catch {}
+    }
+}
+[pscustomobject]@{ Ok = $ok; GatewaySince = $(if ($since) { $since.ToString('s') } else { '' }); Phases = $phases; Ready = $ready }
+'@
+
 function Start-HealthWatch([string]$Kind, [string]$From, [string]$To, [bool]$Auto) {
-    $script:health = [pscustomobject]@{ Kind = $Kind; From = $From; To = $To; Auto = $Auto; Started = (Get-Date); UpSince = $null; DownSince = $null }
+    $script:health = New-HealthState $Kind $From $To $Auto (Get-Date) (Get-StartLimitMin)
     Log "Health check: watching OpenClaw $To after the $Kind (was $From, automatic=$Auto)"
-    Write-RunMarker "---- Health check: gateway must answer for $healthyAfterMin min straight (gives up after $healthGiveUpMin min) ----"
+    Write-RunMarker "---- Health check: once it has started, the gateway must answer for $healthyAfterMin min straight (a start-up may take $($script:health.StartLimitMin) min here) ----"
     Update-HealthLabel
     $healthTimer.Start()
 }
@@ -2948,38 +3021,27 @@ function Complete-HealthWatch([bool]$Healthy, [string]$Why) {
     }
 }
 
-function Step-HealthWatch([bool]$Ok) {
-    $h = $script:health
-    $now = Get-Date
-    $elapsed = ($now - $h.Started).TotalMinutes
-    if ($Ok) {
-        $h.DownSince = $null
-        if (-not $h.UpSince) { $h.UpSince = $now }
-        if (($now - $h.UpSince).TotalMinutes -ge $healthyAfterMin) { Complete-HealthWatch $true ''; return }
-    } else {
-        $h.UpSince = $null
-        if (-not $h.DownSince) { $h.DownSince = $now }
-        $downFor = ($now - $h.DownSince).TotalMinutes
-        if ($downFor -ge $healthFailDownMin -and $elapsed -ge 5) { Complete-HealthWatch $false ("stopped answering for {0:N0} minutes" -f $downFor); return }
-    }
-    if ($elapsed -ge $healthGiveUpMin) { Complete-HealthWatch $false "didn't stay up for $healthyAfterMin minutes in a row within $healthGiveUpMin minutes"; return }
-    Update-HealthLabel
+function Step-HealthWatch($Probe) {
+    $r = Step-HealthState $script:health $Probe (Get-Date)
+    if ($r -eq 'healthy') { Complete-HealthWatch $true '' } elseif ($r) { Complete-HealthWatch $false $r } else { Update-HealthLabel }
 }
 
 $healthTimer.Add_Tick({
   try {
     if (-not $script:health) { $healthTimer.Stop(); return }
-    if ($script:bgRun) { return }   # e.g. a Restart Gateway click: wait for it
+    # Another job, like Update Plugins or Restart Gateway: wait for it, then start over.
+    if ($script:bgRun) { $script:health.Paused = $true; return }
+    if ($script:health.Paused) { Reset-HealthState $script:health (Get-Date); $script:healthProbe = $null; Log 'Health check: starting over after another job' }
     if ($script:healthProbe) {
         if (-not $script:healthProbe.Async.IsCompleted) { return }
         $p = $script:healthProbe; $script:healthProbe = $null
         try { $p.PS.EndInvoke($p.Async) | Out-Null } catch {}
-        $ok = ("$(@($p.Output) | Select-Object -Last 1)" -eq '200')
+        $probe = @(@($p.Output) | Where-Object { $_ -and $_.PSObject.Properties['GatewaySince'] })[-1]
         $p.PS.Dispose()
-        Step-HealthWatch $ok
+        if ($probe) { Step-HealthWatch $probe }
         if (-not $script:health) { return }
     }
-    $script:healthProbe = Start-BackgroundScript -ScriptText 'try { (Invoke-WebRequest -Uri "http://127.0.0.1:18789/" -UseBasicParsing -TimeoutSec 10).StatusCode } catch { 0 }' -ArgumentList @()
+    $script:healthProbe = Start-BackgroundScript -ScriptText $healthProbeSrc -ArgumentList @(18789, (Join-Path $env:USERPROFILE '.openclaw\tmp\openclaw'))
   } catch { Log "HEALTH CHECK ERROR: $($_.Exception.Message)" }
 })
 
@@ -3019,7 +3081,7 @@ function Set-StartupTask([bool]$On) {
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $startupTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $set `
-        -Description 'Starts OpenClaw Upgrade Tool hidden in the tray at logon: gateway status, update notices, overnight upgrades, weekly report.' -Force | Out-Null
+        -Description 'Starts the Unofficial Upgrade Tool for OpenClaw hidden in the tray at logon: gateway status, update notices, overnight upgrades, weekly report.' -Force | Out-Null
     Log "Start with Windows: on ($PSCommandPath)"
 }
 
@@ -3250,7 +3312,7 @@ if ($versions.Count -or $runs.Count -or $releases.Count) {
     foreach ($r in $releases) { $md.Add("- New release: $r") }
 }
 $md.Add("")
-$md.Add("*From the watchdog's 5-minute checks (times +-5 min); time the PC was off or asleep isn't counted. Generated $($now.ToString('yyyy-MM-dd HH:mm')) by OpenClaw Upgrade Tool.*")
+$md.Add("*From the watchdog's 5-minute checks (times +-5 min); time the PC was off or asleep isn't counted. Generated $($now.ToString('yyyy-MM-dd HH:mm')) by the Unofficial Upgrade Tool for OpenClaw.*")
 $discord = "$summary`nWatchdog fixes: $fixes ($($ev.stuck) stuck restarts, $($ev.unblocks) unblocks). Struggling episodes: $($ev.struggling).$(if ($versions.Count) { "`nVersion changes: " + ($versions -join '; ') })"
 [pscustomobject]@{ Markdown = ($md -join "`r`n"); Summary = $summary; Discord = $discord; Percent = $week.Percent }
 '@
@@ -3327,16 +3389,16 @@ $scheduleTimer.Add_Tick({
 # task command line overrides it).
 $watchdogPrefsFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-watchdog.json'
 function Get-WatchdogPrefs {
-    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20 }
-    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin } } catch {}
+    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10 }
+    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB } } catch {}
     $p
 }
 function Save-WatchdogPrefs($p) { ($p | ConvertTo-Json) | Set-Content -Path $watchdogPrefsFile -Encoding ASCII }
 
 function Show-SettingsDialog {
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "OpenClaw Upgrade - Settings"
-    $dlg.Size = New-Object System.Drawing.Size(600, 814)
+    $dlg.Text = "Upgrade Tool for OpenClaw - Settings"
+    $dlg.Size = New-Object System.Drawing.Size(600, 840)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
@@ -3396,7 +3458,7 @@ function Show-SettingsDialog {
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
     $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
                 @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'),
-                @('issues', 'Watched issues'), @('backup', 'Backup trouble'))
+                @('issues', 'Watched issues'), @('backup', 'Backup trouble'), @('disk', 'Low disk space'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
         $x = 12 + ($i % 4) * 137; $y = 72 + [math]::Floor($i / 4) * 24
@@ -3438,19 +3500,23 @@ function Show-SettingsDialog {
 
     # Gateway watchdog
     $wdPrefs = Get-WatchdogPrefs
-    $g5 = & $mk GroupBox $dlg 12 646 560 82 "Gateway watchdog"
+    $g5 = & $mk GroupBox $dlg 12 646 560 108 "Gateway watchdog"
     $chkPreempt = & $mk CheckBox $g5 12 22 352 22 "Restart the gateway early when it has been struggling for"
     $numPreempt = & $mk NumericUpDown $g5 366 22 50 22 $null
     $numPreempt.Minimum = 10; $numPreempt.Maximum = 120; $numPreempt.Increment = 5; $numPreempt.Value = [int]$wdPrefs.preemptAfterMin
     $lblPreMin = & $mk Label $g5 421 24 60 20 "minutes"
     $lblPreNote = & $mk Label $g5 12 48 540 30 "Struggling = frozen 4+ minutes out of 10. At most once every 6 hours, never within 45 minutes of a start. The gateway is offline while it starts again (often 10+ minutes here)."
     $lblPreNote.ForeColor = $gray; $lblPreNote.Font = $small
+    $lblDisk1 = & $mk Label $g5 12 82 218 20 "Warn me when drive $env:SystemDrive has less than"
+    $numDisk = & $mk NumericUpDown $g5 232 79 50 22 $null
+    $numDisk.Minimum = 0; $numDisk.Maximum = 500; $numDisk.Value = [math]::Min(500, [math]::Max(0, [int]$wdPrefs.lowDiskGB))
+    $lblDisk2 = & $mk Label $g5 288 82 200 20 "GB free (0 = never)"
     $chkPreempt.Checked = [bool]$wdPrefs.preemptRestart
     $syncPre = { foreach ($c in @($numPreempt, $lblPreMin)) { $c.Enabled = $chkPreempt.Checked } }.GetNewClosure()
     $chkPreempt.Add_CheckedChanged($syncPre); & $syncPre
 
-    $btnSave = & $mk Button $dlg 372 738 95 28 "Save"
-    $btnCancel = & $mk Button $dlg 477 738 95 28 "Cancel"
+    $btnSave = & $mk Button $dlg 372 764 95 28 "Save"
+    $btnCancel = & $mk Button $dlg 477 764 95 28 "Cancel"
     Set-FlatButtonStyle $btnSave $true; Set-FlatButtonStyle $btnCancel
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnCancel
@@ -3476,7 +3542,7 @@ function Show-SettingsDialog {
             }
             if (-not $url -and -not (Get-AlertConfig).Webhook) { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = "Paste a webhook URL first."; return }
             $lblTest.ForeColor = $colorText; $lblTest.Text = "Sending..."; $dlg.Cursor = 'WaitCursor'; $dlg.Refresh()
-            $res = Send-AlertNow '' 'Test from OpenClaw Upgrade Tool' 'Phone alerts are set up. Gateway down / back up / auto-fix messages will arrive here.' $url
+            $res = Send-AlertNow '' 'Test from the Unofficial Upgrade Tool for OpenClaw' 'Phone alerts are set up. Gateway down / back up / auto-fix messages will arrive here.' $url
             $dlg.Cursor = 'Default'
             if ($res -eq 'sent') { $lblTest.ForeColor = [System.Drawing.Color]::Green; $lblTest.Text = "Sent -- check Discord." }
             else { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = $res }
@@ -3526,9 +3592,9 @@ function Show-SettingsDialog {
             $hook = $(if ($txtHook.Text.Trim()) { Protect-Webhook $txtHook.Text.Trim() } elseif ($btnRemove.Tag -eq 'remove') { '' } else { $alertCfg.Webhook })
             Save-AlertConfig $hook $events
             if ($chkStartup.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStartup.Checked }
-            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value })
+            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value })
             if ($script:trayMode) { $notifyIcon.Visible = $true }
-            Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min)"
+            Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min, low disk under $([int]$numDisk.Value) GB)"
         } catch {
             Log "SETTINGS SAVE ERROR: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Couldn't save every setting:`n`n$($_.Exception.Message)", "Settings", "OK", "Warning") | Out-Null
@@ -4760,8 +4826,10 @@ if ($stuck) {
 $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
 if ($drive) {
     $freeGB = $drive.Free / 1GB
-    $st = $(if ($freeGB -lt 1) { 'FAIL' } elseif ($freeGB -lt 5) { 'WARN' } else { 'OK' })
-    New-DiagResult 'disk' $st 'Disk space' ("{0:N1} GB free on {1}" -f $freeGB, $env:SystemDrive) 'Upgrades download the new OpenClaw package and take a backup first; under a few GB they can fail half-way.'
+    $diskLimit = 10
+    try { $dl = (Get-Content -LiteralPath (Join-Path $oc 'upgrade-tool-watchdog.json') -Raw -ErrorAction Stop | ConvertFrom-Json).lowDiskGB; if ($null -ne $dl) { $diskLimit = [int]$dl } } catch {}
+    $st = $(if ($freeGB -lt 1) { 'FAIL' } elseif ($freeGB -lt [math]::Max(5, $diskLimit)) { 'WARN' } else { 'OK' })
+    New-DiagResult 'disk' $st 'Disk space' ("{0:N1} GB free on {1}" -f $freeGB, $env:SystemDrive) 'Upgrades download the new OpenClaw package and take a backup first; under a few GB they can fail half-way. Clear Cache empties npm''s download cache, and the Backups window can delete old backups.'
 }
 $bk = Join-Path $env:USERPROFILE 'OpenClawBackups'
 $bkFiles = @(if (Test-Path -LiteralPath $bk -PathType Container) { Get-ChildItem -LiteralPath $bk -File -ErrorAction SilentlyContinue })
@@ -5122,7 +5190,7 @@ function Get-UpstreamReport([string]$OpenClawVersion) {
     $L.Add("- Node: $nodeV")
     $L.Add("- Windows: $(if ($os) { "$($os.Caption) build $($os.BuildNumber)" } else { '?' })")
     if ($cpu) { $L.Add(("- CPU: {0} ({1} cores / {2} threads), RAM {3:N0} GB" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors, ($os.TotalVisibleMemorySize / 1MB))) }
-    $L.Add("- Gateway runs as a Windows scheduled task; numbers below come from openclaw-upgrade-tool v$toolVersion's watchdog, which reads OpenClaw's own log.")
+    $L.Add("- Gateway runs as a Windows scheduled task; numbers below come from the Unofficial Upgrade Tool for OpenClaw v$toolVersion's watchdog (an independent project), which reads OpenClaw's own log.")
     $L.Add('')
 
     try {
@@ -5795,7 +5863,7 @@ function Read-IssueNumber($Owner) {
 
 function Show-WatchedIssues {
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "OpenClaw Upgrade - Watched OpenClaw issues"
+    $dlg.Text = "Upgrade Tool for OpenClaw - Watched OpenClaw issues"
     $dlg.Size = New-Object System.Drawing.Size(880, 500)
     $dlg.MinimumSize = New-Object System.Drawing.Size(720, 420)
     $dlg.StartPosition = "CenterParent"
@@ -6082,7 +6150,7 @@ function Install-GatewayWatchdog {
 
 function Show-QuickSetup {
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "OpenClaw Upgrade - Quick setup"
+    $dlg.Text = "Upgrade Tool for OpenClaw - Quick setup"
     $dlg.Size = New-Object System.Drawing.Size(620, 694)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
@@ -6101,7 +6169,7 @@ function Show-QuickSetup {
         $parent.Controls.Add($c)
         $c
     }
-    $lblHead = & $mk Label $dlg 15 12 575 26 "Welcome to OpenClaw Upgrade"
+    $lblHead = & $mk Label $dlg 15 12 575 26 "Welcome to the Unofficial Upgrade Tool for OpenClaw"
     $lblHead.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
     $lblSub = & $mk Label $dlg 15 40 575 34 "A few choices to get the most out of it. Nothing changes until you click Apply, and all of it can be changed later in Settings (or here again: tray menu > Quick setup)."
     $lblSub.ForeColor = $gray
@@ -6187,7 +6255,7 @@ function Show-QuickSetup {
             if (-not $url) { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = "Paste a webhook URL first."; return }
             if ($url -notmatch $hookPattern) { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = "That isn't a Discord webhook URL."; return }
             $lblTest.ForeColor = $colorText; $lblTest.Text = "Sending..."; $dlg.Cursor = 'WaitCursor'; $dlg.Refresh()
-            $res = Send-AlertNow '' 'Test from OpenClaw Upgrade Tool' 'Phone alerts are set up. Gateway down / back up / auto-fix messages will arrive here.' $url
+            $res = Send-AlertNow '' 'Test from the Unofficial Upgrade Tool for OpenClaw' 'Phone alerts are set up. Gateway down / back up / auto-fix messages will arrive here.' $url
             $dlg.Cursor = 'Default'
             if ($res -eq 'sent') { $lblTest.ForeColor = [System.Drawing.Color]::Green; $lblTest.Text = "Sent -- check Discord." }
             else { $lblTest.ForeColor = [System.Drawing.Color]::DarkRed; $lblTest.Text = $res }
@@ -6497,7 +6565,7 @@ function Confirm-Restore($Owner, $Backup) {
 function Show-Backups {
     $script0 = Get-BackupScript
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "OpenClaw Upgrade - Backups"
+    $dlg.Text = "Upgrade Tool for OpenClaw - Backups"
     $dlg.ClientSize = New-Object System.Drawing.Size(740, 560)
     $dlg.StartPosition = "CenterParent"; $dlg.FormBorderStyle = "FixedDialog"; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9); $dlg.BackColor = $colorBg
@@ -6739,7 +6807,7 @@ if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch {}; [pscustomobject]@
 function Show-UpgradeImpact {
     $wd = Join-Path $env:USERPROFILE '.openclaw\gateway-watchdog.ps1'
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "OpenClaw Upgrade Results"
+    $dlg.Text = "Upgrade Tool for OpenClaw - Upgrade results"
     $dlg.Size = New-Object System.Drawing.Size(820, 640)
     $dlg.MinimumSize = New-Object System.Drawing.Size(660, 500)
     $dlg.StartPosition = "CenterParent"
@@ -7637,6 +7705,6 @@ Log "Application.Run returned (window closed)"
     Log "$($_.ScriptStackTrace)"
     try {
         Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show("OpenClaw Upgrade GUI failed to start:`n`n$($_.Exception.Message)`n`nSee $logFile for details.", "OpenClaw Upgrade - Error", "OK", "Error")
+        [System.Windows.Forms.MessageBox]::Show("The Unofficial Upgrade Tool for OpenClaw failed to start:`n`n$($_.Exception.Message)`n`nSee $logFile for details.", "Upgrade Tool for OpenClaw - Error", "OK", "Error")
     } catch {}
 }

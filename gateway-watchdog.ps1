@@ -42,6 +42,9 @@ Behavior:
 - Watched OpenClaw issues (listed by the upgrade tool in upgrade-tool-issues.json): every 6 hours
   while the gateway is up, notifies when one is closed or reopened, and names the first release
   whose notes mention it or the pull request that fixed it. -IssuesOnly checks them right away.
+- Scheduled backups (switched on in the upgrade tool's Backups window): starts openclaw-backup.ps1 as
+  its own process when one is due and the gateway is up, and notifies once when backups or the second
+  copy start failing.
 - If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
 
 Toast notifications use the BurntToast module if it's installed, otherwise Windows' own toast
@@ -1041,6 +1044,25 @@ function Update-LogDigest {
     Get-ChildItem $dailyDir -Filter 'openclaw-*.json' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-180) } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+# --- Scheduled backups ---------------------------------------------------------------------------
+$backupScript = "$PSScriptRoot\openclaw-backup.ps1"
+$backupConfigFile = "$env:USERPROFILE\.openclaw\upgrade-tool-backup.json"
+$backupStatusFile = "$env:USERPROFILE\.openclaw\upgrade-tool-backup-status.json"
+# The latest scheduled time that has passed.
+function Get-BackupSlot($Cfg, [datetime]$Now) {
+    $t = $Now.Date.AddHours([int]$Cfg.hour)
+    if ("$($Cfg.every)" -eq 'daily') { if ($t -gt $Now) { $t = $t.AddDays(-1) }; return $t }
+    $t = $t.AddDays(-(([int]$Now.DayOfWeek - [int][DayOfWeek]"$($Cfg.day)" + 7) % 7))
+    if ($t -gt $Now) { $t.AddDays(-7) } else { $t }
+}
+# Due if none has succeeded since then (so one missed while the PC was off runs later). A failed one
+# is tried again after 6 hours.
+function Test-BackupDue($Cfg, $Status, [datetime]$Now) {
+    $when = { param($n) if ($Status -and $Status.PSObject.Properties[$n] -and $Status.$n) { try { return [datetime]$Status.$n } catch {} }; [datetime]::MinValue }
+    $slot = Get-BackupSlot $Cfg $Now; $ok = & $when 'lastOk'; $try = & $when 'lastAttempt'
+    $ok -lt $slot -and ($try -lt $slot -or ($Now - $try).TotalHours -ge 6)
+}
+
 # The version of the node.exe that gateway.cmd names (or the one on PATH), from the file itself:
 # nothing is run. '' if there isn't one.
 function Get-GatewayNodeVersion {
@@ -1267,6 +1289,44 @@ if ($up) {
             }
         }
     } catch { Write-Log "watched issues check failed: $($_.Exception.Message)" }
+
+    # Backups: report what the last one did, then start one if it's due -- but not while the gateway
+    # is struggling, when it would only make things worse.
+    try {
+        $bc = $null; $bs = $null
+        if (Test-Path -LiteralPath $backupConfigFile) { $bc = Get-Content -LiteralPath $backupConfigFile -Raw | ConvertFrom-Json }
+        if ($bc -and $bc.enabled) {
+            if (Test-Path -LiteralPath $backupStatusFile) { $bs = Get-Content -LiteralPath $backupStatusFile -Raw | ConvertFrom-Json }
+            $get = { param($o, $n) if ($o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+            $here = Test-Path -LiteralPath $backupScript
+            $okAt = & $get $bs 'lastOk'
+            # Not an ISO date: pwsh would read that back as a date object, which never matches.
+            $okKey = $(if ($okAt) { ([datetime]$okAt).ToString('yyyyMMdd-HHmmss') } else { '' })
+            if ($okKey -and $okKey -ne "$(& $get $state 'backupLogged')") {
+                Write-Log ("BACKUP: OpenClaw backed up ({0:N0} MB, {1})." -f ([double](& $get $bs 'lastBytes') / 1MB), $(if ((& $get $bs 'copyOk') -eq $true) { 'second copy made' } elseif ((& $get $bs 'copyOk') -eq $false) { 'second copy failed' } else { 'no second copy set up' }))
+                Set-StateValue 'backupLogged' $okKey
+            }
+            $since = $(if ($okAt) { " The last good backup is from $(([datetime]$okAt).ToString('MMM d'))." } else { ' There is no good backup from this schedule yet.' })
+            $err = $(if (-not $here) { "openclaw-backup.ps1 isn't next to the watchdog, so no backups are made. Run the upgrade tool's installer again." } else { "$(& $get $bs 'error')" })
+            foreach ($n in @(@('backupFailNotified', $err, 'OpenClaw backup failed', "$err.$since"),
+                             @('backupCopyNotified', $(if ((& $get $bs 'copyOk') -eq $false) { "$(& $get $bs 'copyError')" } else { '' }), 'OpenClaw backup: no second copy', "The backup was made, but copying it failed: $(& $get $bs 'copyError'). It's tried again with the next backup."))) {
+                if ($n[1] -and -not (& $get $state $n[0])) {
+                    Write-Log "BACKUP: $($n[2]): $($n[1])"
+                    Send-Toast $n[2] ($n[3] -replace '\.\.', '.')
+                    Send-Alert 'backup' $n[2] ($n[3] -replace '\.\.', '.')
+                    Set-StateValue $n[0] $true
+                } elseif (-not $n[1] -and (& $get $state $n[0])) { Set-StateValue $n[0] $false }
+            }
+            if ($here -and -not $heavy -and (Test-BackupDue $bc $bs $now)) {
+                # Same PowerShell as this one: Windows PowerShell started from pwsh can't load its modules.
+                $psi = New-Object System.Diagnostics.ProcessStartInfo (Get-Process -Id $PID).Path, "-NoProfile -ExecutionPolicy Bypass -File `"$backupScript`""
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $bp = [System.Diagnostics.Process]::Start($psi)
+                try { $bp.PriorityClass = 'BelowNormal' } catch {}
+                Write-Log "BACKUP: started the scheduled backup."
+            }
+        }
+    } catch { Write-Log "backup check failed: $($_.Exception.Message)" }
 } else {
     $firstFailure = ($state.lastKnownUp -ne $false -or -not $state.downSince)
     if ($firstFailure) {

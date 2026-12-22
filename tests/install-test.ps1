@@ -82,8 +82,8 @@ Check 'nothing installed yet' (-not (Test-Path $app) -and -not (Get-Task $taskNa
 $log = Join-Path ([IO.Path]::GetTempPath()) 'ocut-install.log'
 $p = Start-Process $Installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"" -PassThru -Wait
 Check 'installer finished' ($p.ExitCode -eq 0) "exit $($p.ExitCode)"
-foreach ($f in 'OpenClawUpgradeTool.exe', 'upgrade-gui.ps1', 'upgrade-gui.vbs', 'elevate-hidden.vbs', 'app.ico', 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'install-watchdog-task.ps1', 'uninstall-watchdog-task.ps1') { Check "installed: $f" (Test-Path (Join-Path $app $f)) }
-foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs') { Check "watchdog in .openclaw: $f" (Test-Path (Join-Path $oc $f)) }
+foreach ($f in 'OpenClawUpgradeTool.exe', 'upgrade-gui.ps1', 'upgrade-gui.vbs', 'elevate-hidden.vbs', 'app.ico', 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'openclaw-backup.ps1', 'install-watchdog-task.ps1', 'uninstall-watchdog-task.ps1') { Check "installed: $f" (Test-Path (Join-Path $app $f)) }
+foreach ($f in 'gateway-watchdog.ps1', 'gateway-watchdog.vbs', 'openclaw-backup.ps1') { Check "watchdog in .openclaw: $f" (Test-Path (Join-Path $oc $f)) }
 
 Write-Host "The watchdog task"
 $t = Get-Task $taskName
@@ -109,6 +109,9 @@ $st = $null; if (Test-Path $state) { $st = Get-Content $state -Raw | ConvertFrom
 Check 'it noticed there is no gateway' ($st -and $st.lastKnownUp -eq $false) "cause: $($st.downCauseCode)"
 $j = "$(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$oc\gateway-watchdog.ps1" -ImpactOnly)"
 Check 'upgrade results answer' ($j.Trim() -eq '[]') $j
+
+$b = "$(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$oc\openclaw-backup.ps1" -List)"
+Check 'the backup script answers' ($b -match '^\{"backups":\[\]') $b
 
 Test-Unelevated
 

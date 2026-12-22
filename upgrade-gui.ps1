@@ -136,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.16.0"
+$toolVersion = "1.17.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -325,12 +325,12 @@ $lblBackups.Size = New-Object System.Drawing.Size(360, 20)
 $lblBackups.Text = "Backups: checking..."
 $form.Controls.Add($lblBackups)
 
-$btnClearBackups = New-Object System.Windows.Forms.Button
-$btnClearBackups.Location = New-Object System.Drawing.Point(385, 106)
-$btnClearBackups.Size = New-Object System.Drawing.Size(150, 24)
-$btnClearBackups.Text = "Clear &Backups"
-$form.Controls.Add($btnClearBackups)
-$toolTip.SetToolTip($btnClearBackups, "Delete every file in $env:USERPROFILE\OpenClawBackups. Asks for confirmation first. Does not touch your live config.")
+$btnBackups = New-Object System.Windows.Forms.Button
+$btnBackups.Location = New-Object System.Drawing.Point(385, 106)
+$btnBackups.Size = New-Object System.Drawing.Size(150, 24)
+$btnBackups.Text = "&Backups..."
+$form.Controls.Add($btnBackups)
+$toolTip.SetToolTip($btnBackups, "Back up OpenClaw now or on a schedule, keep a second copy on another drive, test that a backup works, or restore one.")
 
 $btnUpgrade = New-Object System.Windows.Forms.Button
 $btnUpgrade.Location = New-Object System.Drawing.Point(15, 140)
@@ -430,7 +430,7 @@ $toolTip.SetToolTip($btnReport, "Write a bug report for OpenClaw's developers: v
 # Upgrade Now alone gets the accent/primary treatment since it's the main action, everything
 # else gets the same neutral flat style so the window doesn't turn into a wall of equally
 # "loud" buttons.
-foreach ($b in @($btnRefreshGateway, $btnToggleWatchdog, $btnClearBackups, $btnUpdatePlugins,
+foreach ($b in @($btnRefreshGateway, $btnToggleWatchdog, $btnBackups, $btnUpdatePlugins,
                  $btnRunDoctor, $btnViewLog, $btnViewCrashes, $btnRestartGateway, $btnRollback,
                  $btnOpenPortal, $btnClearCache, $btnStopLockHolder, $btnDiagnose, $btnReport, $btnPluginTimes)) {
     Set-FlatButtonStyle $b
@@ -2103,12 +2103,17 @@ function Update-BackupStats {
         Log "  SUBSTEP: Get-ChildItem backupDir starting"
         $files = Get-ChildItem $backupDir -File -Recurse -ErrorAction SilentlyContinue
         Log "  SUBSTEP: Get-ChildItem backupDir returned ($($files.Count) files)"
-        if ($files.Count -gt 0) {
-            $sizeMb = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1)
-            $lblBackups.Text = "Backups: $($files.Count) file(s), $sizeMb MB"
+        $lblBackups.ForeColor = $colorText
+        $newest = $files | Sort-Object LastWriteTime | Select-Object -Last 1
+        $s = Get-BackupStatus; $on = (Get-BackupSettings).enabled
+        if ($newest) {
+            $lblBackups.Text = "Backups: $(@($files).Count), newest $($newest.LastWriteTime.ToString('MMM d')) ($(Format-Ago $newest.LastWriteTime))"
+            if (((Get-Date) - $newest.LastWriteTime).TotalDays -gt 14) { $lblBackups.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0) }
         } else {
             $lblBackups.Text = "Backups: none yet"
+            $lblBackups.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
         }
+        if ($on -and $s -and "$($s.error)") { $lblBackups.Text += " -- last one FAILED"; $lblBackups.ForeColor = [System.Drawing.Color]::DarkRed }
     } elseif (Test-Path $backupDir) {
         $lblBackups.Text = "Backups: ERROR -- $backupDir exists but is a file, not a folder"
     } else {
@@ -2116,29 +2121,6 @@ function Update-BackupStats {
     }
     Log "  SUBSTEP: Update-BackupStats done"
 }
-
-$btnClearBackups.Add_Click({
-  try {
-    if (-not (Test-Path $backupDir)) {
-        [System.Windows.Forms.MessageBox]::Show("No backups folder yet -- nothing to clear.", "Clear Backups", "OK", "Information") | Out-Null
-        return
-    }
-    $files = Get-ChildItem $backupDir -File -Recurse -ErrorAction SilentlyContinue
-    if ($files.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("Backup folder is already empty.", "Clear Backups", "OK", "Information") | Out-Null
-        return
-    }
-    $sizeMb = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1)
-    $confirm = [System.Windows.Forms.MessageBox]::Show(
-        "Delete all $($files.Count) backup file(s) ($sizeMb MB) in:`n$backupDir`n`nThis cannot be undone.",
-        "Clear Backups", "YesNo", "Warning")
-    if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
-        Get-ChildItem $backupDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-        Update-BackupStats
-        Append-Log "[$(Get-Date -Format 'HH:mm:ss')] Cleared all backups in $backupDir"
-    }
-  } catch { Log "CLEAR BACKUPS ERROR: $($_.Exception.Message)" }
-})
 
 function Invoke-StatusRefresh {
     Update-GatewayStatus
@@ -2827,7 +2809,7 @@ $alertConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-alerts.jso
 function Get-AlertConfig {
     $c = $null
     try { if (Test-Path $alertConfigFile) { $c = Get-Content $alertConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json } } catch {}
-    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true }
+    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true; backup = $true }
     if ($c -and $c.events) { foreach ($k in @($events.Keys)) { if ($c.events.PSObject.Properties[$k]) { $events[$k] = [bool]$c.events.$k } } }
     [pscustomobject]@{ Webhook = $(if ($c -and $c.webhook) { "$($c.webhook)" } else { '' }); Events = $events }
 }
@@ -3414,7 +3396,7 @@ function Show-SettingsDialog {
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
     $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
                 @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'),
-                @('issues', 'Watched issues'))
+                @('issues', 'Watched issues'), @('backup', 'Backup trouble'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
         $x = 12 + ($i % 4) * 137; $y = 72 + [math]::Floor($i / 4) * 24
@@ -4178,6 +4160,7 @@ function Disable-ActionButtons {
     $btnClearCache.Enabled = $false
     $btnDiagnose.Enabled = $false
     $btnPluginTimes.Enabled = $false
+    $btnBackups.Enabled = $false
     $linkNode.Enabled = $false
     $btnToggleWatchdog.Enabled = $false
 }
@@ -4191,6 +4174,7 @@ function Enable-ActionButtons {
     $btnClearCache.Enabled = $true
     $btnDiagnose.Enabled = $true
     $btnPluginTimes.Enabled = $true
+    $btnBackups.Enabled = $true
     $linkNode.Enabled = $true
     $btnToggleWatchdog.Enabled = $true
 }
@@ -4785,10 +4769,19 @@ $old = Join-Path $oc 'backups'
 $oldFiles = @(if (Test-Path -LiteralPath $old -PathType Container) { Get-ChildItem -LiteralPath $old -File -Recurse -ErrorAction SilentlyContinue })
 if ($oldFiles) {
     New-DiagResult 'backups' 'INFO' 'Backups' ("{0} old backup file(s) inside .openclaw\backups ({1:N1} GB)" -f $oldFiles.Count, (($oldFiles | Measure-Object Length -Sum).Sum / 1GB)) "Backups inside .openclaw get copied into every new backup, so each one grows. This tool saves to $bk instead. Look through the old folder and delete what you don't need." 'open-folder' 'Open the old backups folder' $old
-} elseif ($bkGB -gt 5) {
-    New-DiagResult 'backups' 'INFO' 'Backups' ("{0} backups use {1:N1} GB" -f $bkFiles.Count, $bkGB) "Clear Backups on the main window deletes them (it asks first)."
 } else {
-    New-DiagResult 'backups' 'OK' 'Backups' ("{0} backup(s), {1:N1} GB" -f $bkFiles.Count, $bkGB) "Saved in $bk"
+    $bkNew = $bkFiles | Sort-Object LastWriteTime | Select-Object -Last 1
+    $bkCfg = $null; $bkSt = $null
+    try { $bkCfg = Get-Content -LiteralPath (Join-Path $oc 'upgrade-tool-backup.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+    try { $bkSt = Get-Content -LiteralPath (Join-Path $oc 'upgrade-tool-backup-status.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+    $bkAge = $(if ($bkNew) { ((Get-Date) - $bkNew.LastWriteTime).TotalDays } else { -1 })
+    $bkTip = $(if (-not ($bkCfg -and $bkCfg.enabled)) { "Backups are only made when you upgrade. The Backups window can make one every week, prove it can be restored, and keep a second copy on another drive." } elseif (-not "$($bkCfg.copyTo)") { "Backups are made automatically, but only on this drive. A second copy elsewhere (in the Backups window) survives the drive failing." } else { "Made automatically, with a second copy in $($bkCfg.copyTo). They use {0:N1} GB here." -f $bkGB })
+    if ($bkCfg -and $bkCfg.enabled -and $bkSt -and "$($bkSt.error)") { New-DiagResult 'backups' 'WARN' 'Backups' "The last backup failed: $($bkSt.error)" $bkTip 'ui-backups' 'Backups...' }
+    elseif (-not $bkNew) { New-DiagResult 'backups' 'WARN' 'Backups' 'There is no backup of OpenClaw.' $bkTip 'ui-backups' 'Backups...' }
+    elseif ($bkAge -gt 14) { New-DiagResult 'backups' 'WARN' 'Backups' ("The newest backup is {0:N0} days old." -f $bkAge) $bkTip 'ui-backups' 'Backups...' }
+    elseif ($bkCfg -and $bkCfg.enabled -and $bkSt -and $bkSt.copyOk -eq $false) { New-DiagResult 'backups' 'WARN' 'Backups' "The second copy failed: $($bkSt.copyError)" $bkTip 'ui-backups' 'Backups...' }
+    elseif (-not ($bkCfg -and $bkCfg.enabled -and "$($bkCfg.copyTo)")) { New-DiagResult 'backups' 'INFO' 'Backups' ("{0} backup(s), the newest from {1}" -f $bkFiles.Count, $bkNew.LastWriteTime.ToString('MMM d')) $bkTip 'ui-backups' 'Backups...' }
+    else { New-DiagResult 'backups' 'OK' 'Backups' ("{0} backup(s), the newest from {1}" -f $bkFiles.Count, $bkNew.LastWriteTime.ToString('MMM d')) $bkTip }
 }
 
 # --- Tool settings ----------------------------------------------------------------------------
@@ -5048,6 +5041,7 @@ function Show-DiagnoseDialog {
             'ui-settings' { Show-SettingsDialog; & $start; return }
             'ui-digests' { Show-DigestViewer; return }
             'ui-node' { Show-NodeUpdate; return }
+            'ui-backups' { Show-Backups; if (-not $script:bgRun) { & $start }; return }
             'ui-install-watchdog' {
                 if (-not (Get-WatchdogSourceDir)) {
                     [void][System.Windows.Forms.MessageBox]::Show("The watchdog's files aren't next to this tool, so it can't be installed from here. Run this tool's installer again with 'Install the OpenClaw Gateway Watchdog' ticked.", "Diagnose & Fix", "OK", "Information")
@@ -6061,6 +6055,8 @@ function Install-GatewayWatchdog {
         $d = Join-Path $dst $f
         if (-not (Test-Path -LiteralPath $d)) { Copy-Item -LiteralPath (Join-Path $src $f) -Destination $d -ErrorAction Stop }
     }
+    $bs = Join-Path $src 'openclaw-backup.ps1'
+    if ((Test-Path -LiteralPath $bs) -and -not (Test-Path -LiteralPath (Join-Path $dst 'openclaw-backup.ps1'))) { Copy-Item -LiteralPath $bs -Destination $dst }
     $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $src 'install-watchdog-task.ps1')`"",
         '-WatchdogVbsPath', "`"$(Join-Path $dst 'gateway-watchdog.vbs')`"" -WindowStyle Hidden -Wait -PassThru
     if ($p.ExitCode -ne 0 -or (Get-WatchdogSetupState) -ne 'on') { throw "registering its scheduled task failed (exit code $($p.ExitCode))" }
@@ -6070,7 +6066,7 @@ function Install-GatewayWatchdog {
 function Show-QuickSetup {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "OpenClaw Upgrade - Quick setup"
-    $dlg.Size = New-Object System.Drawing.Size(620, 668)
+    $dlg.Size = New-Object System.Drawing.Size(620, 694)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
@@ -6105,7 +6101,7 @@ function Show-QuickSetup {
 
     # Keep it running
     $wdState = Get-WatchdogSetupState
-    $g1 = & $mk GroupBox $dlg 12 154 580 150 "Keep it running"
+    $g1 = & $mk GroupBox $dlg 12 154 580 176 "Keep it running"
     $chkWd = & $mk CheckBox $g1 12 20 555 22 "Gateway watchdog: checks every 5 minutes, restarts the gateway if it's down, and says why"
     $lblWd = & $mk Label $g1 30 42 535 16 ''
     $lblWd.ForeColor = $gray; $lblWd.Font = $small
@@ -6127,11 +6123,16 @@ function Show-QuickSetup {
     $chkAuto.Checked = [bool]$script:cfg.autoUpgrade
     $lblAuto = & $mk Label $g1 365 113 205 32 "after a day's wait and the pre-flight check; rolls back if unhealthy"
     $lblAuto.ForeColor = $gray; $lblAuto.Font = $small
+    $bkCfg = Get-BackupSettings
+    $chkBackup = & $mk CheckBox $g1 12 144 555 22 "Back up OpenClaw every week, and test that each backup can be restored"
+    $chkBackup.Enabled = [bool](Get-BackupScript) -and -not $bkCfg.enabled
+    $chkBackup.Checked = [bool](Get-BackupScript)
+    $toolTip.SetToolTip($chkBackup, "Mondays at 4 AM, keeping the last 8, in $backupDir. The Backups window can add a second copy on another drive.")
     $toolTip.SetToolTip($chkStart, "Needed for overnight upgrades and the weekly report, which run inside the tool.")
 
     # Phone alerts
     $alertCfg = Get-AlertConfig
-    $g2 = & $mk GroupBox $dlg 12 310 580 92 "Phone alerts (optional)"
+    $g2 = & $mk GroupBox $dlg 12 336 580 92 "Phone alerts (optional)"
     $lblHook = & $mk Label $g2 12 25 138 20 "Discord webhook URL:"
     $txtHook = & $mk TextBox $g2 152 22 283 22 $null
     $txtHook.UseSystemPasswordChar = $true
@@ -6144,19 +6145,19 @@ function Show-QuickSetup {
     # OpenClaw's own fixes
     $w0 = Get-WatchedIssues
     $watchingDefaults = (-not $w0) -or (@(@($w0.issues) | Where-Object { $_ -and [int]$_.number -in 211588, 170956 }).Count -gt 0)
-    $g3 = & $mk GroupBox $dlg 12 408 580 66 "OpenClaw's own fixes"
+    $g3 = & $mk GroupBox $dlg 12 434 580 66 "OpenClaw's own fixes"
     $chkIssues = & $mk CheckBox $g3 12 18 555 42 "Watch #211588 (slow plugin loading) and #170956 (Windows restarts and updates) on GitHub, and tell me when they're closed or a release fixes them"
     $chkIssues.Checked = $watchingDefaults
 
     # Then
-    $g4 = & $mk GroupBox $dlg 12 480 580 74 "Then"
+    $g4 = & $mk GroupBox $dlg 12 506 580 74 "Then"
     $chkDiag = & $mk CheckBox $g4 12 20 555 22 "Check for known problems (Diagnose && Fix: about 15 seconds; it asks before fixing anything)"
     $chkDiag.Checked = $true
     $chkTour = & $mk CheckBox $g4 12 44 555 22 "Show me around the main window (a short tour)"
     $chkTour.Checked = $true
 
-    $btnApply = & $mk Button $dlg 392 570 95 30 "Apply"
-    $btnSkip = & $mk Button $dlg 497 570 95 30 "Skip for now"
+    $btnApply = & $mk Button $dlg 392 596 95 30 "Apply"
+    $btnSkip = & $mk Button $dlg 497 596 95 30 "Skip for now"
     Set-FlatButtonStyle $btnApply $true; Set-FlatButtonStyle $btnSkip
     $btnSkip.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnSkip
@@ -6207,6 +6208,9 @@ function Show-QuickSetup {
             try { Save-AlertConfig (Protect-Webhook $txtHook.Text.Trim()) $alertCfg.Events; $done.Add('phone alerts') }
             catch { $failed.Add("Phone alerts: $($_.Exception.Message)") }
         }
+        if ($chkBackup.Enabled -and $chkBackup.Checked) {
+            try { $bkCfg.enabled = $true; Save-BackupSettings $bkCfg; $done.Add('weekly backups') } catch { $failed.Add("Weekly backups: $($_.Exception.Message)") }
+        }
         $want = $chkIssues.Checked
         $saved = Update-WatchedIssueFile ({
             param($l)
@@ -6240,6 +6244,465 @@ $trayMenu.Items.Insert($trayMenu.Items.IndexOf($miSettings) + 1, $miIssues)
 $miSetup = New-Object System.Windows.Forms.ToolStripMenuItem("Quick setup...")
 $miSetup.Add_Click({ try { Show-MainWindow; Show-QuickSetup } catch { Log "SETUP ERROR: $($_.Exception.Message)" } })
 $trayMenu.Items.Insert($trayMenu.Items.IndexOf($miIssues) + 1, $miSetup)
+
+# ---- Backups (v1.17.0) ---------------------------------------------------------------------------
+# openclaw-backup.ps1 does the backing up, the restore test and the second copy. The watchdog starts
+# it on schedule, so the tool needn't be open; this window shows the backups, sets the schedule, and
+# runs one now. Restore is a job of this tool, because it has to stop the gateway.
+$backupConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-backup.json'
+$backupStatusFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-backup-status.json'
+function Get-BackupScript {
+    foreach ($p in @((Join-Path $env:USERPROFILE '.openclaw\openclaw-backup.ps1'), (Join-Path $PSScriptRoot 'openclaw-backup.ps1'))) { if (Test-Path -LiteralPath $p -PathType Leaf) { return $p } }
+    $null
+}
+# Same defaults as Get-BackupConfig in openclaw-backup.ps1 -- keep them in step.
+function Get-BackupSettings {
+    $c = [ordered]@{ enabled = $false; every = 'weekly'; day = 'Monday'; hour = 4; keep = 8; test = $true; copyTo = '' }
+    try { $j = Get-Content -LiteralPath $backupConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json; foreach ($k in @($c.Keys)) { if ($j.PSObject.Properties[$k] -and $null -ne $j.$k) { $c[$k] = $j.$k } } } catch {}
+    $c
+}
+function Save-BackupSettings($c) {
+    # The watchdog runs the copy next to itself.
+    $live = Join-Path $env:USERPROFILE '.openclaw\openclaw-backup.ps1'
+    if ($c.enabled -and -not (Test-Path -LiteralPath $live)) { Copy-Item -LiteralPath (Get-BackupScript) -Destination $live -ErrorAction Stop }
+    ConvertTo-Json -InputObject ([pscustomobject]$c) | Set-Content -LiteralPath $backupConfigFile -Encoding UTF8 -ErrorAction Stop
+}
+function Get-BackupStatus { try { Get-Content -LiteralPath $backupStatusFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+function Format-Ago([datetime]$t) {
+    $d = ((Get-Date).Date - $t.Date).Days
+    if ($d -le 0) { 'today' } elseif ($d -eq 1) { 'yesterday' } else { "$d days ago" }
+}
+# A drive letter that Windows maps to a network folder isn't there for this tool (it runs elevated),
+# so the folder's own address is used: T:\Backups -> \\nas\share\Backups.
+function Resolve-MappedPath([string]$Path) {
+    if ($Path -match '^([A-Za-z]):(.*)$') {
+        $rest = $Matches[2]
+        try { $r = (Get-ItemProperty -LiteralPath "HKCU:\Network\$($Matches[1])" -Name RemotePath -ErrorAction Stop).RemotePath; if ($r) { return $r.TrimEnd('\') + $rest } } catch {}
+    }
+    $Path
+}
+
+# Runs the backup script and passes its lines on as they come. What it lists comes in a file: a
+# console's character set would garble names in it.
+$backupRunSrc = @'
+param($Script, $ArgLine, $OutFile)
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" $ArgLine"
+if ($OutFile) { $psi.Arguments += " -Out `"$OutFile`"" }
+$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+$p = [System.Diagnostics.Process]::Start($psi)
+while ($null -ne ($l = $p.StandardOutput.ReadLine())) { $l }
+$p.WaitForExit()
+if ($OutFile) { if (Test-Path -LiteralPath $OutFile) { "__JSON__:" + [IO.File]::ReadAllText($OutFile); Remove-Item -LiteralPath $OutFile -Force } else { "__JSON__:" } }
+'@
+
+# Puts a backup back. The current state isn't deleted but moved to ~\.openclaw-before-restore-<time>,
+# entry by entry (the folder itself can't be renamed: this tool or the watchdog may be running from
+# it), and moved back if the gateway doesn't come up.
+$restoreJobScriptText = "param(`$Archive, `$Script, `$TaskName, `$Workspace, `$StopOthers)`r`n" + $invokeOpenClawCommandSrc + @'
+function Out($m) { Write-Output $m }
+$oc = Join-Path $env:USERPROFILE '.openclaw'
+$stamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
+$stage = Join-Path $env:USERPROFILE "OpenClawRestore-$stamp"
+$aside = Join-Path $env:USERPROFILE ".openclaw-before-restore-$stamp"
+$undone = Join-Path $stage '_undone'
+# This PC's own files, kept as they are if they exist: the gateway's launcher (it names this PC's
+# Node.js), the watchdog and this tool, their settings and logs, installed plugin packages, and
+# what OpenClaw rebuilds by itself.
+$keep = '^(gateway\.(cmd|vbs)(\..*)?|gateway-watchdog\..*|openclaw-backup\.ps1|watchdog-state\.json|upgrade-tool-.*\.json|plugin-test\.json|scripts|logs|npm|tmp|cache|plugin-skills|completions|update-reports|update-check\.json.*)$'
+function Remove-Tree([string]$Path) { if ($Path -and (Test-Path -LiteralPath $Path)) { & cmd.exe /c rd /s /q "\\?\$Path" 2>$null | Out-Null } }
+function Get-Ver([string]$s) { if ($s -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+function Move-Entry([string]$From, [string]$To) {
+    for ($n = 1; ; $n++) {
+        try { if ([IO.Directory]::Exists($From)) { [IO.Directory]::Move($From, $To) } else { [IO.File]::Move($From, $To) }; return }
+        catch { if ($n -ge 15) { throw "$(Split-Path $From -Leaf) can't be moved ($($_.Exception.InnerException.Message))" }; Start-Sleep -Seconds 1 }
+    }
+}
+$done = New-Object System.Collections.ArrayList
+function Undo-Restore {
+    New-Item -ItemType Directory -Force -Path $undone | Out-Null
+    for ($i = $done.Count - 1; $i -ge 0; $i--) {
+        $d = $done[$i]; $live = Join-Path $oc $d.Name
+        try {
+            if ($d.Restored -and (Test-Path -LiteralPath $live)) { Move-Entry $live (Join-Path $undone $d.Name) }
+            if ($d.Aside) { Move-Entry (Join-Path $aside $d.Name) $live }
+        } catch { Out "  COULDN'T PUT BACK $($d.Name): $($_.Exception.Message). It's in $aside."; $script:undoFailed = $true }
+    }
+}
+$fail = { param($why) Out "FAILED: $why"; Out 'Nothing was changed.'; Remove-Tree $stage; Out '__RESULT__:FAIL' }
+
+Out "Checking and unpacking $(Split-Path $Archive -Leaf)..."
+$json = Join-Path ([IO.Path]::GetTempPath()) "openclaw-restore-$stamp.json"
+$psi = New-Object System.Diagnostics.ProcessStartInfo "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" -Unpack `"$Archive`" -To `"$stage`" -Out `"$json`""
+$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+$p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
+$u = $null
+if (Test-Path -LiteralPath $json) { $u = [IO.File]::ReadAllText($json) | ConvertFrom-Json; Remove-Item -LiteralPath $json -Force }
+if (-not $u -or -not $u.ok) { & $fail "this backup can't be restored: $(if ($u) { $u.error } else { 'it could not be read' })"; return }
+Out "  $($u.files) files, $($u.databasesChecked) databases checked. Made by OpenClaw $($u.version)."
+if ("$($u.stateSource)".TrimEnd('\') -ne $oc) { & $fail "this backup is from another PC or Windows user ($($u.stateSource)), and its settings name those folders. OpenClaw's guide covers that move: docs.openclaw.ai/install/migrating"; return }
+$installed = ''
+try { $installed = "$((Get-Content (Join-Path $env:APPDATA 'npm\node_modules\openclaw\package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } catch {}
+if ((Get-Ver $installed) -and (Get-Ver $u.version) -and (Get-Ver $u.version) -gt (Get-Ver $installed)) { & $fail "the backup is from OpenClaw $($u.version), newer than the $installed installed here, which can't read its databases. Upgrade OpenClaw first."; return }
+# Settings, agents or workspaces configured outside .openclaw are in the backup, but not put back.
+$outside = @($u.assets | Where-Object { $_.kind -notin 'state', 'managed skill' -and -not "$($_.source)\".StartsWith("$oc\", [StringComparison]::OrdinalIgnoreCase) })
+$skipWs = @(); if (-not $Workspace) { $skipWs = @($u.workspaceDirs | Where-Object { "$_\".StartsWith("$oc\", [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$_".Substring($oc.Length + 1).Split('\')[0] } | Select-Object -Unique) }
+
+Out "Pausing the gateway watchdog task so it can't interrupt this run..."
+$weDisabledWatchdog = Suspend-GatewayWatchdog
+$swapped = $false
+try {
+    Out 'Stopping the gateway (openclaw gateway stop --force)...'
+    $stopR = Invoke-OpenClawCommand 'gateway stop --force' 60
+    $stopR.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+    if (-not $stopR.Success) {
+        Out "  (gateway stop --force reported exit $($stopR.ExitCode) -- falling back to Stop-ScheduledTask)"
+        try { Stop-ScheduledTask -TaskName $TaskName } catch {}
+    }
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 2 }
+    if (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue) { throw "the gateway didn't stop" }
+    if ($StopOthers) { foreach ($s in @(Stop-OpenClawCliProcesses)) { Out "  Closed OpenClaw $s." } }
+    Start-Sleep -Seconds 3
+
+    Out "Moving the current state to $aside and the backup into place..."
+    New-Item -ItemType Directory -Force -Path $aside | Out-Null
+    $kept = @()
+    $entries = @(Get-ChildItem -LiteralPath $u.stateDir -Force | ForEach-Object { $_.Name })
+    foreach ($name in $entries) {
+        $live = Join-Path $oc $name; $exists = [IO.File]::Exists($live) -or [IO.Directory]::Exists($live)
+        if ($exists -and ($name -match $keep -or $name -in $skipWs)) { $kept += $name; continue }
+        $d = [pscustomobject]@{ Name = $name; Aside = $false; Restored = $false }
+        [void]$done.Add($d); $swapped = $true
+        if ($exists) { Move-Entry $live (Join-Path $aside $name); $d.Aside = $true }
+        Move-Entry (Join-Path $u.stateDir $name) $live; $d.Restored = $true
+    }
+    Out "  Restored $($done.Count) items; kept this PC's own: $($kept -join ', ')"
+    # Links to folders outside .openclaw (skills, mostly), as junctions: those need no special rights.
+    $made = 0; $lost = @(); $prefix = "$(@($u.assets | Where-Object { $_.kind -eq 'state' })[0].path)/"
+    foreach ($l in @($u.links | Where-Object { $_ })) {
+        if (-not "$($l.entry)".StartsWith($prefix)) { continue }
+        $rel = "$($l.entry)".Substring($prefix.Length) -replace '/', '\'
+        if ($rel.Split('\')[0] -in $kept) { continue }
+        $at = Join-Path $oc $rel; $to = "$($l.target)" -replace '/', '\'
+        if (-not [IO.Path]::IsPathRooted($to)) { $to = [IO.Path]::GetFullPath((Join-Path (Split-Path $at) $to)) }
+        if ([IO.Directory]::Exists($at) -or [IO.File]::Exists($at)) { continue }
+        try {
+            if (-not [IO.Directory]::Exists((Split-Path $at))) { New-Item -ItemType Directory -Force -Path (Split-Path $at) | Out-Null }
+            if ([IO.Directory]::Exists($to)) { & cmd.exe /d /c mklink /J "$at" "$to" 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'mklink' }; $made++ }
+            elseif ([IO.File]::Exists($to)) { New-Item -ItemType SymbolicLink -Path $at -Value $to -ErrorAction Stop | Out-Null; $made++ }
+            else { $lost += $rel }
+        } catch { $lost += $rel }
+    }
+    if ($made) { Out "  Linked $made folder(s) again." }
+    if ($lost.Count) { Out "  Not linked, because what they point to is gone: $($lost -join ', ')" }
+
+    Out "Running 'openclaw doctor --fix' to bring the restored state up to date (this can take several minutes)..."
+    Invoke-OpenClawCommandPatient 'doctor --fix' 1200 3600 $StopOthers
+    $dr = $script:PatientResult
+    $dr.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+    if (-not $dr.Success) { Out "  (doctor --fix reported exit $($dr.ExitCode) -- see above; starting the gateway anyway)" }
+    try { if ((Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -eq 'Disabled') { Out '  Doctor left the gateway task disabled -- turning it back on.'; Enable-ScheduledTask -TaskName $TaskName | Out-Null } } catch { Out "  Could not check the task: $($_.Exception.Message)" }
+    Out "Starting the gateway ('$TaskName' task)..."
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+    Out 'Waiting for the gateway to listen on port 18789 (start-ups can take 10-20 minutes)...'
+    Wait-GatewayPort 300 2700 $StopOthers
+    if (-not $script:GatewayUp) { throw "the gateway didn't come up with the restored state" }
+    Out 'The gateway is up, with the restored state.'
+    Out "What was there before is in $aside. Delete that folder once you're happy (it holds your credentials and chats)."
+    if ($outside.Count) { Out "NOT put back, because these are kept outside .openclaw: $(@($outside | ForEach-Object { "$($_.source)" }) -join ', '). Their backed-up copies are in $stage." }
+    else { Remove-Tree $stage }
+    Out '__RESULT__:OK'
+} catch {
+    Out "FAILED: $($_.Exception.Message)"
+    $script:undoFailed = $false
+    if ($swapped) {
+        Out 'Putting the previous state back...'
+        try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+        $null = Invoke-OpenClawCommand 'gateway stop --force' 60
+        Start-Sleep -Seconds 3
+        Undo-Restore
+        if ($script:undoFailed) { Out "Some of it couldn't be put back -- see above. The rest is." } else { Out '  Everything is as it was before.'; Remove-Tree $aside }
+    } else { Out 'Nothing was changed.'; Remove-Tree $aside }
+    if (-not $script:undoFailed) { Remove-Tree $stage }
+    try { if ((Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -eq 'Disabled') { Enable-ScheduledTask -TaskName $TaskName | Out-Null } } catch {}
+    Out 'Starting the gateway again...'
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+    Out '__RESULT__:FAIL'
+} finally {
+    if ($weDisabledWatchdog) { Out 'Re-enabling the gateway watchdog task...'; Resume-GatewayWatchdog }
+}
+'@
+
+function Start-RestoreJob([string]$Archive, [bool]$Workspace) {
+    $stopOthers = Confirm-OtherOpenClawProcesses "a restore"
+    if ($null -eq $stopOthers) { return }
+    Disable-ActionButtons
+    $txtLog.Clear()
+    Set-Busy $true
+    $lblStatus.Text = "Restoring a backup..."
+    $lblStatus.ForeColor = $colorText
+    $script:jobKind = "restore"
+    Write-RunMarker "==== Restore started: $(Split-Path $Archive -Leaf) (workspace files: $Workspace) ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $restoreJobScriptText -ArgumentList @($Archive, (Get-BackupScript), $TaskName, $Workspace, $stopOthers)
+    $script:timer.Start()
+}
+
+# What a restore does, before anything happens. Returns $null (cancelled) or whether to include the
+# agent's workspace files.
+function Confirm-Restore($Owner, $Backup) {
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text = "Restore OpenClaw"
+    $d.ClientSize = New-Object System.Drawing.Size(520, 382)
+    $d.StartPosition = "CenterParent"; $d.FormBorderStyle = "FixedDialog"; $d.MaximizeBox = $false; $d.MinimizeBox = $false
+    $d.Font = New-Object System.Drawing.Font("Segoe UI", 9); $d.BackColor = $colorBg
+    if ($form.Icon) { $d.Icon = $form.Icon }
+    $at = [datetime]$Backup.At
+    $h = New-Object System.Windows.Forms.Label; $h.Location = New-Object System.Drawing.Point(18, 14); $h.Size = New-Object System.Drawing.Size(484, 24)
+    $h.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold); $h.Text = "Go back to $($at.ToString('dddd, MMM d, h:mm tt'))?"
+    $t = New-Object System.Windows.Forms.Label; $t.Location = New-Object System.Drawing.Point(18, 46); $t.Size = New-Object System.Drawing.Size(484, 238)
+    $t.Text = "OpenClaw's settings, credentials, chats and agents go back to how they were then ($(Format-Ago $at)). Anything newer is no longer in OpenClaw, but it isn't deleted: it's moved to a folder next to .openclaw.`r`n`r`n" +
+              "The gateway is offline meanwhile, usually 10 to 20 minutes. If it doesn't come back up, everything is put back as it is now.`r`n`r`n" +
+              "Afterwards, some channels (WhatsApp above all) may need linking again, and approvals that were waiting then are waiting again. OpenClaw's version, this PC's Node.js, the watchdog and the logs stay as they are." +
+              $(if ($Backup.Tested -eq $false) { "`r`n`r`nThis backup FAILED its restore test: $($Backup.Detail)." } elseif ($null -eq $Backup.Tested) { "`r`n`r`nThis backup hasn't been tested yet. It's checked first; if it's damaged, nothing changes." })
+    $c = New-Object System.Windows.Forms.CheckBox; $c.Location = New-Object System.Drawing.Point(20, 292); $c.Size = New-Object System.Drawing.Size(482, 22)
+    $c.Text = "Also put back the agent's workspace files (untick to keep today's)"; $c.Checked = $true
+    $ok = New-Object System.Windows.Forms.Button; $ok.Location = New-Object System.Drawing.Point(306, 336); $ok.Size = New-Object System.Drawing.Size(95, 30); $ok.Text = "Restore"; $ok.DialogResult = "OK"
+    $no = New-Object System.Windows.Forms.Button; $no.Location = New-Object System.Drawing.Point(407, 336); $no.Size = New-Object System.Drawing.Size(95, 30); $no.Text = "Cancel"; $no.DialogResult = "Cancel"
+    $d.Controls.AddRange(@($h, $t, $c, $ok, $no)); Set-FlatButtonStyle $ok $true; Set-FlatButtonStyle $no
+    $d.CancelButton = $no; $d.ActiveControl = $no
+    $res = $(if ($d.ShowDialog($Owner) -eq [System.Windows.Forms.DialogResult]::OK) { $c.Checked } else { $null })
+    $d.Dispose()
+    $res
+}
+
+function Show-Backups {
+    $script0 = Get-BackupScript
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "OpenClaw Upgrade - Backups"
+    $dlg.ClientSize = New-Object System.Drawing.Size(740, 560)
+    $dlg.StartPosition = "CenterParent"; $dlg.FormBorderStyle = "FixedDialog"; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9); $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+    $gray = [System.Drawing.Color]::DimGray; $amber = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
+    $small = New-Object System.Drawing.Font("Segoe UI", 8)
+    $mk = {
+        param($type, $parent, $x, $y, $w, $h, $text)
+        $c = New-Object "System.Windows.Forms.$type"
+        $c.Location = New-Object System.Drawing.Point($x, $y); $c.Size = New-Object System.Drawing.Size($w, $h)
+        if ($null -ne $text) { $c.Text = $text }
+        $parent.Controls.Add($c); $c
+    }
+    $lblTop = & $mk Label $dlg 15 12 710 34 "A backup holds everything OpenClaw needs to come back: settings, credentials, chats, agents and their workspaces. That also makes it private: keep it where only you can get at it."
+    $lv = & $mk ListView $dlg 15 52 710 170 $null
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.HideSelection = $false; $lv.MultiSelect = $true
+    foreach ($c in @(@('Made', 230), @('Size', 70), @('Can be restored?', 150), @('Kept', 235))) { [void]$lv.Columns.Add($c[0], $c[1]) }
+    $btnNow = & $mk Button $dlg 15 230 120 30 "&Back up now"
+    $btnTest = & $mk Button $dlg 141 230 120 30 "&Test restore"
+    $btnRestore = & $mk Button $dlg 267 230 110 30 "&Restore..."
+    $btnDelete = & $mk Button $dlg 383 230 95 30 "&Delete..."
+    $btnFolder = & $mk Button $dlg 484 230 110 30 "&Open folder"
+    Set-FlatButtonStyle $btnNow $true; foreach ($b in @($btnTest, $btnRestore, $btnDelete, $btnFolder)) { Set-FlatButtonStyle $b }
+    $lblRun = & $mk Label $dlg 15 268 710 34 ""
+    $lblRun.AutoEllipsis = $true
+
+    $cfg = Get-BackupSettings
+    $g = & $mk GroupBox $dlg 12 306 716 196 "Automatic backups"
+    $chkOn = & $mk CheckBox $g 14 24 150 22 "Back up OpenClaw"
+    $cmbEvery = & $mk ComboBox $g 166 23 100 22 $null; $cmbEvery.DropDownStyle = "DropDownList"; [void]$cmbEvery.Items.AddRange(@('every week', 'every day'))
+    $lblOn = & $mk Label $g 274 27 22 20 "on"
+    $cmbDay = & $mk ComboBox $g 298 23 105 22 $null; $cmbDay.DropDownStyle = "DropDownList"
+    foreach ($x in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') { [void]$cmbDay.Items.Add($x) }
+    $lblAt = & $mk Label $g 411 27 18 20 "at"
+    $cmbHour = & $mk ComboBox $g 432 23 80 22 $null; $cmbHour.DropDownStyle = "DropDownList"
+    for ($i = 0; $i -lt 24; $i++) { [void]$cmbHour.Items.Add((Get-Date -Hour $i -Minute 0).ToString('h tt')) }
+    $lblKeep = & $mk Label $g 32 57 88 20 "Keep the last"
+    $numKeep = & $mk NumericUpDown $g 122 54 50 22 $null; $numKeep.Minimum = 2; $numKeep.Maximum = 60
+    $lblKeep2 = & $mk Label $g 178 57 500 20 "backups; older ones are deleted once a new one is safely made"
+    $chkTest = & $mk CheckBox $g 32 82 660 22 "Prove each one can be restored: unpack it into a temporary folder and open its databases"
+    $lblCopy = & $mk Label $g 32 113 110 20 "Second copy in:"
+    $txtCopy = & $mk TextBox $g 144 110 460 22 "$($cfg.copyTo)"
+    $btnBrowse = & $mk Button $g 612 109 88 25 "Browse..."; Set-FlatButtonStyle $btnBrowse
+    $lblCopyNote = & $mk Label $g 144 137 556 48 "Another drive, a USB stick, or a NAS folder such as \\nas\backups\openclaw. If this PC's drive dies, this is the copy that saves you. Copies aren't encrypted. If the folder is offline, it catches up at the next backup."
+    $lblCopyNote.ForeColor = $gray; $lblCopyNote.Font = $small
+    $chkOn.Checked = [bool]$cfg.enabled; $cmbEvery.SelectedIndex = $(if ("$($cfg.every)" -eq 'daily') { 1 } else { 0 })
+    $cmbDay.SelectedItem = "$($cfg.day)"; if ($cmbDay.SelectedIndex -lt 0) { $cmbDay.SelectedIndex = 0 }
+    $cmbHour.SelectedIndex = [math]::Min(23, [math]::Max(0, [int]$cfg.hour)); $numKeep.Value = [math]::Min(60, [math]::Max(2, [int]$cfg.keep)); $chkTest.Checked = [bool]$cfg.test
+    $btnSave = & $mk Button $dlg 529 516 95 30 "Save"; $btnClose = & $mk Button $dlg 630 516 95 30 "Close"
+    Set-FlatButtonStyle $btnSave $true; Set-FlatButtonStyle $btnClose
+    $btnClose.DialogResult = "Cancel"; $dlg.CancelButton = $btnClose
+    $lblNeed = & $mk Label $dlg 15 516 505 34 ""; $lblNeed.Font = $small; $lblNeed.ForeColor = $gray
+
+    $st = @{ Run = $null; Next = 0; What = ''; Result = ''; Json = ''; Last = ''; Restore = $null; Msg = '' }
+    $sync = {
+        $on = $chkOn.Checked
+        foreach ($c in @($cmbEvery, $lblAt, $cmbHour)) { $c.Enabled = $on }
+        foreach ($c in @($cmbDay, $lblOn)) { $c.Enabled = $on -and $cmbEvery.SelectedIndex -eq 0 }
+        $wdNote = $(if ($btnToggleWatchdog.Text -like '*not found*') { 'The gateway watchdog runs these, and it is not installed (see Quick setup in the tray menu).' } elseif ($script:watchdogDisabled) { 'The gateway watchdog runs these, and it is turned off.' } else { '' })
+        $lblNeed.Text = $(if ($on -and $wdNote) { $wdNote } elseif ($on) { "Runs in the background while the gateway is up, even with this tool closed. A missed one runs as soon as it can." } else { "The number to keep, the test and the second copy also apply to Back up now." })
+        $lblNeed.ForeColor = $(if ($on -and $wdNote) { $amber } else { $gray })
+    }.GetNewClosure()
+    $chkOn.Add_CheckedChanged($sync); $cmbEvery.Add_SelectedIndexChanged($sync); & $sync
+    $buttons = {
+        $busy = [bool]$st.Run -and $st.What -ne 'list'; $sel = $lv.SelectedItems.Count
+        $btnNow.Enabled = -not $busy -and [bool]$script0
+        foreach ($b in @($btnTest, $btnRestore)) { $b.Enabled = -not $busy -and $sel -eq 1 -and [bool]$script0 }
+        $btnDelete.Enabled = -not $busy -and $sel -gt 0
+    }.GetNewClosure()
+    $lv.Add_SelectedIndexChanged($buttons)
+    $say = { param($m, $color) $st.Msg = $m; $lblRun.Text = $m; $lblRun.ForeColor = $color }.GetNewClosure()
+    $dlgTimer = New-Object System.Windows.Forms.Timer; $dlgTimer.Interval = 250
+    $start = {
+        param($what, $argLine, $json)
+        $st.What = $what; $st.Next = 0; $st.Result = ''; $st.Json = ''
+        $st.Run = Start-BackgroundScript -ScriptText $backupRunSrc -ArgumentList @($script0, $argLine, $(if ($json) { Join-Path ([IO.Path]::GetTempPath()) "ocb-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 6)).json" } else { '' }))
+        & $buttons; $dlgTimer.Start()
+    }.GetNewClosure()
+    $fill = {
+        param($j)
+        $keepSel = @($lv.SelectedItems | ForEach-Object { $_.Tag.Name })
+        $lv.BeginUpdate(); $lv.Items.Clear()
+        foreach ($b in @($j.backups | Where-Object { $_ })) {
+            $t = [datetime]$b.At
+            $it = New-Object System.Windows.Forms.ListViewItem("$($t.ToString('ddd MMM d, h:mm tt')) ($(Format-Ago $t))")
+            [void]$it.SubItems.Add(("{0:N0} MB" -f ($b.Bytes / 1MB)))
+            [void]$it.SubItems.Add($(if ($b.Tested -eq $true) { 'yes, tested' } elseif ($b.Tested -eq $false) { 'NO, test failed' } else { 'not tested yet' }))
+            [void]$it.SubItems.Add($(if ("$($b.Where)" -eq 'both') { 'here and in the second folder' } elseif ("$($b.Where)" -eq 'second') { 'only in the second folder' } elseif ("$($cfg.copyTo)") { 'only here' } else { 'here (no second copy set up)' }))
+            $it.Tag = $b
+            if ($b.Tested -eq $false) { $it.ForeColor = [System.Drawing.Color]::DarkRed } elseif ($b.Tested -eq $true) { $it.ForeColor = [System.Drawing.Color]::DarkGreen }
+            [void]$lv.Items.Add($it)
+            if ($b.Name -in $keepSel) { $it.Selected = $true }
+        }
+        $lv.EndUpdate()
+        if ($lv.Items.Count -and -not $lv.SelectedItems.Count) { $lv.Items[0].Selected = $true }
+        if (-not $st.Msg) {
+            $s = Get-BackupStatus
+            if (-not $lv.Items.Count) { $lblRun.Text = "No backups yet."; $lblRun.ForeColor = $amber }
+            elseif ($s -and "$($s.error)") { $lblRun.Text = "The last backup failed: $($s.error)"; $lblRun.ForeColor = [System.Drawing.Color]::DarkRed }
+            elseif ("$($cfg.copyTo)" -and $j.secondReachable -eq $false) { $lblRun.Text = "Can't reach the second folder right now ($($cfg.copyTo))."; $lblRun.ForeColor = $amber }
+            else { $lblRun.Text = "" }
+        }
+        & $buttons
+    }.GetNewClosure()
+    $dlgTimer.Add_Tick({
+        try {
+            $r = $st.Run; if (-not $r) { $dlgTimer.Stop(); return }
+            $done = $r.Async.IsCompleted   # before reading, so nothing written in between is missed
+            while ($st.Next -lt $r.Output.Count) {
+                $l = "$($r.Output[$st.Next])"; $st.Next++
+                if ($l -like '__BACKUP__:*') { $st.Result = $l.Substring(11) } elseif ($l -like '__JSON__:*') { $st.Json = $l.Substring(9) } elseif ($l.Trim()) { $st.Last = $l; & $say $l $colorText }
+            }
+            if (-not $done) { return }
+            $dlgTimer.Stop()
+            try { $r.PS.EndInvoke($r.Async) | Out-Null } catch {}
+            $r.PS.Dispose(); $st.Run = $null
+            if ($st.What -eq 'list') {
+                if ($st.Json) { & $fill ($st.Json | ConvertFrom-Json) } else { $lblRun.Text = "Couldn't list the backups."; $lblRun.ForeColor = [System.Drawing.Color]::DarkRed }
+                & $buttons; return
+            }
+            $now = Get-BackupSettings
+            switch ("$($st.Result)") {
+                'ok' { & $say $(if ($st.What -eq 'test') { $st.Last } else { "Backed up$(if ($now.test) { ', and it can be restored' }).$(if ("$($now.copyTo)") { ' The second copy is made too.' })" }) ([System.Drawing.Color]::DarkGreen) }
+                'copyfail' { & $say "Backed up, but the second copy failed: $((Get-BackupStatus).copyError)." $amber }
+                'busy' { & $say 'Another backup is running already (the watchdog may have started it). Try again in a few minutes.' $amber }
+                'fail' { & $say $st.Last ([System.Drawing.Color]::DarkRed) }
+                default { & $say "It stopped unexpectedly. The log is .openclaw\logs\backup.log." ([System.Drawing.Color]::DarkRed) }
+            }
+            Log "Backups window: $($st.What) -> $($st.Result)"
+            Update-BackupStats
+            & $start 'list' '-List' $true
+        } catch { $dlgTimer.Stop(); $st.Run = $null; Log "BACKUPS TIMER ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    # Reads the settings on screen; returns $null (after saying why) if they can't be used.
+    $read = {
+        $to = Resolve-MappedPath $txtCopy.Text.Trim().Trim('"')
+        if ($to) {
+            $why = ''
+            if (-not [IO.Path]::IsPathRooted($to) -or $to -match '^\\[^\\]') { $why = "The second folder needs a full path, like D:\Backups or \\nas\backups\openclaw." }
+            else {
+                $full = "$([IO.Path]::GetFullPath($to).TrimEnd('\'))\"
+                if ($full -eq "$([IO.Path]::GetFullPath($backupDir).TrimEnd('\'))\") { $why = "That's the folder the backups are already in. A second copy only helps somewhere else." }
+                elseif ($full.StartsWith("$(Join-Path $env:USERPROFILE '.openclaw')\", [StringComparison]::OrdinalIgnoreCase)) { $why = "The second folder can't be inside .openclaw: every backup would contain the ones before it." }
+            }
+            if ($why) { [void][System.Windows.Forms.MessageBox]::Show($dlg, $why, "Backups", "OK", "Warning"); return $null }
+            if ([IO.Path]::GetPathRoot($to) -eq [IO.Path]::GetPathRoot($backupDir)) {
+                $a = [System.Windows.Forms.MessageBox]::Show($dlg, "$to is on the same drive as the first copy, so it won't help if that drive fails.`n`nUse it anyway?", "Backups", "YesNo", "Question")
+                if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return $null }
+            } elseif (-not (Test-Path -LiteralPath $to -PathType Container)) {
+                $a = [System.Windows.Forms.MessageBox]::Show($dlg, "Can't find $to right now.`n`nUse it anyway? Backups are copied there whenever it can be reached.", "Backups", "YesNo", "Question")
+                if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return $null }
+            }
+        }
+        [ordered]@{ enabled = $chkOn.Checked; every = $(if ($cmbEvery.SelectedIndex -eq 1) { 'daily' } else { 'weekly' }); day = "$($cmbDay.SelectedItem)"; hour = $cmbHour.SelectedIndex; keep = [int]$numKeep.Value; test = $chkTest.Checked; copyTo = "$to" }
+    }.GetNewClosure()
+    $save = {
+        $n = & $read; if (-not $n) { return $false }
+        try { Save-BackupSettings $n } catch { [void][System.Windows.Forms.MessageBox]::Show($dlg, "Couldn't save: $($_.Exception.Message)", "Backups", "OK", "Warning"); return $false }
+        foreach ($k in @($n.Keys)) { $cfg[$k] = $n[$k] }
+        $txtCopy.Text = $n.copyTo
+        Log "Backup settings saved: on=$($n.enabled) $($n.every) $($n.day) $($n.hour):00 keep=$($n.keep) test=$($n.test) second=$([bool]$n.copyTo)"
+        $true
+    }.GetNewClosure()
+    $btnSave.Add_Click({
+        try {
+            $was = [bool]$cfg.enabled
+            if (-not (& $save)) { return }
+            & $say $(if ($cfg.enabled -and -not $was) { "Saved. The first one starts within about 5 minutes, while the gateway is up." } else { "Saved." }) ([System.Drawing.Color]::DarkGreen)
+            Update-BackupStats
+            if (-not $st.Run) { & $start 'list' '-List' $true }
+        } catch { Log "BACKUPS SAVE ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $btnBrowse.Add_Click({
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description = "Folder for the second copy: another drive, a USB stick or a network folder"
+        if ($txtCopy.Text -and (Test-Path -LiteralPath $txtCopy.Text)) { $fb.SelectedPath = $txtCopy.Text }
+        if ($fb.ShowDialog($dlg) -eq [System.Windows.Forms.DialogResult]::OK) { $txtCopy.Text = $fb.SelectedPath }
+        $fb.Dispose()
+    }.GetNewClosure())
+    $btnNow.Add_Click({ try { if (& $save) { & $say 'Starting...' $colorText; & $start 'backup' '' $false } } catch { Log "BACKUP NOW ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $btnTest.Add_Click({ try { & $say 'Starting...' $colorText; & $start 'test' "-Test `"$($lv.SelectedItems[0].Tag.Path)`"" $false } catch { Log "BACKUP TEST ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $btnFolder.Add_Click({ if (-not (Test-Path -LiteralPath $backupDir)) { New-Item -ItemType Directory -Force -Path $backupDir | Out-Null }; Start-Process explorer.exe "`"$backupDir`"" })
+    $btnRestore.Add_Click({
+        try {
+            $b = $lv.SelectedItems[0].Tag
+            $ws = Confirm-Restore $dlg $b
+            if ($null -eq $ws) { return }
+            $st.Restore = @{ Path = $b.Path; Workspace = $ws }
+            $dlg.Close()
+        } catch { Log "RESTORE CLICK ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $btnDelete.Add_Click({
+        try {
+            $sel = @($lv.SelectedItems | ForEach-Object { $_.Tag }); $all = ($sel.Count -eq $lv.Items.Count)
+            $second = @($sel | Where-Object { "$($_.Where)" -eq 'both' }).Count
+            $q = "Delete $(if ($sel.Count -eq 1) { "the backup from $(([datetime]$sel[0].At).ToString('MMM d, h:mm tt'))" } else { "these $($sel.Count) backups" })? This can't be undone.$(if ($second) { "`n`nThe copies in the second folder stay." })$(if ($all) { "`n`nThese are all the backups listed." })"
+            $a = [System.Windows.Forms.MessageBox]::Show($dlg, $q, "Backups", "YesNo", "Warning", "Button2")
+            if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            $gone = 0
+            foreach ($b in $sel) { try { Remove-Item -LiteralPath $b.Path -Force -ErrorAction Stop; $gone++; Log "Backup deleted: $($b.Path)" } catch { Log "Backup NOT deleted: $($b.Path): $($_.Exception.Message)" } }
+            & $say "Deleted $gone of $($sel.Count)." $gray
+            Update-BackupStats
+            & $start 'list' '-List' $true
+        } catch { Log "BACKUP DELETE ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $dlg.Add_Shown({
+        if (-not $script0) { $lblRun.Text = "openclaw-backup.ps1 is missing: run this tool's installer again to make or restore backups."; $lblRun.ForeColor = [System.Drawing.Color]::DarkRed; & $buttons; return }
+        $lblRun.Text = 'Looking for backups...'; $lblRun.ForeColor = $gray
+        & $start 'list' '-List' $true
+    }.GetNewClosure())
+    $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
+    & $buttons
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+    Update-BackupStats
+    if ($st.Restore) { Start-RestoreJob $st.Restore.Path $st.Restore.Workspace }
+}
+$btnBackups.Add_Click({ try { Show-Backups } catch { Log "BACKUPS ERROR: $($_.Exception.Message)" } })
+$miBackups = New-Object System.Windows.Forms.ToolStripMenuItem("Backups...")
+$miBackups.Add_Click({ try { Show-MainWindow; if (-not $script:bgRun) { Show-Backups } } catch { Log "BACKUPS ERROR: $($_.Exception.Message)" } })
+$trayMenu.Items.Insert($trayMenu.Items.IndexOf($miSettings), $miBackups)
 
 # ---- Upgrade Results (v1.13.0) -----------------------------------------------------------------
 # Each OpenClaw version change: the week before it vs the days since. Worked out by the watchdog
@@ -7074,6 +7537,7 @@ $timer.Add_Tick({
         "cache"   { "Clear Cache" }
         "plugintest" { "Plugin test" }
         "node"    { "Node.js update" }
+        "restore" { "Restore" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -7115,7 +7579,7 @@ $timer.Add_Tick({
         Set-Busy $false
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*" -or $lblStatus.Text -like "Updating Node.js*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Restoring a backup*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*" -or $lblStatus.Text -like "Updating Node.js*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }

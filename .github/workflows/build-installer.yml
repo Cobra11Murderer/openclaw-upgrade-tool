@@ -39,6 +39,10 @@ jobs:
           if ($hadErrors) { exit 1 }
         shell: pwsh
 
+      - name: Check scripts kept as text
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\check-syntax.ps1
+        shell: pwsh
+
       - name: Build launcher exe
         run: powershell -NoProfile -ExecutionPolicy Bypass -File launcher\build.ps1
         shell: pwsh

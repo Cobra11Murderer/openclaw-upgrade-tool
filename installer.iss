@@ -4,7 +4,7 @@
 ; OpenClaw Gateway Scheduled Task requires admin rights.
 
 #define MyAppName "OpenClaw Upgrade Tool"
-#define MyAppVersion "1.16.0"
+#define MyAppVersion "1.17.0"
 #define MyAppPublisher "Cobra11Murderer"
 #define MyAppURL "https://github.com/Cobra11Murderer/openclaw-upgrade-tool"
 
@@ -55,12 +55,15 @@ Source: "uninstall-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; explicitly by [UninstallRun] below instead.
 Source: "gateway-watchdog.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
 Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
+; Backups are started by the watchdog, from next to it.
+Source: "openclaw-backup.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
 ; A copy of the watchdog and its task script always goes in {app} too: the [Run] entry below
 ; registers the task from there, and the tool's Quick setup can install the watchdog later if it
 ; was skipped here. (Until v1.15.0 the task script was marked dontcopy with no [Code] to extract
 ; it, so the [Run] entry pointed at a file that didn't exist and the task was never registered.)
 Source: "gateway-watchdog.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gateway-watchdog.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "openclaw-backup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "install-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

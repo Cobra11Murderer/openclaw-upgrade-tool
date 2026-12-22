@@ -53,8 +53,8 @@ Source: "uninstall-watchdog-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; The watchdog script pair lives under the user's own OpenClaw data dir, not {app}, so it
 ; keeps running independently of this tool's own install/uninstall lifecycle -- removed
 ; explicitly by [UninstallRun] below instead.
-Source: "gateway-watchdog.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion; Tasks: installwatchdog
-Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion; Tasks: installwatchdog
+Source: "gateway-watchdog.ps1"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
+Source: "gateway-watchdog.vbs"; DestDir: "{%USERPROFILE}\.openclaw"; Flags: ignoreversion uninsneveruninstall; Tasks: installwatchdog
 ; A copy of the watchdog and its task script always goes in {app} too: the [Run] entry below
 ; registers the task from there, and the tool's Quick setup can install the watchdog later if it
 ; was skipped here. (Until v1.15.0 the task script was marked dontcopy with no [Code] to extract

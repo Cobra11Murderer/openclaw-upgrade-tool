@@ -34,6 +34,14 @@ Behavior:
   a gateway that has been struggling for 20+ minutes in a row, and has been running at least
   45 minutes (start-up itself stalls heavily), is restarted -- at most once every 6 hours.
 - Records each run's stall seconds in logs\stall-history.csv (the tool's stall heatmap).
+- When the gateway was frozen $FreezeSec+ seconds in 5 minutes, works out why (Windows kept it on the
+  processor's slow cores, the PC was busy, its memory had been moved out to disk, or OpenClaw itself was
+  busy) and records it in logs\freeze-history.jsonl; the "struggling" notification says it too.
+  -FreezeSec 0 turns it off.
+- If asked to (-SetSpeed Full, which the upgrade tool runs), gives the gateway full speed: normal
+  priority and any of the processor's cores, instead of the way Windows treats a background program. It
+  keeps it that way, from the first run after each start, and does the same for the programs it starts.
+  -SpeedTest measures what Windows does with background programs on this PC.
 - Keeps a daily digest of OpenClaw's own log in logs\daily\ (OpenClaw deletes yesterday's log):
   stalls per hour, the profiler's hottest code, start-ups and errors. New start-ups get a STARTUP
   line and a row in logs\startup-history.csv; one that took $SlowStartupMin+ minutes also sends a
@@ -75,6 +83,9 @@ param(
     # Early warning: seconds of main-thread stalls within 10 minutes (or one stall of 60+ s) that
     # count as "struggling" while the gateway still answers. 0 turns it off.
     [int]$StallWarnSec = 240,
+    # What froze it: work out and record the reason when the main thread was frozen this many seconds
+    # in the last 5 minutes. 0 turns it off.
+    [int]$FreezeSec = 45,
     # Pre-emptive restart: restart a gateway that has been "struggling" this many minutes in a row
     # (see -StallWarnSec), before it falls over by itself. -1 = use the upgrade tool's Settings
     # (upgrade-tool-watchdog.json; off unless switched on there), 0 = off.
@@ -95,6 +106,14 @@ param(
     # upgrade tool's Uptime window). -RunsLog adds the upgrade tool's own run log as a source.
     [switch]$ImpactOnly,
     [string]$RunsLog = '',
+    # Just change how fast the gateway may run (its task and the running gateway), print what was done as
+    # JSON and exit: Full, and kept that way from then on, or Background, as Windows does it by itself.
+    [ValidateSet('', 'Full', 'Background')][string]$SetSpeed = '',
+    # Just measure (about 10 seconds) which cores Windows gives a background program on this PC and what
+    # full speed changes, print it as JSON, remember it for the upgrade tool, and exit. It uses a task of
+    # its own, removed afterwards, that runs this script with -SpeedProbe <file for the result>.
+    [switch]$SpeedTest,
+    [string]$SpeedProbe = '',
     # Just check the watched OpenClaw issues now, record what changed (no notifications) and print
     # it as JSON (used by the upgrade tool's Watched Issues window).
     [switch]$IssuesOnly
@@ -106,6 +125,73 @@ $logDir   = "$env:USERPROFILE\.openclaw\logs"
 $snapRoot = "$logDir\gateway-down"
 $lockPath = "$env:USERPROFILE\.openclaw\tmp\openclaw\gateway.state.lock"
 $snapKeep = 30
+
+# --- Speed test ----------------------------------------------------------------------------------
+# The same short calculation twice in one program: as Task Scheduler started it, like the gateway, and
+# then told never to slow down.
+if ($SpeedProbe) {
+    try {
+        Add-Type -TypeDefinition @'
+using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading;
+public static class OCProbe {
+  [StructLayout(LayoutKind.Sequential)] struct Throttle { public uint Version, Control, State; }
+  [DllImport("kernel32.dll")] static extern uint GetCurrentProcessorNumber();
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr h, uint c);
+  [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int c, ref Throttle v, int l);
+  [DllImport("kernel32.dll")] static extern bool GetSystemCpuSetInformation(IntPtr b, int l, out int r, IntPtr p, int f);
+  static bool[] slow = new bool[256]; static double sink;
+  public static int SlowCores() {
+    int len, max = 0, n = 0; GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0); if (len <= 0) return 0;
+    IntPtr b = Marshal.AllocHGlobal(len);
+    try {
+      if (!GetSystemCpuSetInformation(b, len, out len, IntPtr.Zero, 0)) return 0;
+      for (int o = 0; o < len; o += Marshal.ReadInt32(b, o)) max = Math.Max(max, Marshal.ReadByte(b, o + 18));
+      for (int o = 0; o < len; o += Marshal.ReadInt32(b, o)) if (Marshal.ReadByte(b, o + 18) < max) { slow[Marshal.ReadByte(b, o + 14)] = true; n++; }
+    } finally { Marshal.FreeHGlobal(b); }
+    return n;
+  }
+  public static void FullSpeed() { SetPriorityClass(GetCurrentProcess(), 0x20); var t = new Throttle { Version = 1, Control = 1 }; SetProcessInformation(GetCurrentProcess(), 4, ref t, 12); }
+  // Per cent of the work done on fast cores, and pieces of work per second.
+  public static double[] Work(int threads, double sec) {
+    long fast = 0, all = 0; var sw = Stopwatch.StartNew(); var t = new Thread[threads];
+    for (int i = 0; i < threads; i++) { t[i] = new Thread(() => {
+      double x = 1; long f = 0, n = 0;
+      while (sw.Elapsed.TotalSeconds < sec) { for (int k = 0; k < 20000; k++) x = Math.Sqrt(x + k); n++; if (!slow[GetCurrentProcessorNumber() & 255]) f++; }
+      Interlocked.Add(ref fast, f); Interlocked.Add(ref all, n); sink = x;
+    }); t[i].Start(); }
+    foreach (var y in t) y.Join();
+    return new double[] { 100.0 * fast / Math.Max(1, all), all / sw.Elapsed.TotalSeconds };
+  }
+}
+'@
+        $n = [OCProbe]::SlowCores(); $a = [OCProbe]::Work(2, 2.5); [OCProbe]::FullSpeed(); Start-Sleep -Milliseconds 200; $b = [OCProbe]::Work(2, 2.5)
+        $r = [ordered]@{ slow = $n; asIs = @{ fast = [math]::Round($a[0]); work = [math]::Round($a[1]) }; full = @{ fast = [math]::Round($b[0]); work = [math]::Round($b[1]) } }
+    } catch { $r = @{ error = $_.Exception.Message } }
+    Set-Content -LiteralPath "$SpeedProbe.part" -Value (ConvertTo-Json $r -Compress) -Encoding ASCII
+    Move-Item -LiteralPath "$SpeedProbe.part" -Destination $SpeedProbe -Force
+    exit 0
+}
+if ($SpeedTest) {
+    $name = "OpenClaw Upgrade Tool (speed test $PID)"; $f = Join-Path ([IO.Path]::GetTempPath()) "openclaw-speedtest-$PID.json"; $sys = "$env:SystemRoot\System32"
+    try {
+        # Like OpenClaw's own gateway task: the user's, not elevated, Task Scheduler's usual priority.
+        $action = New-ScheduledTaskAction -Execute "$sys\conhost.exe" -Argument "--headless `"$sys\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`" -SpeedProbe `"$f`""
+        $who = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 3)
+        Register-ScheduledTask -TaskName $name -Action $action -Principal $who -Settings $set -Description 'Short speed test by the Unofficial Upgrade Tool for OpenClaw; removed when it is done.' -Force | Out-Null
+        Start-ScheduledTask -TaskName $name
+        $end = (Get-Date).AddSeconds(90); while (-not (Test-Path -LiteralPath $f) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 300 }
+        if (-not (Test-Path -LiteralPath $f)) { throw "the test didn't finish within 90 seconds" }
+        $r = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+        if ($r.PSObject.Properties['error']) { throw $r.error }
+        $r | Add-Member -NotePropertyName at -NotePropertyValue (Get-Date).ToString('s')
+        $r | Add-Member -NotePropertyName build -NotePropertyValue "$([Environment]::OSVersion.Version)"
+        $j = ConvertTo-Json $r -Compress; Set-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-speedtest.json" -Value $j -Encoding ASCII; $j
+    } catch { "ERROR: $($_.Exception.Message.Trim())" }
+    finally { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $f, "$f.part" -Force -ErrorAction SilentlyContinue }
+    exit 0
+}
 
 # Who holds OpenClaw's gateway state lock. Same idea as Get-GatewayLockHolder in upgrade-gui.ps1
 # (kept separate: this script must run on its own from Task Scheduler). The holder is often a
@@ -315,6 +401,7 @@ function Get-UpgradeEvents {
         foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
             if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] VERSION: OpenClaw (\S+) -> (\S+)') { & $add $Matches[1] 'openclaw' $Matches[2] $Matches[3] }
             elseif ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] NODE: Node (\S+) -> (\S+)') { & $add $Matches[1] 'node' $Matches[2] $Matches[3] }
+            elseif ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] SPEED: gateway (full|background) -> (full|background)') { & $add $Matches[1] 'speed' $Matches[2] $Matches[3] }
         }
     }
     foreach ($rl in @(Get-RunsLogPaths)) {
@@ -326,7 +413,7 @@ function Get-UpgradeEvents {
         }
     }
     $out = New-Object System.Collections.ArrayList
-    $prevTo = @{ openclaw = ''; node = '' }
+    $prevTo = @{ openclaw = ''; node = ''; speed = '' }
     foreach ($e in @($ev | Sort-Object At)) {
         if ($e.To -eq $prevTo[$e.Kind]) { continue }   # seen by both sources, or reinstalled
         if (-not $e.From) { $e.From = $prevTo[$e.Kind] }
@@ -345,13 +432,15 @@ function Get-UpgradeEvents {
 # as the upgrade tool lists it.
 function Get-EventNames($e) {
     $to = @(); $from = @(); $chg = @()
-    foreach ($k in 'openclaw', 'node') {
+    foreach ($k in 'openclaw', 'node', 'speed') {
         if (-not $e.Changes.ContainsKey($k)) { continue }
-        $c = $e.Changes[$k]; $p = $(if ($k -eq 'node') { 'Node ' } else { 'OpenClaw ' })
+        $c = $e.Changes[$k]
+        if ($k -eq 'speed') { $to += "$($c.To) speed"; $from += "$($c.From) speed"; $chg += "$($c.From) -> $($c.To) speed"; continue }
+        $p = $(if ($k -eq 'node') { 'Node ' } else { 'OpenClaw ' })
         $to += "$p$($c.To)"; if ($c.From) { $from += "$p$($c.From)" }
         $chg += "$(if ($k -eq 'node') { 'Node ' })$(if ($c.From) { "$($c.From) -> " })$($c.To)"
     }
-    [pscustomobject]@{ To = $to -join ' and '; From = $from -join ' and '; Change = $chg -join ', '; Both = ($to.Count -gt 1) }
+    [pscustomobject]@{ To = $to -join ' and '; From = $from -join ' and '; Change = $chg -join ', '; Both = ($to.Count -gt 1); Count = $to.Count }
 }
 function Get-ImpactData {
     $d = @{ Outages = New-Object System.Collections.ArrayList; Stalls = New-Object System.Collections.ArrayList
@@ -474,12 +563,12 @@ function Get-UpgradeImpact([int]$Only = -1) {
         $detail = ''
         if ($changed) { $detail = (($changed -join '; ').Substring(0, 1).ToUpper()) + (($changed -join '; ').Substring(1)) + '.' }
         elseif ($cmp.Verdict -ne 'not enough data yet') { $detail = 'No real change in start-up time, freezes, outages or errors.' }
-        if ($nm.Both) { $detail = "$detail Both changed within a day, so either could be the reason.".Trim() }
-        $summary = "$($nm.To)$(if ($nm.From) { " vs $($nm.From)" }) after {0:N1} days$(if ($cut) { ' (until the next change)' }): {1}. {2}" -f $after.Days, $cmp.Verdict, $detail
-        $oc = $e.Changes['openclaw']; $nd = $e.Changes['node']
+        if ($nm.Both) { $detail = "$detail $(if ($nm.Count -gt 2) { 'All of them changed within a day, so any of them' } else { 'Both changed within a day, so either' }) could be the reason.".Trim() }
+        $summary = "$($nm.To.Substring(0, 1).ToUpper() + $nm.To.Substring(1))$(if ($nm.From) { " vs $($nm.From)" }) after {0:N1} days$(if ($cut) { ' (until the next change)' }): {1}. {2}" -f $after.Days, $cmp.Verdict, $detail
+        $oc = $e.Changes['openclaw']; $nd = $e.Changes['node']; $sp = $e.Changes['speed']
         [pscustomobject]@{
-            Version = $(if ($oc) { $oc.To } else { "Node $($nd.To)" }); From = $(if ($oc) { $oc.From } elseif ($nd.From) { "Node $($nd.From)" } else { '' })
-            At = $e.At.ToString('yyyy-MM-ddTHH:mm:ss'); Name = $nm.To; Change = $nm.Change; Both = $nm.Both; Cut = $cut
+            Version = $(if ($oc) { $oc.To } elseif ($nd) { "Node $($nd.To)" } else { "$($sp.To) speed" }); From = $(if ($oc) { $oc.From } elseif ($nd) { $(if ($nd.From) { "Node $($nd.From)" } else { '' }) } else { "$($sp.From) speed" })
+            At = $e.At.ToString('yyyy-MM-ddTHH:mm:ss'); Name = $nm.To.Substring(0, 1).ToUpper() + $nm.To.Substring(1); Change = $nm.Change; Both = $nm.Both; Cut = $cut
             Verdict = $cmp.Verdict; Summary = $summary.Trim(); Detail = $detail; Rows = $cmp.Rows; Before = $before; After = $after
         }
     }
@@ -760,15 +849,15 @@ if ($ImpactOnly) {
 # within under two minutes despite the cooldown below, because two instances each read
 # lastRestartAttempt as null before either had written it back.
 # An elevated upgrade tool can hold the mutex too; if this run can't even open it, another run has it.
-try { $mutex = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog') } catch { if ($IssuesOnly) { 'ERROR: the watchdog is busy -- try again in a minute' }; exit 0 }
+try { $mutex = New-Object System.Threading.Mutex($false, 'Global\OpenClawGatewayWatchdog') } catch { if ($IssuesOnly -or $SetSpeed) { 'ERROR: the watchdog is busy -- try again in a minute' }; exit 0 }
 $got = $false
-try { $got = $mutex.WaitOne($(if ($IssuesOnly) { 60000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+try { $got = $mutex.WaitOne($(if ($IssuesOnly -or $SetSpeed) { 60000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $got = $true }
 # A run takes seconds, so one that has held the lock for 10+ minutes is hung, and would keep every
 # later run from doing anything. Task Scheduler's time limit doesn't free it: that ends only the
 # process the task started, not the PowerShell inside it. Only a scheduled run of this very script
 # is ended (no switches after the file name), never one the upgrade tool started.
 $endedStuck = @()
-if (-not $got -and -not $IssuesOnly) {
+if (-not $got -and -not $IssuesOnly -and -not $SetSpeed) {
     $mine = '(?i)-File\s+"?' + [regex]::Escape($PSCommandPath) + '"?\s*$'
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue)) {
         if ($p.ProcessId -eq $PID -or "$($p.CommandLine)" -notmatch $mine -or ((Get-Date) - $p.CreationDate).TotalMinutes -lt 10) { continue }
@@ -777,7 +866,7 @@ if (-not $got -and -not $IssuesOnly) {
     if ($endedStuck.Count) { try { $got = $mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $got = $true } }
 }
 if (-not $got) {
-    if ($IssuesOnly) { 'ERROR: the watchdog is busy -- try again in a minute' }
+    if ($IssuesOnly -or $SetSpeed) { 'ERROR: the watchdog is busy -- try again in a minute' }
     exit 0
 }
 try {
@@ -852,11 +941,27 @@ if ($IssuesOnly) {
     exit 0
 }
 
+# Adds up what the stall profiler caught, from one "main-thread stall profile" line. Entries are
+# [frame, samples, ms, caller]; native time is credited to its caller (that's how writeConsoleLine
+# showed up on 2026-12-17).
+function Add-HotFrames([hashtable]$Hot, [string]$Line) {
+    $i = $Line.IndexOf('self=[['); $j = $Line.IndexOf(' deepest=')
+    if ($i -lt 0) { return }
+    $seg = if ($j -gt $i) { $Line.Substring($i, $j - $i) } else { $Line.Substring($i) }
+    foreach ($m in [regex]::Matches($seg, '\[\\"([^"\\]+)\\",\d+,([\d.]+)(?:,\\"([^"\\]*)\\")?')) {
+        $fr = $m.Groups[1].Value
+        if ($fr -like '`[native`]*' -and $m.Groups[3].Value -and $m.Groups[3].Value -ne $fr) { $fr = '[native] in ' + $m.Groups[3].Value }
+        # Drop bundle hashes ("executable-path-Dk-IGodt.mjs"); a hash has a capital or a digit.
+        $fr = $fr -creplace '-(?=[A-Za-z0-9_-]{0,7}[A-Z0-9])[A-Za-z0-9_-]{8}\.mjs', '.mjs'
+        $Hot[$fr] = [double]$Hot[$fr] + [double]$m.Groups[2].Value / 1000
+    }
+}
+
 # Main-thread stalls in OpenClaw's own log over the last $Minutes minutes. Short stalls (1-3 s)
 # are routine -- over a thousand a day on this machine -- but before the 2026-12-16 11:14 outage
 # the gateway was frozen 413 s out of 10 minutes.
 function Get-StallStats([int]$Minutes) {
-    $r = [pscustomobject]@{ TotalSec = 0.0; LongestSec = 0.0; Count = 0; Last5Sec = 0.0 }
+    $r = [pscustomobject]@{ TotalSec = 0.0; LongestSec = 0.0; Count = 0; Last5Sec = 0.0; Hot = @{} }   # Hot: the last 5 minutes
     $f = Get-ChildItem "$env:USERPROFILE\.openclaw\tmp\openclaw" -Filter 'openclaw-*.log' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $f) { return $r }
@@ -864,6 +969,10 @@ function Get-StallStats([int]$Minutes) {
     $cutoff = $nowUtc.AddMinutes(-$Minutes)
     $cutoff5 = $nowUtc.AddMinutes(-5)
     foreach ($line in @(Get-Content $f.FullName -Tail 4000 -ErrorAction SilentlyContinue)) {
+        if ($line.Contains('main-thread stall profile:')) {
+            if ($line -match '"date":"([^"]+)"') { try { if ([datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal') -ge $cutoff5) { Add-HotFrames $r.Hot $line } } catch {} }
+            continue
+        }
         if ($line -notmatch 'main-thread stall: elapsedMs=(\d+)') { continue }
         $ms = [double]$Matches[1]
         if ($line -notmatch '"date":"([^"]+)"') { continue }
@@ -949,19 +1058,7 @@ function Get-LogDigest([string]$Path) {
             continue
         }
         if ($line.Contains('main-thread stall profile:')) {
-            $i = $line.IndexOf('self=[['); $j = $line.IndexOf(' deepest=')
-            if ($i -ge 0) {
-                $seg = if ($j -gt $i) { $line.Substring($i, $j - $i) } else { $line.Substring($i) }
-                # Entries are [frame, samples, ms, caller]; native time is credited to its caller
-                # (that's how writeConsoleLine showed up on 2026-12-17).
-                foreach ($m in [regex]::Matches($seg, '\[\\"([^"\\]+)\\",\d+,([\d.]+)(?:,\\"([^"\\]*)\\")?')) {
-                    $fr = $m.Groups[1].Value
-                    if ($fr -like '`[native`]*' -and $m.Groups[3].Value -and $m.Groups[3].Value -ne $fr) { $fr = '[native] in ' + $m.Groups[3].Value }
-                    # Drop bundle hashes ("executable-path-Dk-IGodt.mjs"); a hash has a capital or a digit.
-                    $fr = $fr -creplace '-(?=[A-Za-z0-9_-]{0,7}[A-Z0-9])[A-Za-z0-9_-]{8}\.mjs', '.mjs'
-                    $hot[$fr] = [double]$hot[$fr] + [double]$m.Groups[2].Value / 1000
-                }
-            }
+            Add-HotFrames $hot $line
             continue
         }
         if ($line.Contains('"1":"loading configuration')) { $plugins = @{}; continue }
@@ -1064,6 +1161,302 @@ function Update-LogDigest {
     Get-ChildItem $dailyDir -Filter 'openclaw-*.json' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-180) } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+# --- What froze it, and the gateway's speed --------------------------------------------------------
+# On 2026-12-22 the gateway was frozen for up to 35 minutes an hour all evening. OpenClaw's log had it
+# wanting the CPU all the time and getting 0.3% of one core. Two things are behind that, measured here:
+# - Many processors (Intel's since 2021) have fast and slow cores. Windows ran everything that Task
+#   Scheduler, a service or WMI had started on the 4 slow ones only, with every Windows service, at any
+#   priority. With another task keeping those busy, stand-ins for the gateway were frozen 25-33 of 35
+#   seconds while the 16 fast cores were mostly idle. Told never to slow down (the setting behind
+#   "Efficiency mode", turned firmly off), they used the fast cores and never froze.
+# - Task Scheduler runs a task at priority 7 unless told otherwise: below-normal CPU, low disk and low
+#   memory priority, so everything else goes first. OpenClaw 2026.12.16 and later ask for 4 (normal),
+#   but a task made by an older version can stay at 7.
+# Every process in one call (about 5 ms; the performance counters take 10 s on a PC with 700 processes),
+# readable without admin rights for system processes too.
+$nativeSrc = @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices;
+namespace OCWatch {
+  public class P { public long Id; public string Name; public double Cpu; public long Started; public uint HardFaults; public int BasePriority; public long Parent; public int Session; }
+  public static class Native {
+    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int c, IntPtr b, int l, out int r);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, ref uint v, int l, IntPtr r);
+    [DllImport("ntdll.dll")] static extern int NtSetInformationProcess(IntPtr h, int c, ref uint v, int l);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool b, int p);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint GetPriorityClass(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr h, uint c);
+    [DllImport("kernel32.dll")] static extern bool GetProcessInformation(IntPtr h, int c, ref uint v, int l);
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int c, ref uint v, int l);
+    [StructLayout(LayoutKind.Sequential)] struct Throttle { public uint Version, Control, State; }
+    [DllImport("kernel32.dll")] static extern bool GetProcessInformation(IntPtr h, int c, ref Throttle v, int l);
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int c, ref Throttle v, int l);
+    [DllImport("kernel32.dll")] static extern bool GetSystemCpuSetInformation(IntPtr b, int l, out int r, IntPtr p, int f);
+    [StructLayout(LayoutKind.Sequential)] class MemStatus { public uint Len = 64; public uint Load; public ulong Total, Avail, TotalPage, AvailPage, TotalVirt, AvailVirt, Ext; }
+    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MemStatus m);
+    public static double[] MemoryGB() { var m = new MemStatus(); GlobalMemoryStatusEx(m); return new double[] { m.Avail / 1073741824.0, m.Total / 1073741824.0 }; }
+    // Process 0 is "Idle": its CPU time is what all cores together didn't use.
+    public static List<P> Processes() {
+      var list = new List<P>(); if (IntPtr.Size != 8) return list;
+      int len = 1 << 20, need;
+      for (int i = 0; i < 8; i++) {
+        IntPtr b = Marshal.AllocHGlobal(len);
+        try {
+          int st = NtQuerySystemInformation(5, b, len, out need);
+          if (st == unchecked((int)0xC0000004)) { len = Math.Max(len * 2, need + 65536); continue; }
+          if (st != 0) return list;
+          long p = b.ToInt64();
+          while (true) {
+            IntPtr e = new IntPtr(p); var x = new P();
+            x.HardFaults = (uint)Marshal.ReadInt32(e, 16); x.Started = Marshal.ReadInt64(e, 32);
+            x.Cpu = (Marshal.ReadInt64(e, 40) + Marshal.ReadInt64(e, 48)) / 1e7;
+            int n = (ushort)Marshal.ReadInt16(e, 56); IntPtr s = Marshal.ReadIntPtr(e, 64);
+            x.Name = s == IntPtr.Zero ? "Idle" : Marshal.PtrToStringUni(s, n / 2);
+            x.BasePriority = Marshal.ReadInt32(e, 72); x.Id = Marshal.ReadInt64(e, 80); x.Parent = Marshal.ReadInt64(e, 88); x.Session = Marshal.ReadInt32(e, 100);
+            list.Add(x);
+            int next = Marshal.ReadInt32(e, 0); if (next == 0) return list; p += next;
+          }
+        } finally { Marshal.FreeHGlobal(b); }
+      }
+      return list;
+    }
+    // CPU priority class, disk (I/O) priority, memory priority and "power throttling" (0 = up to Windows,
+    // 1 = never slow it down, 2 = efficiency mode); null if the process can't be read.
+    public static uint[] GetSpeed(int id) {
+      IntPtr h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return null;
+      try {
+        uint io = 99, mem = 99; NtQueryInformationProcess(h, 33, ref io, 4, IntPtr.Zero); GetProcessInformation(h, 0, ref mem, 4);
+        var t = new Throttle { Version = 1 }; GetProcessInformation(h, 4, ref t, 12);
+        return new uint[] { GetPriorityClass(h), io, mem, (t.Control & 1) == 0 ? 0u : (t.State & 1) == 0 ? 1u : 2u };
+      } finally { CloseHandle(h); }
+    }
+    public static bool SetSpeed(int id, uint cls, uint io, uint mem, uint throttle) {
+      IntPtr h = OpenProcess(0x1200, false, id); if (h == IntPtr.Zero) return false;
+      try {
+        bool a = SetPriorityClass(h, cls); int b = NtSetInformationProcess(h, 33, ref io, 4); bool c = SetProcessInformation(h, 0, ref mem, 4);
+        // Windows 10 before 1709 doesn't know this one, and doesn't have the problem either.
+        var t = new Throttle { Version = 1, Control = throttle == 0 ? 0u : 1u, State = throttle == 2 ? 1u : 0u }; SetProcessInformation(h, 4, ref t, 12);
+        return a && b == 0 && c;
+      } finally { CloseHandle(h); }
+    }
+    // Idle and total seconds since Windows started of the slow cores and of the fast ones, and how many
+    // of each; null if they are all alike (or there are too many to see in one go).
+    public static double[] CoreTimes() {
+      try {
+        int n = Environment.ProcessorCount, len; GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0);
+        if (len <= 0) return null;
+        var cls = new int[n]; int seen = 0, max = 0, min = 255; IntPtr b = Marshal.AllocHGlobal(len);
+        try {
+          if (!GetSystemCpuSetInformation(b, len, out len, IntPtr.Zero, 0)) return null;
+          for (int o = 0; o < len; o += Marshal.ReadInt32(b, o)) {
+            int cpu = Marshal.ReadByte(b, o + 14), c = Marshal.ReadByte(b, o + 18); if (Marshal.ReadInt16(b, o + 12) != 0 || cpu >= n) return null;
+            cls[cpu] = c; seen++; max = Math.Max(max, c); min = Math.Min(min, c);
+          }
+        } finally { Marshal.FreeHGlobal(b); }
+        if (seen != n || max == min) return null;
+        var r = new double[6]; b = Marshal.AllocHGlobal(48 * n);
+        try {
+          if (NtQuerySystemInformation(8, b, 48 * n, out len) != 0) return null;
+          for (int i = 0; i < n; i++) { int k = cls[i] < max ? 0 : 3; r[k] += Marshal.ReadInt64(b, 48 * i) / 1e7; r[k + 1] += (Marshal.ReadInt64(b, 48 * i + 8) + Marshal.ReadInt64(b, 48 * i + 16)) / 1e7; r[k + 2]++; }
+        } finally { Marshal.FreeHGlobal(b); }
+        return r;
+      } catch (EntryPointNotFoundException) { return null; }
+    }
+  }
+}
+'@
+function Initialize-Native { if (-not ('OCWatch.Native' -as [type])) { Add-Type -TypeDefinition $nativeSrc } }
+
+# The gateway's process, from its lock file. 0 if there's none.
+function Get-GatewayPid {
+    try {
+        $fs = [System.IO.File]::Open($lockPath, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        $l = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
+        if ("$($l.role)" -eq 'gateway' -and (Get-Process -Id ([int]$l.pid) -ErrorAction Stop).ProcessName -eq 'node') { return [int]$l.pid }
+    } catch {}
+    0
+}
+
+# The same, but also while it's still starting: it only writes the lock file late in its start-up (after
+# 11 of 28 minutes, once). Then it's known by its command line, with this port in it.
+function Find-GatewayPid {
+    $id = Get-GatewayPid
+    if ($id) { return $id }
+    $p = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -match "index\.js`"?\s+gateway\b.*--port[= ]$Port\b" } | Sort-Object CreationDate -Descending)
+    $(if ($p.Count) { [int]$p[0].ProcessId } else { 0 })
+}
+
+# CPU used by every program between two runs, from what each process had used by then. A program that
+# started and ended in between is only visible as time nobody left running accounts for (Ended).
+$cpuFile = "$logDir\cpu-snapshot.csv"
+function Save-CpuSnapshot($Procs, [datetime]$At, $CoreTimes) {
+    $l = New-Object System.Collections.Generic.List[string]
+    $l.Add((@($At.ToUniversalTime().Ticks.ToString()) + @($CoreTimes | Where-Object { $null -ne $_ } | ForEach-Object { ([double]$_).ToString('F1', [Globalization.CultureInfo]::InvariantCulture) })) -join ',')
+    foreach ($p in $Procs) { if ($p.Id -eq 0 -or $p.Cpu -ge 0.5) { $l.Add([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0},{1},{2:F1},{3},{4}', $p.Id, $p.Started, $p.Cpu, $p.HardFaults, $p.Name)) } }
+    [IO.File]::WriteAllLines($cpuFile, $l)
+}
+function Read-CpuSnapshot {
+    if (-not (Test-Path -LiteralPath $cpuFile)) { return $null }
+    $l = [IO.File]::ReadAllLines($cpuFile); $by = @{}
+    foreach ($x in $l | Select-Object -Skip 1) { $c = $x.Split([char[]]',', 5); $by["$($c[0])|$($c[1])"] = [pscustomobject]@{ Cpu = [double]::Parse($c[2], [Globalization.CultureInfo]::InvariantCulture); HardFaults = [long]$c[3] } }
+    $h = $l[0].Split(',')
+    [pscustomobject]@{ At = (New-Object datetime ([long]$h[0]), 'Utc'); By = $by; CoreTimes = $(if ($h.Count -eq 7) { @($h[1..6] | ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) }) }) }
+}
+# How busy the slow and the fast cores were in between. Null on a processor whose cores are all alike.
+function Compare-CoreTimes($Old, $New) {
+    if (-not $Old -or -not $New -or $New[1] -le $Old[1] -or $New[4] -le $Old[4]) { return $null }
+    $b = foreach ($k in 0, 3) { [math]::Min(100.0, [math]::Max(0.0, 100 * (1 - ($New[$k] - $Old[$k]) / ($New[$k + 1] - $Old[$k + 1])))) }
+    [pscustomobject]@{ SlowBusy = $b[0]; FastBusy = $b[1]; Slow = [int]$New[2]; Fast = [int]$New[5] }
+}
+function Compare-CpuSnapshot($Old, $Procs, [datetime]$At, [int]$GatewayPid, [int]$Cores, $CoreTimes) {
+    if (-not $Old) { return $null }
+    $sec = ($At.ToUniversalTime() - $Old.At).TotalSeconds
+    if ($sec -lt 30 -or $sec -gt 1200) { return $null }   # the PC slept, or the watchdog was off
+    $all = $sec * $Cores; $idle = 0.0; $known = 0.0; $names = @{}; $fresh = @{}; $svc = @{}; $g = $null
+    foreach ($p in $Procs) {
+        $o = $Old.By["$($p.Id)|$($p.Started)"]
+        $d = [math]::Max(0.0, $p.Cpu - $(if ($o) { $o.Cpu } else { 0.0 }))
+        if ($p.Id -eq 0) { $idle = $d; continue }
+        $known += $d
+        if ($p.Id -eq $GatewayPid) { $g = [pscustomobject]@{ Cpu = $d; HardFaults = $(if ($o) { [long]$p.HardFaults - $o.HardFaults } else { 0 }); BasePriority = $p.BasePriority; Started = [datetime]::FromFileTimeUtc($p.Started).ToLocalTime() }; continue }
+        $n = $p.Name -replace '\.exe$', ''
+        $names[$n] = [double]$names[$n] + $d
+        if ($p.Session -eq 0) { $svc[$n] = [double]$svc[$n] + $d }
+        if (-not $o -and [datetime]::FromFileTimeUtc($p.Started) -gt $Old.At) { $fresh[$n] = [double]$fresh[$n] + $d }
+    }
+    $busy = [math]::Min(100.0, [math]::Max(0.0, 100 * (1 - $idle / $all)))
+    [pscustomobject]@{
+        Sec = $sec; Busy = $busy; Ended = [math]::Max(0.0, $busy - 100 * $known / $all); Gateway = $g
+        Kinds = Compare-CoreTimes $Old.CoreTimes $CoreTimes
+        # What runs in the background with it (Windows' own session): it shares the slow cores with these.
+        Services = @($svc.GetEnumerator() | Where-Object { $_.Value -ge 0.05 * $sec } | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { $_.Key })
+        Programs = @($names.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { [pscustomobject]@{ n = $_.Key; p = [math]::Round(100 * $_.Value / $all) } } | Where-Object { $_.p -ge 1 })
+        # New ones that are still running: with a compiler, one of many like it.
+        Fresh = @($fresh.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1 | ForEach-Object { $_.Key })
+    }
+}
+function Format-Program([string]$n) {
+    $k = @{ MsMpEng = 'Microsoft Defender'; vmmem = 'a virtual machine'; vmmemWSL = 'WSL'; vmwp = 'a virtual machine'; SearchIndexer = 'Windows Search'; TiWorker = 'Windows Update'; TrustedInstaller = 'Windows Update'; 'OneDrive.Sync.Service' = 'OneDrive'; dwm = 'the Windows desktop' }[$n]
+    $(if ($k) { "$n ($k)" } else { $n })
+}
+# "serializeFileLogRecord@openclaw:dist/redact.mjs:7" -> "serializeFileLogRecord in redact.mjs"
+function Format-HotFrame([string]$f) {
+    if ($f -match 'garbage collector') { return 'cleaning up its memory (garbage collection)' }
+    $x = $f -replace '^\[native\] in ', '' -replace ':\d+$', ''
+    $(if ($x -match '^(.*?)@(?:.*[/:])?([^/:]+)$') { "$($Matches[1]) in $($Matches[2])" } else { $x.TrimEnd('@') })
+}
+# Why it was frozen: $Frozen seconds since the last run, $Load from Compare-CpuSnapshot, free and total
+# memory in GB. What tells the reasons apart is the CPU time the gateway got. Frozen for minutes with
+# hardly any means it was waiting for its turn, not working.
+function Get-FreezeCause([double]$Frozen, $Load, [double]$FreeGB, [double]$TotalGB, $Hot, [datetime]$Now) {
+    $g = $Load.Gateway; $k = $Load.Kinds
+    if (-not $g) { return $null }
+    $age = ($Now - $g.Started).TotalMinutes
+    $low = $g.BasePriority -lt 8
+    # On the slow cores only, and those were a lot busier than the fast ones.
+    $slow = $k -and -not $g.FullSpeed -and $k.SlowBusy -ge 40 -and $k.SlowBusy -ge 1.5 * $k.FastBusy
+    $got = "{0:N0} s of CPU in {1:N0} min" -f $g.Cpu, [math]::Max(1, $Load.Sec / 60)
+    $first = $(if ($low) { ' Windows runs the gateway at below-normal priority, so everything else goes first.' } else { '' })
+    $cores = $(if ($slow) { "this processor's {0} slow cores, which were {1:N0}% busy (the {2} fast ones: {3:N0}%)" -f $k.Slow, $k.SlowBusy, $k.Fast, $k.FastBusy } else { '' })
+    $who = @()
+    $list = @($Load.Programs | Select-Object -First 3 | ForEach-Object { "$(Format-Program $_.n) $($_.p)%" })
+    if ($Load.Ended -gt $Load.Busy / 2) { $who = @($(if ($Load.Fresh) { "programs like $($Load.Fresh[0])" } else { 'short-lived programs' })); $list = @("short-lived programs$(if ($Load.Fresh) { " such as $(Format-Program $Load.Fresh[0])" }) {0:N0}%" -f $Load.Ended) + @($list | Select-Object -First 2) }
+    $code = 'waiting'; $what = "The gateway was waiting, not working (it used $got), and the PC wasn't busy on average: a short burst from another program, or a slow disk.$first"
+    if ($age -lt 45) { $code = 'startup'; $what = "The gateway had only started {0:N0} min before, and loading its plugins freezes it for a while.{1}" -f $age, $(if ($slow) { " Windows treats it as a background program, and those run on $cores." }) }
+    elseif ($g.Cpu -ge 0.6 * [math]::Min($Frozen, $Load.Sec)) {
+        $top = @($Hot.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1)
+        $who = @($(if ($top) { Format-HotFrame $top[0].Key }))
+        $code = 'own'; $what = "OpenClaw itself was busy: it used $got.$(if ($top) { " Most of it in: $(Format-HotFrame $top[0].Key)." })"
+    }
+    elseif ($slow) { $code = 'slowcores'; $who = @($Load.Services | ForEach-Object { Format-Program $_ }); $what = "The gateway hardly got a turn ($got). Windows treats it as a background program, and those run on $cores.$(if ($who) { " Busiest in the background: $($who -join ', ')." })" }
+    elseif ($Load.Busy -ge 50) { $code = 'cpu'; $who = @($who) + @($Load.Programs | Select-Object -First (3 - $who.Count) | ForEach-Object { Format-Program $_.n }); $what = ("The PC was busy ({0:N0}% of its CPU in use): {1}. The gateway got $got.{2}" -f $Load.Busy, ($list -join ', '), $first) }
+    elseif ($g.HardFaults -ge 500 -or $FreeGB -lt [math]::Max(1.0, 0.05 * $TotalGB)) {
+        $code = 'memory'
+        $what = "Windows had moved the gateway's memory out to disk and it had to be read back ({0:N0} times); {1:N0} of {2:N0} GB was free.{3}" -f $g.HardFaults, $FreeGB, $TotalGB, $(if ($low) { ' At below-normal priority its memory is the first to go.' } else { '' })
+    }
+    [pscustomobject]@{ Code = $code; Text = $what; Low = ($low -or $slow); Who = @($(if ($code -in 'cpu', 'own', 'slowcores') { $who }) | Where-Object { $_ }) }
+}
+# One line per 5 minutes with a freeze worth explaining, for the tool's What Froze It window.
+$freezeFile = "$logDir\freeze-history.jsonl"
+function Add-FreezeRecord($Cause, [double]$Frozen, $Load, [double]$FreeGB, [datetime]$At) {
+    $r = [ordered]@{ t = $At.ToString('yyyy-MM-dd HH:mm'); frozen = [math]::Round($Frozen); code = $Cause.Code; text = $Cause.Text; low = $Cause.Low; who = @($Cause.Who)
+                     busy = [math]::Round($Load.Busy); ended = [math]::Round($Load.Ended); fresh = "$($Load.Fresh)"; gwCpu = [math]::Round($Load.Gateway.Cpu); hardFaults = $Load.Gateway.HardFaults
+                     freeGB = [math]::Round($FreeGB, 1); fullSpeed = [bool]$Load.Gateway.FullSpeed; slowBusy = $(if ($Load.Kinds) { [math]::Round($Load.Kinds.SlowBusy) }); fastBusy = $(if ($Load.Kinds) { [math]::Round($Load.Kinds.FastBusy) }); programs = @($Load.Programs) }
+    Add-Content -LiteralPath $freezeFile -Value (ConvertTo-Json -InputObject $r -Depth 4 -Compress) -Encoding UTF8
+    if ((Get-Item -LiteralPath $freezeFile).Length -gt 3MB) { $all = [IO.File]::ReadAllLines($freezeFile); [IO.File]::WriteAllLines($freezeFile, @($all | Select-Object -Last 5000)) }
+}
+
+# The upgrade tool's watchdog settings; -SetSpeed writes its own part and leaves the rest alone.
+$prefsFile = "$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json"
+function Get-WatchdogPref([string]$Name) { try { (Get-Content -LiteralPath $prefsFile -Raw -ErrorAction Stop | ConvertFrom-Json).$Name } catch { $null } }
+function Set-WatchdogPref([string]$Name, $Value) {
+    $c = $null; try { $c = Get-Content -LiteralPath $prefsFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+    if (-not $c) { $c = [pscustomobject]@{} }
+    $c | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    Set-Content -LiteralPath $prefsFile -Value ($c | ConvertTo-Json) -Encoding ASCII
+}
+# The gateway and the programs it has started: Windows doesn't pass full speed on to those. Returns how
+# many were changed; -1 if the gateway itself couldn't be.
+function Set-ProcessSpeed([string]$Speed, [int]$GatewayPid) {
+    Initialize-Native
+    $v = $(if ($Speed -eq 'Full') { @(0x20, 2, 5, 1) } else { @(0x4000, 1, 2, 0) })   # class, disk, memory, throttling
+    $procs = [OCWatch.Native]::Processes(); $ids = New-Object System.Collections.Generic.List[int]; $ids.Add($GatewayPid)
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        $me = @($procs | Where-Object { $_.Id -eq $ids[$i] })[0]
+        foreach ($p in $procs) { if ($me -and $p.Parent -eq $me.Id -and $p.Started -ge $me.Started -and -not $ids.Contains([int]$p.Id)) { $ids.Add([int]$p.Id) } }
+    }
+    $n = 0
+    foreach ($id in $ids) {
+        $cur = [OCWatch.Native]::GetSpeed($id)
+        # Children: only those with the priority the gateway gave them, not one they chose.
+        if (-not $cur -or "$cur" -eq "$v" -or ($id -ne $GatewayPid -and ($cur[0] -notin 0x20, 0x4000 -or $cur[3] -eq 2))) { continue }
+        if ([OCWatch.Native]::SetSpeed($id, $v[0], $v[1], $v[2], $v[3])) { $n++ } elseif ($id -eq $GatewayPid) { return -1 }
+    }
+    $n
+}
+# Changes the gateway's task (for the next start) and the gateway that's running now, with the programs
+# it started before this. Nothing is restarted. Full = normal CPU, disk and memory priority on any core;
+# Background = the way Windows does it: all three lower, and it picks the cores.
+function Set-GatewaySpeed([string]$Speed, [int]$GatewayPid) {
+    $did = @(); $bad = @(); $full = $Speed -eq 'Full'; $level = $(if ($full) { 4 } else { 7 })
+    try {
+        $t = Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop
+        if ([int]$t.Settings.Priority -ne $level) {
+            $t.Settings.Priority = $level
+            Set-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null
+            $did += "the '$GatewayTaskName' task now starts it at $(if ($full) { 'normal' } else { 'below-normal' }) priority"
+        }
+    } catch { $bad += "the '$GatewayTaskName' task couldn't be changed: $($_.Exception.Message.Trim())" }
+    if ($GatewayPid) {
+        $n = Set-ProcessSpeed $Speed $GatewayPid
+        if ($n -lt 0) { $bad += "the running gateway (PID $GatewayPid) couldn't be changed" }
+        elseif ($n) { $did += "the running gateway$(if ($n -gt 1) { " and $($n - 1) program$(if ($n -gt 2) { 's' }) it had started" }) switched to $(if ($full) { 'full speed' } else { "Windows' background treatment" })" }
+    }
+    [pscustomobject]@{ Did = $did; Failed = $bad }
+}
+# Full speed, if it was asked for: checked at every run, because each start of the gateway begins without
+# it, and OpenClaw can put its task back to what it was. After a restart, $WaitSec allows the new gateway
+# a moment to show up, so even its start-up (its heaviest work) is done at full speed.
+function Update-GatewaySpeed([int]$WaitSec = 0, [int]$NotPid = 0) {
+    if (-not (Get-WatchdogPref 'fullSpeed')) { return }
+    try {
+        $end = (Get-Date).AddSeconds($WaitSec); $id = Find-GatewayPid
+        while ((-not $id -or $id -eq $NotPid) -and (Get-Date) -lt $end) { Start-Sleep -Seconds 1; $id = Find-GatewayPid }
+        if (-not $id -or $id -eq $NotPid) { return }
+        Initialize-Native
+        $key = "$id|$((Get-Process -Id $id -ErrorAction Stop).StartTime.Ticks)"; $cur = [OCWatch.Native]::GetSpeed($id)
+        if ($state.PSObject.Properties['speedKey'] -and $state.speedKey -eq $key -and $cur -and $cur[0] -eq 0x20 -and $cur[3] -eq 1) { [void](Set-ProcessSpeed 'Full' $id); return }
+        $r = Set-GatewaySpeed 'Full' $id
+        if ($r.Did) { Write-Log "SPEED kept at full: $($r.Did -join '; ')." }
+        # Refused (a task that needs admin rights): said once, not at every start.
+        $err = "$($r.Failed -join '; ')"
+        if ($err -and (-not $state.PSObject.Properties['speedError'] -or $state.speedError -ne $err)) { Write-Log "SPEED: $err" }
+        Set-StateValue 'speedError' $err
+        Set-StateValue 'speedKey' $key
+    } catch { Write-Log "gateway speed check failed: $($_.Exception.Message)" }
+}
+
 # --- Disk space ----------------------------------------------------------------------------------
 # On 2026-12-21 C: had been filling up for weeks and was down to 4 GB. Nothing had said so: the tool's
 # Diagnose window checks, but only when it's opened.
@@ -1156,6 +1549,21 @@ function Set-StateValue($name, $value) {
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
+if ($SetSpeed) {
+    try {
+        $was = [bool](Get-WatchdogPref 'fullSpeed')
+        $r = Set-GatewaySpeed $SetSpeed (Find-GatewayPid)
+        # Kept even if the task was refused (it can belong to Administrators): the watchdog switches each
+        # new gateway, and that needs no admin rights.
+        Set-WatchdogPref 'fullSpeed' ($SetSpeed -eq 'Full')
+        # Upgrade Results compares before and after this line.
+        if ($was -ne ($SetSpeed -eq 'Full')) { Write-Log "SPEED: gateway $(if ($was) { 'full' } else { 'background' }) -> $($SetSpeed.ToLower())" }
+        foreach ($f in $r.Failed) { Write-Log "SPEED: $f" }
+        ConvertTo-Json -InputObject ([pscustomobject]@{ ok = (-not $r.Failed); did = @($r.Did); failed = @($r.Failed) }) -Compress
+    } catch { "ERROR: $($_.Exception.Message)" }
+    exit 0
+}
+
 $state = $null
 if (Test-Path $stateFile) {
     try { $state = Get-Content $stateFile -Raw | ConvertFrom-Json } catch { $state = $null }
@@ -1168,6 +1576,9 @@ if (-not $state) {
         lastAlertSent    = $null
     }
 }
+
+# Before anything else, and also while the gateway is still starting and doesn't answer yet.
+Update-GatewaySpeed
 
 $up = $false
 try {
@@ -1237,6 +1648,20 @@ if ($up) {
         }
     } catch {}
 
+    # CPU used by the gateway and everything else since the last run, to explain a freeze with.
+    $load = $null; $gwPid = Get-GatewayPid
+    try {
+        Initialize-Native
+        $procs = [OCWatch.Native]::Processes(); $at = Get-Date
+        if ($procs.Count) {
+            $ct = [OCWatch.Native]::CoreTimes()
+            $load = Compare-CpuSnapshot (Read-CpuSnapshot) $procs $at $gwPid ([Environment]::ProcessorCount) $ct
+            Save-CpuSnapshot $procs $at $ct
+            # One that was switched just now ran without it until now.
+            if ($load -and $load.Gateway) { $sp = [OCWatch.Native]::GetSpeed($gwPid); $load.Gateway | Add-Member -NotePropertyName FullSpeed -NotePropertyValue ($sp -and $sp[3] -eq 1 -and "$($state.speedBefore)" -eq "$gwPid") -Force; Set-StateValue 'speedBefore' $(if ($sp -and $sp[3] -eq 1) { "$gwPid" } else { '' }) }
+        }
+    } catch { Write-Log "CPU check failed: $($_.Exception.Message)" }
+
     # Early warning: the gateway answers, but its main thread is frozen a large share of the time.
     # One notice per episode; an episode ends after 30 minutes without heavy stalling.
     $heavy = $false; $st = $null
@@ -1244,6 +1669,16 @@ if ($up) {
         $st = Get-StallStats 10
         Add-StallHistory $st.Last5Sec
         Set-StateValue 'stallSec10' ([math]::Round($st.TotalSec))
+        # Why, while the evidence is fresh. The warning below may come a run later, so it's remembered.
+        if ($FreezeSec -gt 0 -and $st.Last5Sec -ge $FreezeSec -and $load) {
+            $mem = [OCWatch.Native]::MemoryGB()
+            $why = Get-FreezeCause $st.Last5Sec $load $mem[0] $mem[1] $st.Hot $now
+            if ($why) {
+                Add-FreezeRecord $why $st.Last5Sec $load $mem[0] $now
+                Set-StateValue 'freezeCause' ($why.Text + $(if ($why.Code -eq 'slowcores') { ' Full speed for the gateway fixes this: turn it on in the upgrade tool, Uptime history > What Froze It.' }))
+                Set-StateValue 'freezeCauseAt' $now.ToString('o')
+            }
+        }
         $heavy = ($StallWarnSec -gt 0 -and ($st.TotalSec -ge $StallWarnSec -or $st.LongestSec -ge 60))
         # Consecutive heavy runs (5 min apart) -- what the pre-emptive restart goes by.
         $prevRuns = if ($state.PSObject.Properties['heavyRuns']) { [int]$state.heavyRuns } else { 0 }
@@ -1254,6 +1689,9 @@ if ($up) {
             if (-not $since) {
                 Set-StateValue 'struggleSince' $now.ToString('o')
                 $msg = "Gateway main thread frozen {0:N0} s of the last 10 min (longest {1:N0} s, {2} stalls). It still answers, but replies will be slow, and stretches like this have come before outages." -f $st.TotalSec, $st.LongestSec, $st.Count
+                if ($state.PSObject.Properties['freezeCauseAt'] -and $state.freezeCauseAt -and ($now - [datetime]$state.freezeCauseAt).TotalMinutes -lt 12) {
+                    $msg = "Frozen {0:N0} s of the last 10 min (longest {1:N0} s). {2}" -f $st.TotalSec, $st.LongestSec, $state.freezeCause
+                }
                 # A gateway's first ~45 minutes stall heavily anyway (plugin loading; 2026-12-17 07:10-08:10),
                 # so an episode then is logged but not announced.
                 $ageMin = $null
@@ -1311,7 +1749,7 @@ if ($up) {
                     try {
                         if ((Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop).State -eq 'Running') { Stop-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop }
                     } catch { Write-Log "stop gateway task failed: $($_.Exception.Message)" }
-                    try { Start-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop } catch { Write-Log "restart invocation failed: $($_.Exception.Message)" }
+                    try { Start-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop; Update-GatewaySpeed 20 $h.Pid } catch { Write-Log "restart invocation failed: $($_.Exception.Message)" }
                     Send-Toast 'OpenClaw gateway restarted early' $msg
                     Send-Alert 'autofix' 'OpenClaw gateway restarted early (struggling)' "$msg It'll be offline while it starts."
                     Set-StateValue 'lastPreemptAt' $now.ToString('o')
@@ -1572,6 +2010,7 @@ if ($up) {
         Send-Toast 'OpenClaw gateway' 'Attempting automatic restart...'
         try {
             Start-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop
+            Update-GatewaySpeed 20
         } catch {
             Write-Log "restart invocation failed: $_"
         }
@@ -1579,6 +2018,9 @@ if ($up) {
     }
 
     $state.lastKnownUp = $false
+    # Down only just now, or the PC has just started: a gateway that shows up in the next moments gets full
+    # speed for its whole start-up, not from the next run on.
+    if ($downMin -lt $alertAfterMin) { Update-GatewaySpeed 45 }
 }
 
 $state | ConvertTo-Json | Set-Content -Path $stateFile

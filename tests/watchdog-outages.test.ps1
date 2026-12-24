@@ -9,9 +9,10 @@ Invoke-Tests {
     & $down 6; $r = Invoke-Watchdog $port
     Check 'task missing: says so' ($r.Log -match 'CAUSE \(no-task\)'); Check 'task missing: alert has the cause' ($r.Posts -match 'is DOWN' -and $r.Posts -match 'scheduled task is missing')
     Disable-ScheduledTask -TaskName $task | Out-Null; & $down 9; $r = Invoke-Watchdog $port $task
-    Check 'task turned off: turned back on' ($r.Log -match 'CAUSE \(task-disabled\)' -and $r.Log -match 'AUTOFIX: turned' -and (Get-ScheduledTask -TaskName $task).State -ne 'Disabled')
+    Check 'task turned off: turned back on' ($r.Log -match 'CAUSE \(task-disabled\)' -and $r.Log -match 'AUTOFIX: turned' -and (Get-ScheduledTask -TaskName $task).Settings.Enabled)
     Disable-ScheduledTask -TaskName $task | Out-Null; Update-WatchdogState @{ downSince = (Get-Date).AddMinutes(-14).ToString('o') }; $r = Invoke-Watchdog $port $task
-    Check 'but only once per outage' ((Get-ScheduledTask -TaskName $task).State -eq 'Disabled'); Enable-ScheduledTask -TaskName $task | Out-Null
+    # Not its State: that can still say Running, from the start just before.
+    Check 'but only once per outage' (-not (Get-ScheduledTask -TaskName $task).Settings.Enabled); Enable-ScheduledTask -TaskName $task | Out-Null
     Set-Content $lock '{"pid":999999,"role":"gateway","startupPhase":"starting"}'; & $down 6; $r = Invoke-Watchdog $port $task
     Check 'stale lock: noted first' ($r.Log -match 'CAUSE \(stale-lock\)' -and (Test-Path $lock))
     Update-WatchdogState @{ downSince = (Get-Date).AddMinutes(-9).ToString('o') }; $r = Invoke-Watchdog $port $task

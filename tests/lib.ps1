@@ -43,6 +43,11 @@ function Import-Function([string]$Script, [string[]]$Names) {
         . ([scriptblock]::Create(($f[0].Extent.Text -replace "^function\s+$n", "function script:$n")))
     }
 }
+# The watchdog's window on Windows (its embedded C#): process list, priorities, memory.
+function Import-Native {
+    $s = [IO.File]::ReadAllText((Join-Path $Repo 'gateway-watchdog.ps1')); $i = $s.IndexOf("`$nativeSrc = @'"); $j = $s.IndexOf("`n'@", $i)
+    . ([scriptblock]::Create($s.Substring($i, $j - $i + 3))); Add-Type -TypeDefinition $nativeSrc
+}
 # The text of variables that hold a script, evaluated in order (one can be built from another).
 function Get-ScriptText([string[]]$Names) {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Repo 'upgrade-gui.ps1'), [ref]$null, [ref]$null)
@@ -65,9 +70,13 @@ function Stop-Server($P) { if ($P -and -not $P.HasExited) { Stop-Process -Id $P.
 # A gateway that a scheduled task starts, like the real one, as long as $Home\gateway-works exists, and
 # that "openclaw gateway stop" ends.
 function New-FakeGateway([string]$HomeDir, [int]$Port, [string]$Task) {
-    Set-Content "$HomeDir\start-gateway.ps1" "if (Test-Path '$HomeDir\gateway-works') { `$p = Start-Process '$NodeExe' -ArgumentList '`"$Fakes\server.js`"', $Port, '`"$HomeDir\gateway.txt`"' -PassThru -WindowStyle Hidden; Set-Content '$HomeDir\gateway.pid' `$p.Id }"
+    # Started through Node, not PowerShell: on a PC whose slow cores are busy, a task that needs a second of
+    # CPU to get going can take over a minute.
+    $j = { param($s) ConvertTo-Json -InputObject "$s" }
+    # The one that listens says so itself: a second one, started too late, can't take its place in the file.
+    Set-Content "$HomeDir\start-gateway.js" "const f = require('fs'); if (f.existsSync($(& $j "$HomeDir\gateway-works"))) { const p = require('child_process').spawn(process.execPath, [$(& $j "$Fakes\server.js"), '$Port', $(& $j "$HomeDir\gateway.txt"), '', $(& $j "$HomeDir\gateway.pid")], { detached: true, stdio: 'ignore', windowsHide: true }); p.unref(); }"
     Set-Content "$HomeDir\gateway-works" 1
-    New-TestTask $Task 'conhost.exe' "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$HomeDir\start-gateway.ps1`""
+    New-TestTask $Task 'conhost.exe' "--headless `"$NodeExe`" `"$HomeDir\start-gateway.js`""
 }
 function Stop-FakeGateway { try { $p = Get-Process -Id ([int](Get-Content -LiteralPath $env:FAKE_GATEWAY_PID)) -ErrorAction Stop; if ($p.ProcessName -eq 'node') { $p | Stop-Process -Force } } catch {} }
 # A scheduled task under a test name, removed at the end.
@@ -101,7 +110,8 @@ function Set-WatchdogState([hashtable]$Values = @{}) {
 function Update-WatchdogState([hashtable]$Values) { $s = Read-Json $script:wdState; foreach ($k in $Values.Keys) { $s | Add-Member $k $Values[$k] -Force }; Save-Json $s $script:wdState }
 function Invoke-Watchdog([int]$Port, [string]$Task = 'OCUT no such task', [string]$More = '') {
     $l = @(Get-Content -LiteralPath $script:wdLog).Count; $p = @(Get-Content -LiteralPath $script:posts -ErrorAction SilentlyContinue).Count
-    $a = "-NoProfile -ExecutionPolicy Bypass -File `"$($script:wd)`" -Port $Port -GatewayTaskName `"$Task`" -StallWarnSec 0 -SlowStartupMin 0 $More"
+    $a = "-NoProfile -ExecutionPolicy Bypass -File `"$($script:wd)`" -Port $Port -GatewayTaskName `"$Task`" -SlowStartupMin 0 $More"
+    if ($More -notmatch 'StallWarnSec') { $a += ' -StallWarnSec 0' }
     if ($More -notmatch 'LowDiskGB') { $a += ' -LowDiskGB 0' }
     $x = Start-Process $ThisHost -ArgumentList $a -PassThru -WindowStyle Hidden; if (-not $x.WaitForExit(180000)) { Stop-Process -Id $x.Id -Force; throw 'the watchdog run hung' }
     [pscustomobject]@{ Log = (@(Get-Content -LiteralPath $script:wdLog | Select-Object -Skip $l) -join "`n"); Posts = (@(Get-Content -LiteralPath $script:posts -ErrorAction SilentlyContinue | Select-Object -Skip $p) -join "`n") }
@@ -110,6 +120,15 @@ function Complete-Tests {
     if ($env:FAKE_GATEWAY_PID -and (Test-Path -LiteralPath $env:FAKE_GATEWAY_PID)) { Stop-FakeGateway }
     foreach ($p in @($script:procs)) { try { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } } catch {} }
     foreach ($n in $script:tasks) { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }
+    # A stand-in gateway that was only just starting has no known process number yet; left alone, it
+    # keeps its port and the same test under the next PowerShell fails. Its command line names our folder.
+    if ($script:tasks) {
+        for ($i = 0; $i -lt 10; $i++) {
+            $mine = @(Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='powershell.exe' OR Name='conhost.exe'" | Where-Object { $_.ProcessId -ne $PID -and "$($_.CommandLine)".Contains("$Root\") })
+            if (-not $mine) { break }
+            foreach ($p in $mine) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 300
+        }
+    }
     Start-Sleep -Milliseconds 300; Remove-Folder $Root
     Write-Host "  $($script:passed) passed, $($script:failed) failed"
     exit $(if ($script:failed -or -not $script:passed) { 1 } else { 0 })

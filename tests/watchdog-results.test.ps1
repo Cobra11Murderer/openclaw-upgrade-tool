@@ -18,4 +18,7 @@ Invoke-Tests {
     Set-Content $script:wdLog "[$(& $f 6)] VERSION: OpenClaw 1.0.9 -> 1.1.0", "[$(& $f 2.05)] VERSION: OpenClaw 1.1.0 -> 1.1.1", "[$(& $f 2)] NODE: Node 20.0.0 -> 22.0.0"
     $j = @((& $ThisHost -NoProfile -ExecutionPolicy Bypass -File $script:wd -ImpactOnly) -join '' | ConvertFrom-Json | ForEach-Object { $_ })
     Check 'both changed within a day: one result naming both' ($j.Count -eq 2 -and $j[-1].Both -and $j[-1].Name -eq 'OpenClaw 1.1.1 and Node 22.0.0' -and $j[-1].Summary -match 'either could be the reason') "$($j[-1].Summary)"
+    Set-Content $script:wdLog "[$(& $f 6)] VERSION: OpenClaw 1.0.9 -> 1.1.0", "[$(& $f 2)] SPEED: gateway background -> full", "[$(& $f 1.9)] SPEED kept at full: the task."
+    $j = @((& $ThisHost -NoProfile -ExecutionPolicy Bypass -File $script:wd -ImpactOnly) -join '' | ConvertFrom-Json | ForEach-Object { $_ })
+    Check 'a new gateway speed is measured like an upgrade' ($j.Count -eq 2 -and $j[-1].Name -eq 'Full speed' -and $j[-1].Summary -match '^Full speed vs background speed after 2\.0 days' -and $j[-1].Change -eq 'background -> full speed') "$($j[-1].Summary)"
 }

@@ -136,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.18.0"
+$toolVersion = "1.19.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -1143,6 +1143,297 @@ function Format-Minutes([double]$m) {
 '@
 . ([scriptblock]::Create($uptimeSrc))
 
+# --- What froze it, and the gateway's speed (v1.19.0) ---------------------------------------------
+# Stretches with 45+ seconds of freezes in 5 minutes, from the watchdog's stall history (every run),
+# with the reason it recorded for each (freeze-history.jsonl, v1.19.0 and later). Older ones only have
+# a reason if the gateway was starting up then (startup-history.csv).
+$freezeSrc = @'
+function Get-FreezeHistory([double]$Days = 7, [datetime]$Now = (Get-Date), [string]$Dir = "$env:USERPROFILE\.openclaw\logs") {
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $from = $Now.AddDays(-$Days)
+    $read = { param($n) $p = Join-Path $Dir $n; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllLines($p) } }
+    $rec = @{}; $first = $from.ToString('yyyy-MM-dd HH:mm')
+    foreach ($l in @(& $read 'freeze-history.jsonl')) {
+        if ("$l" -notmatch '^\{"t":"([\d-]{10} \d\d:\d\d)"' -or [string]::CompareOrdinal($Matches[1], $first) -lt 0) { continue }
+        $k = $Matches[1]; try { $rec[$k] = $l | ConvertFrom-Json } catch {}
+    }
+    $starts = @(foreach ($l in @(& $read 'startup-history.csv')) { if ("$l" -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d),(\d+)') { $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', $inv); [pscustomobject]@{ From = $t.AddSeconds(-[int]$Matches[2]); Ready = $t } } })
+    $total = 0.0; $by = @{}; $eps = New-Object System.Collections.Generic.List[object]; $ep = $null
+    foreach ($l in @(& $read 'stall-history.csv' | Sort-Object)) {
+        if ("$l" -notmatch '^(\d{4}-\d\d-\d\dT\d\d:\d\d),(\d+)') { continue }
+        $sec = [double]$Matches[2]; $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm', $inv)
+        if ($t -lt $from -or $t -gt $Now) { continue }
+        $total += $sec
+        if ($sec -lt 45) { continue }
+        $r = $null; foreach ($m in 0, -1, 1) { if (-not $r) { $r = $rec[$t.AddMinutes($m).ToString('yyyy-MM-dd HH:mm')] } }
+        $code = ''; $text = ''; $who = @()
+        if ($r) { $code = "$($r.code)"; $text = "$($r.text)"; $who = @($r.who | Where-Object { $_ }) }
+        else { foreach ($s in $starts) { if ($t -ge $s.From -and $t.AddMinutes(-5) -le $s.Ready.AddMinutes(10)) { $code = 'startup'; $text = "The gateway was starting up (ready at $($s.Ready.ToString('h:mm tt')))."; break } } }
+        if (-not $by[$code]) { $by[$code] = [pscustomobject]@{ Code = $code; Sec = 0.0; Who = @{} } }
+        $by[$code].Sec += $sec
+        for ($i = 0; $i -lt $who.Count; $i++) { $by[$code].Who["$($who[$i])"] = [double]$by[$code].Who["$($who[$i])"] + $sec / ($i + 1) }
+        if (-not $ep -or ($t - $ep.End).TotalMinutes -gt 11) { $ep = [pscustomobject]@{ Start = $t.AddMinutes(-5); End = $t; Sec = 0.0; Code = ''; Text = ''; Runs = (New-Object System.Collections.Generic.List[object]) }; $eps.Add($ep) }
+        $ep.End = $t; $ep.Sec += $sec; $ep.Runs.Add([pscustomobject]@{ T = $t; Sec = $sec; Code = $code; Text = $text })
+    }
+    foreach ($e in $eps) {
+        # The reason behind most of it; its worst 5 minutes tell the story.
+        $e.Code = ($e.Runs | Group-Object Code | Sort-Object { ($_.Group | Measure-Object Sec -Sum).Sum } -Descending | Select-Object -First 1).Name
+        $e.Text = ($e.Runs | Where-Object { $_.Code -eq $e.Code } | Sort-Object Sec -Descending | Select-Object -First 1).Text
+    }
+    $reasons = @($by.Values | Sort-Object Sec -Descending | ForEach-Object { [pscustomobject]@{ Code = $_.Code; Name = (Get-FreezeName $_.Code); Sec = $_.Sec; Who = @($_.Who.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { $_.Key }) } })
+    [pscustomobject]@{ TotalSec = $total; Sec = [double]($reasons | Measure-Object Sec -Sum).Sum; Reasons = $reasons; Episodes = $eps }
+}
+function Get-FreezeName([string]$Code) {
+    switch ($Code) { 'slowcores' { 'Kept on the slow cores' } 'cpu' { 'The PC was busy' } 'own' { 'OpenClaw itself was busy' } 'startup' { 'Gateway starting up' } 'memory' { 'Its memory had gone to disk' } 'waiting' { 'Waiting, reason unclear' } default { 'Not recorded' } }
+}
+'@
+. ([scriptblock]::Create($freezeSrc))
+
+# Windows treats the gateway as a background program, which holds it back in two ways:
+# - On a processor with fast and slow cores (many since 2021), such programs can be kept on the slow
+#   ones, together with every Windows service. Measured here, with the slow ones busy: stand-ins for the
+#   gateway were frozen 25-33 of 35 seconds that way, and never once they were told not to slow down.
+# - Task Scheduler starts a task at priority 7 unless told otherwise: below-normal CPU, and low disk and
+#   memory priority. OpenClaw asks for normal priority in tasks it creates since 2026.12.16, but one from
+#   before that can stay as it was.
+# "Full speed" lifts both. The watchdog script does it, and does it again after each start.
+$speedSrc = @'
+if (-not ('OCTool.Speed' -as [type])) { Add-Type -TypeDefinition @"
+using System; using System.Collections.Concurrent; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text.RegularExpressions; using System.Threading;
+namespace OCTool {
+  public static class Speed {
+    [StructLayout(LayoutKind.Sequential)] struct Throttle { public uint Version, Control, State; }
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool b, int p);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool GetProcessInformation(IntPtr h, int c, ref Throttle v, int l);
+    [DllImport("kernel32.dll")] static extern bool GetSystemCpuSetInformation(IntPtr b, int l, out int r, IntPtr p, int f);
+    // Told never to slow it down?
+    public static bool NeverSlowed(int id) {
+      IntPtr h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return false;
+      try { var t = new Throttle { Version = 1 }; return GetProcessInformation(h, 4, ref t, 12) && (t.Control & 1) == 1 && (t.State & 1) == 0; } finally { CloseHandle(h); }
+    }
+    // How many slow cores the processor has (as Windows counts them); 0 if they are all alike.
+    public static int SlowCores() {
+      try {
+        int len; GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0); if (len <= 0) return 0;
+        IntPtr b = Marshal.AllocHGlobal(len);
+        try {
+          if (!GetSystemCpuSetInformation(b, len, out len, IntPtr.Zero, 0)) return 0;
+          int max = 0, n = 0;
+          for (int o = 0; o < len; o += Marshal.ReadInt32(b, o)) max = Math.Max(max, Marshal.ReadByte(b, o + 18));
+          for (int o = 0; o < len; o += Marshal.ReadInt32(b, o)) if (Marshal.ReadByte(b, o + 18) < max) n++;
+          return n;
+        } finally { Marshal.FreeHGlobal(b); }
+      } catch (EntryPointNotFoundException) { return 0; }
+    }
+    [DllImport("ntdll.dll")] static extern int NtSetInformationProcess(IntPtr h, int c, ref uint v, int l);
+    [DllImport("kernel32.dll")] static extern uint GetPriorityClass(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr h, uint c);
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int c, ref uint v, int l);
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int c, ref Throttle v, int l);
+    // Full speed for one program: normal CPU, disk and memory priority, any core. Unless it's forced, one
+    // that chose another priority or efficiency mode for itself keeps that. True if something changed.
+    public static bool SetFull(int id, bool force) {
+      IntPtr h = OpenProcess(0x1200, false, id); if (h == IntPtr.Zero) return false;
+      try {
+        uint c = GetPriorityClass(h), io = 2, mem = 5; var t = new Throttle { Version = 1 }; GetProcessInformation(h, 4, ref t, 12);
+        bool never = (t.Control & 1) == 1 && (t.State & 1) == 0, eco = (t.Control & 1) == 1 && !never;
+        if ((c == 0x20 && never) || (!force && (eco || (c != 0x20 && c != 0x4000)))) return false;
+        bool ok = SetPriorityClass(h, 0x20); NtSetInformationProcess(h, 33, ref io, 4); SetProcessInformation(h, 0, ref mem, 4);
+        t = new Throttle { Version = 1, Control = 1 }; SetProcessInformation(h, 4, ref t, 12);
+        return ok;
+      } finally { CloseHandle(h); }
+    }
+  }
+  // Windows gives full speed to one program, not to those it starts, so new ones have to be found: while
+  // this tool runs a job, the ones the job starts; and, if it's switched on, the gateway and its programs.
+  public static class Keeper {
+    class Row { public long Id, Parent, Started; public string Name; }
+    class Seen { public long Started; public bool Done; public int Gateway; }
+    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int c, IntPtr b, int l, out int r);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, IntPtr b, int l, out int r);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool b, int p);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    public static int Port;                // the gateway's; 0: never look for one
+    public static volatile bool Gateway;   // keep the gateway at full speed
+    public static readonly ConcurrentQueue<string> Said = new ConcurrentQueue<string>();
+    static readonly List<IAsyncResult> jobs = new List<IAsyncResult>();
+    static readonly AutoResetEvent wake = new AutoResetEvent(false);
+    static Dictionary<long, Seen> seen = new Dictionary<long, Seen>();
+    static readonly int me = System.Diagnostics.Process.GetCurrentProcess().Id;
+    static Thread thread;
+    // Not everything this tool starts: a browser or an Explorer window it opens is the user's.
+    static readonly Regex ours = new Regex("^(node|cmd|powershell|pwsh|npm|git|tar|msiexec)\\.exe", RegexOptions.IgnoreCase);
+    public static void Watch(IAsyncResult job) { lock (jobs) jobs.Add(job); Start(); }
+    public static void Start() {
+      lock (jobs) if (thread == null) { thread = new Thread(Loop); thread.IsBackground = true; thread.Start(); }
+      wake.Set();
+    }
+    static void Loop() {
+      bool failed = false;
+      while (true) {
+        bool busy; lock (jobs) { jobs.RemoveAll(j => j.IsCompleted); busy = jobs.Count > 0; }
+        try { if (busy || (Gateway && Port > 0)) Pass(busy); }
+        catch (Exception x) { if (!failed) Said.Enqueue("stopped looking: " + x.Message); failed = true; }
+        wake.WaitOne(busy ? 700 : Gateway ? 5000 : Timeout.Infinite);
+      }
+    }
+    static void Pass(bool busy) {
+      var all = Rows(); var now = new Dictionary<long, Seen>();
+      foreach (var p in all) { Seen s; now[p.Id] = seen.TryGetValue(p.Id, out s) && s.Started == p.Started ? s : new Seen { Started = p.Started }; }
+      seen = now;
+      foreach (var p in all) {
+        if (busy && p.Id == me) Tree(all, p, true);
+        if (Gateway && Port > 0 && IsGateway(p)) {
+          if (!seen[p.Id].Done && Speed.SetFull((int)p.Id, true)) Said.Enqueue("the gateway (PID " + p.Id + ") runs at full speed, " + Math.Max(0, (DateTime.UtcNow - DateTime.FromFileTimeUtc(p.Started)).TotalSeconds).ToString("F0") + " s after it started");
+          seen[p.Id].Done = true; Tree(all, p, false);
+        }
+      }
+    }
+    static void Tree(List<Row> all, Row root, bool own) {
+      var t = new List<Row>(); t.Add(root);
+      for (int i = 0; i < t.Count; i++) foreach (var p in all) if (p.Parent == t[i].Id && p.Started >= t[i].Started && !t.Contains(p)) t.Add(p);
+      for (int i = 1; i < t.Count; i++) {
+        var s = seen[t[i].Id]; if (s.Done || (own && (!ours.IsMatch(t[i].Name) || IsGateway(t[i])))) continue;
+        s.Done = true; Speed.SetFull((int)t[i].Id, false);
+      }
+    }
+    static bool IsGateway(Row p) {
+      if (Port == 0 || !p.Name.Equals("node.exe", StringComparison.OrdinalIgnoreCase)) return false;
+      var s = seen[p.Id];
+      if (s.Gateway == 0) s.Gateway = Regex.IsMatch(CommandLine((int)p.Id), "index\\.js\"?\\s+gateway\\b.*--port[= ]" + Port + "\\b") ? 1 : 2;
+      return s.Gateway == 1;
+    }
+    static string CommandLine(int id) {
+      IntPtr h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return "";
+      try {
+        int len; NtQueryInformationProcess(h, 60, IntPtr.Zero, 0, out len); if (len <= 0) return "";
+        IntPtr b = Marshal.AllocHGlobal(len);
+        try { return NtQueryInformationProcess(h, 60, b, len, out len) == 0 ? Marshal.PtrToStringUni(Marshal.ReadIntPtr(b, 8), (ushort)Marshal.ReadInt16(b, 0) / 2) : ""; } finally { Marshal.FreeHGlobal(b); }
+      } finally { CloseHandle(h); }
+    }
+    static List<Row> Rows() {
+      var list = new List<Row>(); if (IntPtr.Size != 8) return list;
+      int len = 1 << 20, need;
+      for (int i = 0; i < 8; i++) {
+        IntPtr b = Marshal.AllocHGlobal(len);
+        try {
+          int st = NtQuerySystemInformation(5, b, len, out need);
+          if (st == unchecked((int)0xC0000004)) { len = Math.Max(len * 2, need + 65536); continue; }
+          if (st != 0) return list;
+          for (long p = b.ToInt64(); ; ) {
+            IntPtr e = new IntPtr(p), s = Marshal.ReadIntPtr(e, 64);
+            list.Add(new Row { Started = Marshal.ReadInt64(e, 32), Name = s == IntPtr.Zero ? "" : Marshal.PtrToStringUni(s, (ushort)Marshal.ReadInt16(e, 56) / 2), Id = Marshal.ReadInt64(e, 80), Parent = Marshal.ReadInt64(e, 88) });
+            int next = Marshal.ReadInt32(e, 0); if (next == 0) return list; p += next;
+          }
+        } finally { Marshal.FreeHGlobal(b); }
+      }
+      return list;
+    }
+  }
+}
+"@ }
+# What -SpeedTest of the watchdog script measured, if that was on this Windows and this processor.
+function Get-SpeedTest {
+    try {
+        $t = Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-speedtest.json" -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ("$($t.build)" -eq "$([Environment]::OSVersion.Version)" -and [int]$t.slow -eq [OCTool.Speed]::SlowCores()) { $t }
+    } catch {}
+}
+function Format-SpeedTest($T) {
+    $x = [double]$T.full.work / [math]::Max(1, [double]$T.asIs.work)
+    $gain = $(if ($x -ge 1.15) { 'full speed got {0:N1} times as much done' -f $x } else { 'full speed got about as much done' })
+    $(if ([double]$T.asIs.fast -lt 50) { "Windows keeps background programs on the slow cores of this PC: $($T.asIs.fast)% of the test's work ran on a fast core. At full speed it was $($T.full.fast)%, and $gain." }
+      else { "Windows lets background programs use the fast cores of this PC: $($T.asIs.fast)% of the test's work ran on one. In the test, $gain." })
+}
+function Get-GatewaySpeedState([string]$TaskName) {
+    $r = [pscustomobject]@{ Task = $null; Process = ''; Full = $false; Kept = $false; SlowCores = [OCTool.Speed]::SlowCores(); Low = $false; Known = $false; Short = ''; Text = "Couldn't read the gateway's speed settings." }
+    try { $r.Task = [int](Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).Settings.Priority } catch {}
+    try { $r.Kept = [bool](Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json" -Raw -ErrorAction Stop | ConvertFrom-Json).fullSpeed } catch {}
+    $new = $false
+    try {
+        $fs = [IO.File]::Open("$env:USERPROFILE\.openclaw\tmp\openclaw\gateway.state.lock", 'Open', 'Read', 'ReadWrite, Delete')
+        try { $raw = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        $l = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
+        if ("$($l.role)" -eq 'gateway') {
+            $p = Get-Process -Id ([int]$l.pid) -ErrorAction Stop
+            if ($p.ProcessName -eq 'node') { $r.Process = "$($p.PriorityClass)"; $r.Full = [OCTool.Speed]::NeverSlowed($p.Id); $new = ((Get-Date) - $p.StartTime).TotalMinutes -lt 10 }
+        }
+    } catch {}
+    $test = Get-SpeedTest
+    $on = $(if (-not $r.SlowCores) { '' } elseif (-not $test) { 'possibly only on' } elseif ([double]$test.asIs.fast -lt 5) { 'only on' } elseif ([double]$test.asIs.fast -lt 50) { 'mostly on' } else { '' })
+    $taskLow = $null -ne $r.Task -and $r.Task -ge 7; $procLow = $r.Process -in 'BelowNormal', 'Idle'
+    $slow = $on -and $r.Process -and -not $r.Full
+    $r.Known = $null -ne $r.Task -or [bool]$r.Process
+    $why = @($(if ($procLow -or (-not $r.Process -and $taskLow)) { 'at below-normal priority' }), $(if ($slow -or ($on -and -not $r.Process -and -not $r.Kept)) { "$on this processor's $($r.SlowCores) slow cores" }) | Where-Object { $_ })
+    if (-not $r.Known) { return $r }
+    if ($r.Kept -and $r.Process -and ($procLow -or $slow) -and $new) { $r.Short = 'Just started: gets full speed within 5 minutes'; $r.Text = "The gateway has just started. The watchdog gives it full speed at its next run, within 5 minutes." }
+    elseif ($why -and ($r.Process -or -not $r.Kept)) {
+        $r.Low = $true; $r.Short = "Held back by Windows: runs $($why -join ', ')"
+        $r.Text = "Windows treats the gateway as a background program: it runs $($why -join ', ')." + $(if ($r.Kept) { " The watchdog should have changed that; its log says why it didn't." } else { ' That can freeze it even when most of the PC is idle.' })
+    }
+    elseif ($taskLow -and -not $r.Kept) { $r.Low = $true; $r.Short = 'Fine now, but its task starts it at below-normal priority'; $r.Text = "The gateway runs at full speed now, but its next start will be at below-normal priority." }
+    elseif ($r.Kept) { $r.Short = 'Full speed'; $r.Text = 'The gateway runs at full speed: normal priority, on any core. The watchdog keeps it that way.' }
+    else { $r.Short = 'Normal'; $r.Text = "The gateway runs at normal priority, like the programs you use." }
+    $r
+}
+'@
+. ([scriptblock]::Create($speedSrc))
+# Started with Windows, this tool is a background program too, and an overnight upgrade ran on the slow
+# cores as well. So it takes full speed for itself, and gives it to what its jobs start.
+try { [OCTool.Keeper]::Port = 18789; [void][OCTool.Speed]::SetFull($PID, $true) } catch { Log "FULL SPEED ERROR: $($_.Exception.Message)" }
+# While this tool runs, a new gateway doesn't have to wait up to 5 minutes for the watchdog.
+function Update-SpeedKeeper {
+    $on = $false; try { $on = [bool](Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json" -Raw -ErrorAction Stop | ConvertFrom-Json).fullSpeed } catch {}
+    if ($on -and -not [OCTool.Keeper]::Gateway) { [OCTool.Keeper]::Gateway = $true; [OCTool.Keeper]::Start() } elseif (-not $on) { [OCTool.Keeper]::Gateway = $false }
+    $m = ''; while ([OCTool.Keeper]::Said.TryDequeue([ref]$m)) { Log "Full speed: $m" }
+}
+
+# Runs the watchdog script in one of its "just do this" ways and returns the JSON it prints.
+$watchdogCallSrc = @'
+function Invoke-WatchdogScript([string]$Arguments, [string]$Needs, [string]$Beside) {
+    $wd = @(@((Join-Path $env:USERPROFILE '.openclaw\gateway-watchdog.ps1'), (Join-Path $Beside 'gateway-watchdog.ps1')) |
+        Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Select-String -LiteralPath $_ -Pattern $Needs -SimpleMatch -Quiet) })[0]
+    if (-not $wd) { throw "the watchdog script is missing or older than v1.19.0. Install or update the watchdog first (this tool's installer does both)." }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$wd`" $Arguments"
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync()
+    if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch {}; throw 'it took longer than 2 minutes' }
+    $t = "$($o.GetAwaiter().GetResult())".Trim(); $i = $t.IndexOf('{')
+    if ($i -lt 0) { throw $(if ($t) { $t -replace '^ERROR: ', '' } else { 'the watchdog script gave no answer' }) }
+    $t.Substring($i) | ConvertFrom-Json
+}
+'@
+. ([scriptblock]::Create($watchdogCallSrc))
+
+# Has the watchdog script change it: it also keeps it that way. Takes a few seconds. Returns what was
+# done, as text; throws if nothing could be.
+function Set-GatewaySpeed([ValidateSet('Full', 'Background')][string]$Speed) {
+    if ($Speed -eq 'Background') { [OCTool.Keeper]::Gateway = $false }
+    $r = Invoke-WatchdogScript "-SetSpeed $Speed -GatewayTaskName `"$TaskName`"" '$SetSpeed' $PSScriptRoot
+    Update-SpeedKeeper
+    Log "Gateway speed $Speed`: did: $($r.did -join '; '); failed: $($r.failed -join '; ')"
+    $did = @($r.did | Where-Object { $_ } | ForEach-Object { "- $_" }); $bad = @($r.failed | Where-Object { $_ } | ForEach-Object { "- $_" })
+    if ($bad -and -not $did) { throw (@($r.failed) -join '; ') }
+    $(if ($did) { "Done, without a restart:`n$($did -join "`n")" } else { 'It was already set that way.' }) +
+        $(if ($bad) { "`n`nNot done:`n$($bad -join "`n")" }) +
+        $(if ($Speed -eq 'Full') { "`n`nThe watchdog keeps it that way from now on, after restarts too." })
+}
+# Asks, changes it, says what happened. True if something may have changed.
+function Request-GatewaySpeed([string]$Speed, $Owner) {
+    $n = [OCTool.Speed]::SlowCores()
+    $q = $(if ($Speed -eq 'Full') { "Let the gateway run at full speed?`n`nWindows treats it as a background program: it starts at below-normal priority$(if ($n) { ", and can be kept on this processor's $n slow cores, which it shares with every Windows service" }). When $(if ($n) { 'those are' } else { 'the PC is' }) busy, the gateway hardly gets a turn and freezes$(if ($n) { ', even if the fast cores are idle' }).`n`nFull speed means normal priority, on any core. This changes the '$TaskName' task and the gateway that's running now, and the watchdog keeps it that way. Nothing is restarted. The gateway may use a bit more power, and you can switch it back in Uptime history > What Froze It." }
+           else { "Go back to the way Windows does it?`n`nThe gateway is then a background program again: below-normal priority$(if ($n) { ", and Windows can keep it on this processor's $n slow cores" }). Nothing is restarted." })
+    if ([System.Windows.Forms.MessageBox]::Show($Owner, $q, "Gateway speed", "OKCancel", "Question") -ne 'OK') { return $false }
+    $Owner.Cursor = 'WaitCursor'
+    try { $m = Set-GatewaySpeed $Speed; $icon = $(if ($m -match 'Not done:') { 'Warning' } else { 'Information' }) }
+    catch { Log "GATEWAY SPEED ERROR: $($_.Exception.Message)"; $m = "Couldn't change it: $($_.Exception.Message)"; $icon = 'Warning' }
+    finally { $Owner.Cursor = 'Default' }
+    [void][System.Windows.Forms.MessageBox]::Show($Owner, $m, "Gateway speed", "OK", $icon)
+    $true
+}
+
 # The footer figure is computed in a Runspace (reading months of logs takes a moment) and
 # filled in when ready -- never on the UI thread at startup.
 $script:uptimeRun = $null
@@ -1414,11 +1705,11 @@ function Show-UptimeHistory {
     $dlg.Controls.Add($list)
 
     $lblNote = New-Object System.Windows.Forms.Label
-    $lblNote.Location = New-Object System.Drawing.Point(15, 656)
-    $lblNote.Size = New-Object System.Drawing.Size(450, 44)
+    $lblNote.Location = New-Object System.Drawing.Point(15, 653)
+    $lblNote.Size = New-Object System.Drawing.Size(330, 47)
     $lblNote.Anchor = "Bottom, Left, Right"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
-    $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }) (times +-5 min). Upgrades pause the watchdog and aren't counted, nor is time the PC was asleep or off."
+    $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }) (+-5 min). Not counted: upgrades, and time the PC was asleep or off."
     $dlg.Controls.Add($lblNote)
 
     $btnLog = New-Object System.Windows.Forms.Button
@@ -1447,6 +1738,15 @@ function Show-UptimeHistory {
     Set-FlatButtonStyle $btnImpact
     $btnImpact.Add_Click({ try { Show-UpgradeImpact } catch { Log "UPGRADE RESULTS ERROR: $($_.Exception.Message)" } })
     $dlg.Controls.Add($btnImpact)
+
+    $btnFroze = New-Object System.Windows.Forms.Button
+    $btnFroze.Location = New-Object System.Drawing.Point(352, 658)
+    $btnFroze.Size = New-Object System.Drawing.Size(115, 28)
+    $btnFroze.Anchor = "Bottom, Right"
+    $btnFroze.Text = "What Froze It"
+    Set-FlatButtonStyle $btnFroze
+    $btnFroze.Add_Click({ try { Show-FreezeCauses } catch { Log "WHAT FROZE IT ERROR: $($_.Exception.Message)" } })
+    $dlg.Controls.Add($btnFroze)
 
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
@@ -2156,6 +2456,7 @@ $statusTimer = New-Object System.Windows.Forms.Timer
 $statusTimer.Interval = 10000
 $statusTimer.Add_Tick({
     try { Update-GatewayStatus } catch { Log "STATUS TIMER ERROR: $($_.Exception.Message)" }
+    try { Update-SpeedKeeper } catch { Log "FULL SPEED ERROR: $($_.Exception.Message)" }
 })
 $statusTimer.Start()
 
@@ -3157,7 +3458,7 @@ $autoTimer.Add_Tick({
 # Built in a Runspace from the watchdog logs (same parser as Uptime history) and this tool's run
 # log. Saved as Markdown under ~\.openclaw\logs\reports (plus a copy in a folder of your choice,
 # e.g. an Obsidian vault), announced with a notification, and sent to Discord as a summary.
-$reportSrc = "param(`$RunsLog)`r`n" + $uptimeSrc + @'
+$reportSrc = "param(`$RunsLog)`r`n" + $uptimeSrc + "`r`n" + $freezeSrc + "`r`n" + @'
 $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
 $now = Get-Date
 $from = $now.AddDays(-7)
@@ -3196,6 +3497,7 @@ foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs" -Filter 'watchd
         elseif ($m -like 'STRUGGLING: *') { $ev.struggling++ }
         elseif ($m -match '^VERSION: OpenClaw (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): $($Matches[1]) -> $($Matches[2])") }
         elseif ($m -match '^NODE: Node (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): Node $($Matches[1]) -> $($Matches[2])") }
+        elseif ($m -match '^SPEED: gateway (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): gateway speed $($Matches[1]) -> $($Matches[2])") }
         elseif ($m -match '^UPDATE: OpenClaw (\S+) is available' -and -not ($releases | Where-Object { $_ -like "$($Matches[1]) *" })) { $releases.Add("$($Matches[1]) (noticed $($t.ToString('ddd MMM d')))") }
     }
 }
@@ -3247,6 +3549,13 @@ try {
             $vs = " (about {0:N0} s per hour; the week before: {1:N0} s{2})" -f $perNow, $perPrev, $(if ($null -ne $chg) { ", {0}{1}%" -f $(if ($chg -gt 0) { '+' } else { '' }), $chg } else { '' })
         }
         $md.Add("- **Main thread frozen:** $(Format-Minutes ($stallTotal / 60)) in all$vs; heaviest hours $($top -join ', ')")
+    }
+} catch {}
+# Why, for the stretches that were bad enough to look into.
+try {
+    $fz = Get-FreezeHistory 7 $now
+    if ($fz.Sec -gt 0) {
+        $md.Add("- **What froze it** ($($fz.Episodes.Count) stretch$(if ($fz.Episodes.Count -ne 1) { 'es' }) with 45+ seconds of freezes in 5 minutes): " + (@($fz.Reasons | ForEach-Object { "$($_.Name.Substring(0, 1).ToLower() + $_.Name.Substring(1) -creplace '^openClaw', 'OpenClaw') $(Format-Minutes ($_.Sec / 60))$(if ($_.Who) { " ($($_.Who -join ', '))" })" }) -join '; '))
     }
 } catch {}
 # Start-ups, freeze causes and errors, from the watchdog's daily digests of OpenClaw's log.
@@ -3389,8 +3698,8 @@ $scheduleTimer.Add_Tick({
 # task command line overrides it).
 $watchdogPrefsFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-watchdog.json'
 function Get-WatchdogPrefs {
-    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10 }
-    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB } } catch {}
+    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10; fullSpeed = $false }
+    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB }; if ($null -ne $j.fullSpeed) { $p.fullSpeed = [bool]$j.fullSpeed } } catch {}
     $p
 }
 function Save-WatchdogPrefs($p) { ($p | ConvertTo-Json) | Set-Content -Path $watchdogPrefsFile -Encoding ASCII }
@@ -3592,7 +3901,7 @@ function Show-SettingsDialog {
             $hook = $(if ($txtHook.Text.Trim()) { Protect-Webhook $txtHook.Text.Trim() } elseif ($btnRemove.Tag -eq 'remove') { '' } else { $alertCfg.Webhook })
             Save-AlertConfig $hook $events
             if ($chkStartup.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStartup.Checked }
-            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value })
+            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value; fullSpeed = (Get-WatchdogPrefs).fullSpeed })
             if ($script:trayMode) { $notifyIcon.Visible = $true }
             Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min, low disk under $([int]$numDisk.Value) GB)"
         } catch {
@@ -3704,6 +4013,7 @@ function Start-BackgroundScript([string]$ScriptText, [object[]]$ArgumentList) {
     $inputCollection.Complete()
     $outputCollection = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
     $asyncResult = $ps.BeginInvoke($inputCollection, $outputCollection)
+    try { [OCTool.Keeper]::Watch($asyncResult) } catch {}   # full speed for the programs it starts
     [PSCustomObject]@{ PS = $ps; Async = $asyncResult; Output = $outputCollection; NextIndex = 0 }
 }
 
@@ -4707,7 +5017,7 @@ function Start-OpenClawJob([string]$Kind, [string]$Target, [bool]$StopOthers, [b
 # fill in last. Nothing here changes anything until a Fix button is clicked and confirmed.
 # param() must stay the very first statement of the script text (see the README lesson), so it is
 # prepended here and the shared helper code follows it.
-$diagChecksSrc = "param(`$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + @'
+$diagChecksSrc = "param(`$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + "`r`n" + $speedSrc + "`r`n" + @'
 
 function New-DiagResult($id, $status, $title, $finding, $detail, $fix = '', $fixText = '', $fixArg = '') {
     [pscustomobject]@{ Kind = 'diag'; Id = $id; Status = $status; Title = $title; Finding = $finding
@@ -4761,6 +5071,14 @@ if (-not $gt) {
 } else {
     $gi = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
     New-DiagResult 'gwtask' 'OK' 'Gateway task' "Enabled ($($gt.State))" ("Last run: $(if ($gi) { $gi.LastRunTime } else { '?' }), result 0x{0:X}" -f $(if ($gi) { [int64]$gi.LastTaskResult } else { 0 }))
+}
+if ($gt) {
+    $pr = Get-GatewaySpeedState $TaskName
+    if ($pr.Low) {
+        New-DiagResult 'gwspeed' 'WARN' 'Gateway speed' $pr.Short "Windows treats the gateway as a background program: Task Scheduler starts tasks at below-normal CPU, disk and memory priority unless told otherwise$(if ($pr.SlowCores) { ", and Windows can keep them on this processor's $($pr.SlowCores) slow cores, together with every Windows service" }). When $(if ($pr.SlowCores) { "those are busy, even if the fast ones are idle" } else { "something else keeps the PC busy" }), the gateway hardly gets a turn: it freezes, and replies take minutes.`r`n`r`nThe fix gives it full speed (normal priority, on any core) without a restart, and the watchdog keeps it that way. Uptime history > What Froze It shows what the freezes come from, and can switch it back.$(if ($sp = Get-SpeedTest) { "`r`n`r`nTested $(([datetime]$sp.at).ToString('MMM d, h:mm tt')): $(Format-SpeedTest $sp)" })" 'gateway-speed' 'Give it full speed'
+    } elseif ($pr.Known) {
+        New-DiagResult 'gwspeed' 'OK' 'Gateway speed' $pr.Short $pr.Text
+    }
 }
 if ($up) {
     New-DiagResult 'gateway' 'OK' 'Gateway' 'Up, answering on 127.0.0.1:18789' 'The gateway accepts connections.'
@@ -4879,7 +5197,7 @@ if ($dig -and $dig.stalls -and $dig.firstAt) {
     $top = @($dig.hotSpots)[0]
     $cause = $(if ($top) { " Top cause: " + (($top.frame -replace '^\[native\] in ', '') -replace '@.*$', '') + " ($($top.pct)%)." } else { '' })
     $st = $(if ($perH -ge 120) { 'WARN' } else { 'OK' })
-    New-DiagResult 'stalls' $st 'Freezes today' ("Frozen about {0:N0} s per hour, longest {1:N1} s" -f $perH, [double]$dig.stalls.longestSec) ("OpenClaw's main thread stops answering for a moment when it's busy; a few seconds at a time is normal, minutes per hour makes it sluggish.$cause Details by hour in Uptime history > Daily Digests.") 'ui-digests' 'Open Daily Digests'
+    New-DiagResult 'stalls' $st 'Freezes today' ("Frozen about {0:N0} s per hour, longest {1:N1} s" -f $perH, [double]$dig.stalls.longestSec) ("OpenClaw's main thread stops answering for a moment when it's busy; a few seconds at a time is normal, minutes per hour makes it sluggish.$cause Details by hour in Uptime history > Daily Digests.") 'ui-freezes' 'See what froze it'
 }
 $sh = Join-Path $oc 'logs\startup-history.csv'
 $lastStart = $(if (Test-Path $sh) { @(Import-Csv $sh)[-1] })
@@ -5111,6 +5429,8 @@ function Show-DiagnoseDialog {
         switch ($r.Fix) {
             'ui-settings' { Show-SettingsDialog; & $start; return }
             'ui-digests' { Show-DigestViewer; return }
+            'ui-freezes' { Show-FreezeCauses; return }
+            'gateway-speed' { if (Request-GatewaySpeed 'Full' $dlg) { & $start }; return }
             'ui-node' { Show-NodeUpdate; return }
             'ui-backups' { Show-Backups; if (-not $script:bgRun) { & $start }; return }
             'ui-install-watchdog' {
@@ -6151,7 +6471,7 @@ function Install-GatewayWatchdog {
 function Show-QuickSetup {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "Upgrade Tool for OpenClaw - Quick setup"
-    $dlg.Size = New-Object System.Drawing.Size(620, 694)
+    $dlg.Size = New-Object System.Drawing.Size(620, 718)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
@@ -6186,7 +6506,7 @@ function Show-QuickSetup {
 
     # Keep it running
     $wdState = Get-WatchdogSetupState
-    $g1 = & $mk GroupBox $dlg 12 154 580 176 "Keep it running"
+    $g1 = & $mk GroupBox $dlg 12 154 580 200 "Keep it running"
     $chkWd = & $mk CheckBox $g1 12 20 555 22 "Gateway watchdog: checks every 5 minutes, restarts the gateway if it's down, and says why"
     $lblWd = & $mk Label $g1 30 42 535 16 ''
     $lblWd.ForeColor = $gray; $lblWd.Font = $small
@@ -6212,12 +6532,17 @@ function Show-QuickSetup {
     $chkBackup = & $mk CheckBox $g1 12 144 555 22 "Back up OpenClaw every week, and test that each backup can be restored"
     $chkBackup.Enabled = [bool](Get-BackupScript) -and -not $bkCfg.enabled
     $chkBackup.Checked = [bool](Get-BackupScript)
+    $speed = Get-GatewaySpeedState $TaskName
+    $chkSpeed = & $mk CheckBox $g1 12 168 555 22 $(if ($speed.Kept) { "Full speed for the gateway (already on)" } else { "Let the gateway run at full speed, so background work doesn't freeze it (no restart)" })
+    $chkSpeed.Enabled = $gwTaskOk -and -not $speed.Kept
+    $chkSpeed.Checked = $gwTaskOk
+    $toolTip.SetToolTip($chkSpeed, "Normal priority, on any of the processor's cores. Windows treats it as a background program otherwise: below-normal priority$(if ($speed.SlowCores) { ", and it can be kept on the $($speed.SlowCores) slow cores" }).`nThis changes the '$TaskName' task and the running gateway, and the watchdog keeps it that way.")
     $toolTip.SetToolTip($chkBackup, "Mondays at 4 AM, keeping the last 8, in $backupDir. The Backups window can add a second copy on another drive.")
     $toolTip.SetToolTip($chkStart, "Needed for overnight upgrades and the weekly report, which run inside the tool.")
 
     # Phone alerts
     $alertCfg = Get-AlertConfig
-    $g2 = & $mk GroupBox $dlg 12 336 580 92 "Phone alerts (optional)"
+    $g2 = & $mk GroupBox $dlg 12 360 580 92 "Phone alerts (optional)"
     $lblHook = & $mk Label $g2 12 25 138 20 "Discord webhook URL:"
     $txtHook = & $mk TextBox $g2 152 22 283 22 $null
     $txtHook.UseSystemPasswordChar = $true
@@ -6230,19 +6555,19 @@ function Show-QuickSetup {
     # OpenClaw's own fixes
     $w0 = Get-WatchedIssues
     $watchingDefaults = (-not $w0) -or (@(@($w0.issues) | Where-Object { $_ -and [int]$_.number -in 211588, 170956 }).Count -gt 0)
-    $g3 = & $mk GroupBox $dlg 12 434 580 66 "OpenClaw's own fixes"
+    $g3 = & $mk GroupBox $dlg 12 458 580 66 "OpenClaw's own fixes"
     $chkIssues = & $mk CheckBox $g3 12 18 555 42 "Watch #211588 (slow plugin loading) and #170956 (Windows restarts and updates) on GitHub, and tell me when they're closed or a release fixes them"
     $chkIssues.Checked = $watchingDefaults
 
     # Then
-    $g4 = & $mk GroupBox $dlg 12 506 580 74 "Then"
+    $g4 = & $mk GroupBox $dlg 12 530 580 74 "Then"
     $chkDiag = & $mk CheckBox $g4 12 20 555 22 "Check for known problems (Diagnose && Fix: about 15 seconds; it asks before fixing anything)"
     $chkDiag.Checked = $true
     $chkTour = & $mk CheckBox $g4 12 44 555 22 "Show me around the main window (a short tour)"
     $chkTour.Checked = $true
 
-    $btnApply = & $mk Button $dlg 392 596 95 30 "Apply"
-    $btnSkip = & $mk Button $dlg 497 596 95 30 "Skip for now"
+    $btnApply = & $mk Button $dlg 392 620 95 30 "Apply"
+    $btnSkip = & $mk Button $dlg 497 620 95 30 "Skip for now"
     Set-FlatButtonStyle $btnApply $true; Set-FlatButtonStyle $btnSkip
     $btnSkip.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnSkip
@@ -6280,6 +6605,9 @@ function Show-QuickSetup {
                 if ($wdState -eq 'off') { Enable-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop | Out-Null; $done.Add('watchdog turned on') }
                 elseif ($wdState -eq 'missing') { Install-GatewayWatchdog; $done.Add('watchdog installed') }
             } catch { $failed.Add("Gateway watchdog: $($_.Exception.Message)") }
+        }
+        if ($chkSpeed.Enabled -and $chkSpeed.Checked) {
+            try { [void](Set-GatewaySpeed 'Full'); $done.Add('full speed for the gateway') } catch { $failed.Add("Full speed for the gateway: $($_.Exception.Message)") }
         }
         try {
             if ($chkStart.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStart.Checked; $done.Add("start with Windows $(if ($chkStart.Checked) { 'on' } else { 'off' })") }
@@ -6881,7 +7209,7 @@ function Show-UpgradeImpact {
         $b = $r.Before; $a = $r.After
         $lblRange.Text = ("Before: {0} to {1} ({2} days, {3} start-up(s)).  Since: {4} to {5} ({6} days, {7} start-up(s))." -f
             (& $fmtT $b.From), (& $fmtT $b.To), $b.Days, $b.Startups, (& $fmtT $a.From), (& $fmtT $a.To), $a.Days, $a.Startups)
-        if ($r.Both) { $lblRange.Text += "`r`nOpenClaw and Node.js changed within a day of each other, so either could be the reason." }
+        if ($r.Both) { $lblRange.Text += "`r`nMore than one thing changed within a day, so any of them could be the reason." }
         foreach ($row in $r.Rows) {
             $it = New-Object System.Windows.Forms.ListViewItem("$($row.Name)")
             [void]$it.SubItems.Add("$($row.Before)")
@@ -6926,7 +7254,7 @@ function Show-UpgradeImpact {
             [void]$lv.Items.Insert(0, $it)   # newest first
         }
         if ($n) {
-            $lblTop.Text = "Each OpenClaw or Node.js change ($n found), comparing the week before it with the days since (up to a week, or until the next change). Select one for the numbers."
+            $lblTop.Text = "Each change of OpenClaw, Node.js or the gateway's speed ($n found), comparing the week before it with the days since (up to a week, or until the next change). Select one for the numbers."
             $lv.Items[0].Selected = $true
         } else {
             $lblTop.Text = "No OpenClaw version changes found yet. The watchdog notes each one (and so does this tool's upgrade log); results show up here after the next upgrade."
@@ -6946,6 +7274,124 @@ function Show-UpgradeImpact {
       } catch { Log "IMPACT START ERROR: $($_.Exception.Message)" }
     }.GetNewClosure())
     $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
+
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# ---- What Froze It (v1.19.0) -------------------------------------------------------------------
+# The last 7 days' freezes with the reason for each, and the switch for the most common one.
+function Show-FreezeCauses {
+    $fz = Get-FreezeHistory 7
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Upgrade Tool for OpenClaw - What froze it"
+    $dlg.Size = New-Object System.Drawing.Size(860, 660)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(720, 580)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+    $mk = {
+        param($type, $x, $y, $w, $h, $anchor, $text)
+        $c = New-Object "System.Windows.Forms.$type"
+        $c.Location = New-Object System.Drawing.Point($x, $y)
+        $c.Size = New-Object System.Drawing.Size($w, $h)
+        $c.Anchor = $anchor
+        if ($null -ne $text) { $c.Text = $text }
+        $dlg.Controls.Add($c)
+        $c
+    }
+    $gray = [System.Drawing.Color]::Gray; $amber = [System.Drawing.Color]::FromArgb(255, 170, 60, 0)
+
+    $lblTop = & $mk Label 15 12 815 20 "Top, Left, Right" $(if ($fz.Episodes.Count) { "Last 7 days: frozen $(Format-Minutes ($fz.Sec / 60)) in $($fz.Episodes.Count) stretch$(if ($fz.Episodes.Count -ne 1) { 'es' }) (45+ seconds of freezes in 5 minutes)" } else { "Last 7 days: no freezes worth explaining (45+ seconds in 5 minutes)" })
+    $lblTop.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+
+    $lblSpeed = & $mk Label 15 38 610 34 "Top, Left, Right" ''
+    $btnSpeed = & $mk Button 640 38 190 28 "Top, Right" ''
+    Set-FlatButtonStyle $btnSpeed
+    $showSpeed = {
+        $p = Get-GatewaySpeedState $TaskName
+        $lblSpeed.Text = $p.Text; $lblSpeed.ForeColor = $(if ($p.Low) { $amber } else { $colorText })
+        $btnSpeed.Text = $(if ($p.Kept) { "Back to Windows' way..." } else { 'Give it full speed...' })
+        $btnSpeed.Tag = $(if ($p.Kept) { 'Background' } else { 'Full' }); $btnSpeed.Enabled = $p.Known
+    }.GetNewClosure()
+    & $showSpeed
+    $btnSpeed.Add_Click({ try { if (Request-GatewaySpeed "$($btnSpeed.Tag)" $dlg) { & $showSpeed } } catch { Log "GATEWAY SPEED ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+
+    $lvWhy = & $mk ListView 15 78 815 146 "Top, Left, Right" $null
+    $lvWhy.View = "Details"; $lvWhy.FullRowSelect = $true; $lvWhy.HeaderStyle = "Nonclickable"
+    foreach ($c in @(@('Reason', 220), @('Frozen', 80), @('Share', 60), @('Mostly', 430))) { [void]$lvWhy.Columns.Add($c[0], $c[1]) }
+    foreach ($r in $fz.Reasons) {
+        $it = New-Object System.Windows.Forms.ListViewItem($r.Name)
+        [void]$it.SubItems.Add((Format-Minutes ($r.Sec / 60)))
+        [void]$it.SubItems.Add(("{0:N0}%" -f (100 * $r.Sec / $fz.Sec)))
+        [void]$it.SubItems.Add($(if ($r.Who) { $r.Who -join ', ' } elseif (-not $r.Code) { 'from before the watchdog looked into it (v1.19.0)' } else { '' }))
+        if (-not $r.Code) { $it.ForeColor = $gray }
+        [void]$lvWhy.Items.Add($it)
+    }
+
+    $lv = & $mk ListView 15 232 815 218 "Top, Bottom, Left, Right" $null
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
+    foreach ($c in @(@('When', 190), @('Frozen', 80), @('Reason', 190), @('Details', 330))) { [void]$lv.Columns.Add($c[0], $c[1]) }
+    foreach ($e in @($fz.Episodes | Sort-Object Start -Descending)) {
+        $it = New-Object System.Windows.Forms.ListViewItem("$($e.Start.ToString('ddd MMM d, h:mm')) - $($e.End.ToString('h:mm tt'))")
+        [void]$it.SubItems.Add((Format-Minutes ($e.Sec / 60)))
+        [void]$it.SubItems.Add((Get-FreezeName $e.Code))
+        [void]$it.SubItems.Add($e.Text)
+        if (-not $e.Code) { $it.ForeColor = $gray }
+        $it.Tag = $e
+        [void]$lv.Items.Add($it)
+    }
+
+    $txt = & $mk TextBox 15 458 815 104 "Bottom, Left, Right" ''
+    $txt.Multiline = $true; $txt.ReadOnly = $true; $txt.ScrollBars = "Vertical"; $txt.BackColor = [System.Drawing.Color]::White
+    $lv.Add_SelectedIndexChanged({
+      try {
+        if ($lv.SelectedItems.Count -eq 0) { $txt.Text = ''; return }
+        $e = $lv.SelectedItems[0].Tag; $l = @("Frozen $(Format-Minutes ($e.Sec / 60)) between $($e.Start.ToString('h:mm tt')) and $($e.End.ToString('h:mm tt')).", ''); $last = $null
+        foreach ($r in $e.Runs) {
+            $t = $(if ($r.Text) { $r.Text } else { "The reason wasn't recorded." })
+            if ($t -ne $last) { $l += "$($r.T.ToString('h:mm tt')): frozen $([math]::Round($r.Sec)) s of the last 5 min. $t"; $last = $t }
+        }
+        $txt.Text = $l -join "`r`n"
+      } catch { Log "WHAT FROZE IT SELECT ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+
+    $lblNote = & $mk Label 15 574 430 36 "Bottom, Left, Right" "The watchdog works the reason out within 5 minutes of a freeze."
+    $lblNote.ForeColor = [System.Drawing.Color]::DimGray
+    # Only a processor with fast and slow cores has something to find out.
+    if ([OCTool.Speed]::SlowCores()) {
+        $btnTest = & $mk Button 473 576 115 28 "Bottom, Right" "Test This PC"
+        Set-FlatButtonStyle $btnTest
+        $toolTip.SetToolTip($btnTest, 'Measures which cores Windows gives a background program here, and what full speed changes. Takes about 15 seconds.')
+        $note = $lblNote.Text; $st = @{ Run = $null }; $testTimer = New-Object System.Windows.Forms.Timer; $testTimer.Interval = 400
+        $testTimer.Add_Tick({
+          try {
+            if (-not $st.Run -or -not $st.Run.Async.IsCompleted) { return }
+            $testTimer.Stop(); $run = $st.Run; $st.Run = $null
+            try { $run.PS.EndInvoke($run.Async) | Out-Null } catch {}
+            $o = @($run.Output)[-1]; $run.PS.Dispose()
+            $btnTest.Enabled = $true; $lblNote.Text = $note
+            if ($o -is [string] -or -not $o) { Log "SPEED TEST ERROR: $o"; [void][System.Windows.Forms.MessageBox]::Show($dlg, "The test didn't work: $o", "Speed test", "OK", "Warning"); return }
+            $m = Format-SpeedTest $o; Log "Speed test: $m"; & $showSpeed; $s = Get-GatewaySpeedState $TaskName
+            if ([double]$o.asIs.fast -lt 50) { $m += " How much more depends on what else is running at the time.`n`n" + $(if ($s.Kept) { 'The gateway already runs at full speed.' } else { "OpenClaw's gateway is a background program like that. 'Give it full speed' changes it." }) }
+            [void][System.Windows.Forms.MessageBox]::Show($dlg, $m, "Speed test", "OK", "Information")
+          } catch { Log "SPEED TEST ERROR: $($_.Exception.Message)"; $btnTest.Enabled = $true }
+        }.GetNewClosure())
+        $btnTest.Add_Click({
+            $btnTest.Enabled = $false; $lblNote.Text = 'Testing: about 15 seconds...'
+            $st.Run = Start-BackgroundScript -ScriptText ("param(`$Beside)`r`n" + $watchdogCallSrc + "`r`ntry { Invoke-WatchdogScript '-SpeedTest' '`$SpeedTest' `$Beside } catch { `$_.Exception.Message }") -ArgumentList @($PSScriptRoot)
+            $testTimer.Start()
+        }.GetNewClosure())
+        $dlg.Add_FormClosed({ $testTimer.Dispose() }.GetNewClosure())
+    }
+    $btnDig = & $mk Button 594 576 115 28 "Bottom, Right" "Daily Digests"
+    $btnDig.Add_Click({ try { Show-DigestViewer } catch { Log "DIGEST VIEWER ERROR: $($_.Exception.Message)" } })
+    $btnClose = & $mk Button 715 576 115 28 "Bottom, Right" "Close"
+    $btnClose.DialogResult = "Cancel"; $dlg.CancelButton = $btnClose
+    Set-FlatButtonStyle $btnDig; Set-FlatButtonStyle $btnClose
+    if ($lv.Items.Count) { $lv.Items[0].Selected = $true }
+    else { $txt.Text = $(if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.openclaw\logs\stall-history.csv')) { 'Nothing to show. That is a good sign.' } else { "The watchdog hasn't recorded anything yet. It needs to be installed and turned on." }) }
 
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()

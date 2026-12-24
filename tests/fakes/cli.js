@@ -11,7 +11,7 @@ if (a[0] === 'backup' && a[1] === 'create') {
   if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
   console.log(JSON.stringify({ createdAt: d.toISOString(), archivePath: r.stdout.trim(), verified: true }, null, 2));
 } else if (a[0] === 'gateway' && a[1] === 'stop') {
-  const f = process.env.FAKE_GATEWAY_PID;
+  const f = process.env.FAKE_GATEWAY_PID;   // written by the stand-in gateway once it listens
   if (f && fs.existsSync(f)) { try { process.kill(+fs.readFileSync(f, 'utf8').replace(/\D/g, '')); } catch {} fs.rmSync(f); }
   console.log('Gateway stopped.');
 } else if (a[0] === 'doctor') console.log('Doctor: nothing to do.');

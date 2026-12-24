@@ -14,8 +14,8 @@ foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter *.ps1) + @(Get-ChildIt
     $ast = & $parse ([IO.File]::ReadAllText($f.FullName)) $f.Name
     $here = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.StringConstantType -eq 'SingleQuotedHereString' }, $true)
     foreach ($h in $here) {
-        # PowerShell only: not the JavaScript, and not a piece that stops in the middle of a script.
-        if ($h.Value -notmatch '(?m)^\s*(param\(|function |\$\w+ = |try \{)' -or $h.Value -match "require\('fs'\)") { continue }
+        # PowerShell only: not the JavaScript or C#, and not a piece that stops in the middle of a script.
+        if ($h.Value -match '^using System;' -or $h.Value -notmatch '(?m)^\s*(param\(|function |\$\w+ = |try \{)' -or $h.Value -match "require\('fs'\)") { continue }
         $inner++; [void](& $parse $h.Value "$($f.Name), text at line $($h.Extent.StartLineNumber)")
     }
 }

@@ -3,18 +3,18 @@
 Invoke-Tests {
     $h = New-TestHome 'hang'; $mx = "Global\OCUT-WD-$PID"
     $stub = "`$m = New-Object Threading.Mutex(`$false, '$mx'); [void]`$m.WaitOne(); Set-Content '$h\held.txt' `$PID; Start-Sleep 600"
-    function Try-Hang($name, $path, $extra, $age, $expect) {
+    function Try-Hang($name, $path, $extra, $age, $expect, $limit = 0.1) {   # minutes; 10 for real
         Remove-Item "$h\held.txt" -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null; Set-Content $path $stub
         $p = Start-Process $ThisHost -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$path`"$extra" -PassThru -WindowStyle Hidden; [void]$script:procs.Add($p)
         while (-not (Test-Path "$h\held.txt")) { Start-Sleep -Milliseconds 100 }; Start-Sleep $age
-        Initialize-Watchdog @{ '.TotalMinutes -lt 10) { continue }' = '.TotalMinutes -lt 0.1) { continue }' }; Remove-Item $script:wdState -ErrorAction SilentlyContinue
+        Initialize-Watchdog @{ '.TotalMinutes -lt 10) { continue }' = ".TotalMinutes -lt $limit) { continue }" }; Remove-Item $script:wdState -ErrorAction SilentlyContinue
         $r = Invoke-Watchdog 18949
         Check $name ($p.HasExited -eq $expect -and (Test-Path $script:wdState) -eq $expect -and ($r.Log -match 'WATCHDOG: ended') -eq $expect) "ended $($p.HasExited)"; Stop-Server $p
     }
     # Invoke-Watchdog passes switches; the real task doesn't, and only a run without any is ever ended.
     $wd = "$h\.openclaw\gateway-watchdog.ps1"
     Try-Hang 'a stuck run is ended, and this one does its work' $wd '' 9 $true
-    Try-Hang 'a run that just started is left alone' $wd '' 0 $false
+    Try-Hang 'a run that just started is left alone' $wd '' 0 $false 10
     Try-Hang 'a snapshot the tool asked for is left alone' $wd ' -SnapshotOnly' 9 $false
     Try-Hang 'the same script elsewhere is left alone' "$h\other\gateway-watchdog.ps1" '' 9 $false
 

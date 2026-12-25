@@ -10,7 +10,7 @@ Invoke-Tests {
 
     $h = New-TestHome 'scheduled'; Initialize-Watchdog; Copy-Script 'openclaw-backup.ps1' "$h\.openclaw\openclaw-backup.ps1"; [void](Start-Server 18951); [void](Start-Server 18952 $script:posts); Set-Webhook 18952; Set-WatchdogState
     Save-Json @{ enabled = $true; every = 'daily'; hour = 0; keep = 3; copyTo = "$Root\offline" } "$h\.openclaw\upgrade-tool-backup.json"; $log = "$h\.openclaw\logs\backup.log"; $status = "$h\.openclaw\upgrade-tool-backup-status.json"
-    function Wait-Backup { $m = New-Object Threading.Mutex($false, "Global\OCUT-BK-$PID"); for ($i = 0; $i -lt 200; $i++) { Start-Sleep -Milliseconds 300; if ("$(Get-Content $log -Tail 1 -ErrorAction SilentlyContinue)" -match 'FAILED|Done in' -and $m.WaitOne(0)) { $m.ReleaseMutex(); return } }; throw "the backup didn't finish" }
+    function Wait-Backup { $m = New-Object Threading.Mutex($false, "Global\OCUT-BK-$PID"); $until = (Get-Date).AddMinutes(3); while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 300; if ("$(Get-Content $log -Tail 1 -ErrorAction SilentlyContinue)" -match 'FAILED|Done in' -and $m.WaitOne(0)) { $m.ReleaseMutex(); return } }; throw "the backup didn't finish within 3 minutes; its log ends with: $(@(Get-Content $log -Tail 3 -ErrorAction SilentlyContinue) -join ' / ')" }
     $env:FAKE_MODE = 'fail'; $r = Invoke-Watchdog 18951; Check 'due: started' ($r.Log -match 'BACKUP: started') $r.Log; Wait-Backup
     $r = Invoke-Watchdog 18951; Check 'it failed: said, with the reason' ($r.Log -match 'toast: OpenClaw backup failed - Invalid config' -and $r.Posts -match 'OpenClaw backup failed' -and $r.Log -notmatch 'started') $r.Log
     $r = Invoke-Watchdog 18951; Check 'once' (-not $r.Log -and -not $r.Posts) $r.Log

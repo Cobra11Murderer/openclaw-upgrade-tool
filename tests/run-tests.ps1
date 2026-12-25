@@ -10,7 +10,7 @@ $p7 = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinu
 if ($p7) { $hosts += $p7.Source }
 $bad = @(); $n = 0; $script:k = 0
 # Slowest first, so that none of them is left for the end.
-$slow = 'restore', 'watchdog-outages', 'watchdog-backups', 'backup', 'watchdog-speed'
+$slow = 'upgrade-back', 'upgrade-fails', 'upgrade', 'restore', 'restore-back', 'watchdog-outages', 'watchdog-backups', 'backup', 'watchdog-speed'
 $files = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter "*$Only*.test.ps1" | Sort-Object { $i = [array]::IndexOf($slow, ($_.BaseName -replace '\.test$', '')); $(if ($i -lt 0) { 99 } else { $i }) }, Name)
 $out = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) "ocut-r$PID"; New-Item -ItemType Directory -Force $out | Out-Null
 # A program a test had started, or a virus scanner, can still have the file open.

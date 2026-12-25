@@ -13,6 +13,7 @@ Invoke-Tests {
 
     Settings @{ enabled = $true; keep = 3; test = $true; copyTo = $nas }; $o = Run
     Check 'made, tested, copied, oldest deleted' ($o[-1] -eq '__BACKUP__:ok' -and (Names $b).Count -eq 3 -and (Names $nas).Count -eq 3 -and -not (Test-Path "$b\2026-01-01*")) "$($o -join ' / ')"
+    Check 'an OpenClaw that may not know the option is not given it' ((Get-Content "$h\backup-args.txt") -notmatch 'exclude')
     Check 'every database opened' ("$o" -match '\d+ files unpacked, 2 of 2 databases opened')
     Check 'other files left alone' ((Test-Path "$b\my own notes.txt") -and (Test-Path "$nas\holiday.jpg"))
     Rename-Item $nas 'nas-off'; Start-Sleep 1; $o = Run
@@ -30,10 +31,14 @@ Invoke-Tests {
     Check 'the restore test catches: renamed' ($o[-1] -eq '__BACKUP__:fail') (Why $o); Remove-Item -LiteralPath $r
     Settings @{ keep = 3; copyTo = "$h\.openclaw\inside" }; [void](Run); Check 'second folder inside .openclaw refused' ((Status).copyError -match "can't be inside") (Status).copyError
     Settings @{ keep = 3; copyTo = "$b\" }; [void](Run); Check 'same folder twice refused' ((Status).copyError -match 'same as the first') (Status).copyError
+    Settings @{ keep = 2 }; $old = (Names $b)[0]; Set-Content "$h\.openclaw\logs\upgrade-history.jsonl" "{`"id`":`"1`",`"kind`":`"upgrade`",`"backup`":`"C:\\x\\$old`"}"; $o = Run
+    Check 'the backup from before the last upgrade is never tidied up' ((Names $b).Count -eq 3 -and (Names $b)[0] -eq $old -and "$o" -match "Keeping $([regex]::Escape($old)) too") "$((Names $b) -join ' ')"
     $big = "$b\2026-12-31T04-00-00.000-06-00-openclaw-backup.tar.gz"; [IO.File]::Create($big).Close(); & fsutil.exe sparse setflag $big | Out-Null; $f = [IO.File]::OpenWrite($big); $f.SetLength(4TB); $f.Close(); (Get-Item $big).LastWriteTime = (Get-Date).AddMinutes(5)
     Settings @{ keep = 3 }; $o = Run; Check 'too little space: refused up front' ($o[-1] -eq '__BACKUP__:fail' -and (Status).error -match '^only .* GB free') (Status).error; Remove-Item $big
     $m = New-Object Threading.Mutex($false, "Global\OCUT-BK-$PID"); [void]$m.WaitOne(); $o = Run; $m.ReleaseMutex(); Check 'one at a time' ($o[-1] -eq '__BACKUP__:busy')
 
+    $doc = "$env:APPDATA\npm\node_modules\openclaw\docs\cli"; New-Item -ItemType Directory -Force $doc | Out-Null; Set-Content "$doc\backup.md" 'Use `--exclude-migration-backups` to omit them.'
+    $o = Run; Check 'one that knows it leaves out its old database copies' ($o[-1] -eq '__BACKUP__:ok' -and (Get-Content "$h\backup-args.txt") -match ' --json --exclude-migration-backups$') (Get-Content "$h\backup-args.txt")
     Settings @{ keep = 3; copyTo = $nas }; $j = "$(Run -List)" | ConvertFrom-Json
     Check 'the list knows what was tested' (@($j.backups).Count -ge 3 -and $j.secondReachable -and @($j.backups | Where-Object { $_.Tested -eq $true }).Count -ge 1)
     $u = "$(@(Run -Unpack "$b\$((Names $b)[-1])" -To "$Root\unpacked")[-1])" | ConvertFrom-Json

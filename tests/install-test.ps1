@@ -107,9 +107,9 @@ else {
     Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$oc\gateway-watchdog.ps1`"" -WindowStyle Hidden -Wait
     Check 'a run works' (Wait-For { Test-Path $state } 90)
 }
-# There's no gateway here, so a working run has to end with the state saved as "down" and why.
+# There's no OpenClaw here, so a working run ends with the state saved, and no outage in it.
 $st = $null; if (Test-Path $state) { $st = Get-Content $state -Raw | ConvertFrom-Json }
-Check 'it noticed there is no gateway' ($st -and $st.lastKnownUp -eq $false) "cause: $($st.downCauseCode)"
+Check 'it noticed that OpenClaw is not here yet, and calls that no outage' ($st -and $st.noGatewayYet -eq $true -and -not $st.downSince) "cause: $($st.downCauseCode)"
 $j = "$(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$oc\gateway-watchdog.ps1" -ImpactOnly)"
 Check 'upgrade results answer' ($j.Trim() -eq '[]') $j
 

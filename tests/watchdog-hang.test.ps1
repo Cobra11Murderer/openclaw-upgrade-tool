@@ -18,7 +18,7 @@ Invoke-Tests {
     Try-Hang 'a snapshot the tool asked for is left alone' $wd ' -SnapshotOnly' 9 $false
     Try-Hang 'the same script elsewhere is left alone' "$h\other\gateway-watchdog.ps1" '' 9 $false
 
-    Import-Function 'upgrade-gui.ps1' 'Update-WatchdogTaskAction'; function script:Log($m) {}; $script:watchdogTaskName = "OCUT switch $PID"; $script:tasks += $script:watchdogTaskName; $base = $wd -replace '\.ps1$', ''
+    . ([scriptblock]::Create((Get-ScriptText 'speedSrc'))); Import-Function 'upgrade-gui.ps1' 'Update-WatchdogTaskAction'; function script:Log($m) {}; $script:watchdogTaskName = "OCUT switch $PID"; $script:tasks += $script:watchdogTaskName; $base = $wd -replace '\.ps1$', ''
     function Old($arg) { Register-ScheduledTask -TaskName $script:watchdogTaskName -Action (New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $arg) -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)) -Settings (New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) -Force | Out-Null }
     function Now { $t = Get-ScheduledTask -TaskName $script:watchdogTaskName; "$(Split-Path $t.Actions[0].Execute -Leaf) $($t.Settings.ExecutionTimeLimit) $($t.Triggers[0].Repetition.Interval) $($t.State)" }
     Old "`"$base.vbs`""; Update-WatchdogTaskAction; Check 'an old task is switched over, schedule kept' ((Now) -eq 'conhost.exe PT10M PT5M Ready') (Now)

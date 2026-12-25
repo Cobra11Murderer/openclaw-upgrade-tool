@@ -4,9 +4,11 @@
 const fs = require('fs'), path = require('path'), zlib = require('zlib'), os = require('os'), { DatabaseSync } = require('node:sqlite');
 const [home, out, stamp, version = '2026.12.16', mode = ''] = process.argv.slice(2);
 const root = `${stamp}-openclaw-backup`, st = home + '\\.openclaw', arc = p => `${root}/payload/windows/${p[0]}/${p.slice(3)}`.replace(/\\/g, '/');
+// The live agent database's format (SQLite's user_version, in the file's header) is the backup's too.
+let format = 0; try { format = fs.readFileSync(path.join(st, 'agents', 'main', 'agent', 'openclaw-agent.sqlite')).readUInt32BE(60); } catch {}
 function db(rows) {
   const f = path.join(os.tmpdir(), `ocut-${process.pid}-${rows}.sqlite`); fs.rmSync(f, { force: true });
-  const d = new DatabaseSync(f); d.exec('create table sessions(id integer primary key, title text)');
+  const d = new DatabaseSync(f); d.exec(`create table sessions(id integer primary key, title text); pragma user_version=${rows === 50 ? format : 0}`);
   const s = d.prepare('insert into sessions(title) values(?)'); for (let i = 0; i < rows; i++) s.run(`chat ${i} of ${stamp} ` + 'x'.repeat(400));
   d.close(); const b = fs.readFileSync(f); fs.rmSync(f); return b;
 }

@@ -53,6 +53,12 @@ Behavior:
 - Scheduled backups (switched on in the upgrade tool's Backups window): starts openclaw-backup.ps1 as
   its own process when one is due and the gateway is up, and notifies once when backups or the second
   copy start failing.
+- Every half hour while the gateway is up, asks it which chat channels (Discord, Telegram, ...) are
+  connected, and notifies when one that was has been gone for 10 minutes, and when it's back: a gateway
+  that answers can still have lost Discord. The upgrade tool's Settings can turn it off.
+- Waits while the upgrade tool is at work (an upgrade, a restore, ...). If that was cut off, because the
+  PC restarted or the tool was closed, it says so and watches the gateway again.
+- On a PC where OpenClaw has no gateway yet, it waits without a word until there is one.
 - Low disk space: notifies once when the system drive has less than $LowDiskGB GB free (and again under
   2 GB), with what it was a week ago and what of OpenClaw's own could be cleared.
 - If a Discord webhook is set up in the upgrade tool's Settings, posts its alerts there too.
@@ -80,6 +86,11 @@ param(
     # has been unreachable for as long is restarted -- starting the gateway task again does
     # nothing while it's alive. 0 turns it off.
     [int]$StuckAfterMin = 15,
+    # A gateway that has its port open but didn't answer within 10 seconds is asked once more, this many
+    # seconds long: on an overloaded PC a slow answer is no outage. 0 turns the second try off.
+    [int]$SlowProbeSec = 30,
+    # Just gone down, with its port still open: asked once more at the end of the run, for up to this long (0 = off).
+    [int]$AskAgainSec = 60,
     # Early warning: seconds of main-thread stalls within 10 minutes (or one stall of 60+ s) that
     # count as "struggling" while the gateway still answers. 0 turns it off.
     [int]$StallWarnSec = 240,
@@ -102,6 +113,13 @@ param(
     # Low disk space: notify when the system drive has less than this many GB free. -1 = use the
     # upgrade tool's Settings (upgrade-tool-watchdog.json; 10 unless changed there), 0 = off.
     [int]$LowDiskGB = -1,
+    # Channels: ask the gateway this often (minutes) whether Discord and the others are connected. It takes
+    # a start of OpenClaw's command, about 7 seconds of one processor core. -1 = use the upgrade tool's
+    # Settings (upgrade-tool-watchdog.json; every 30 minutes unless switched off there), 0 = off.
+    [int]$ChannelEveryMin = -1,
+    # OpenClaw's own scheduled jobs: ask this often (minutes) whether one keeps failing. The same cost, and the
+    # same setting: -1 = every 120 minutes unless switched off there, 0 = off.
+    [int]$JobEveryMin = -1,
     # Just print the before/after comparison for every known upgrade as JSON and exit (used by the
     # upgrade tool's Uptime window). -RunsLog adds the upgrade tool's own run log as a source.
     [switch]$ImpactOnly,
@@ -193,6 +211,36 @@ if ($SpeedTest) {
     exit 0
 }
 
+# Task Scheduler starts this script like it starts the gateway: on the slow cores, with low priority (see
+# "What froze it" below). On 2026-12-24, while another program was compiling, a run that normally takes 3
+# seconds took 105, and a gateway that's down waits for it. So full speed for itself, first thing. Without
+# Add-Type, which would start the C# compiler, and that on the slow cores again.
+function Set-OwnFullSpeed {
+    $b = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object Reflection.AssemblyName 'OCSelf'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $t = $b.DefineDynamicModule('OCSelf').DefineType('OCSelf', 'Public, Class')
+    foreach ($f in @(@('SetProcessInformation', 'kernel32.dll', [bool]), @('NtSetInformationProcess', 'ntdll.dll', [int]))) {
+        $t.DefinePInvokeMethod($f[0], $f[1], 'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard, $f[2], [type[]]@([IntPtr], [int], [uint32[]], [int]),
+            [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Auto).SetImplementationFlags('PreserveSig')
+    }
+    $x = $t.CreateType(); $me = [Diagnostics.Process]::GetCurrentProcess()
+    [void]$x::SetProcessInformation($me.Handle, 4, [uint32[]]@(1, 1, 0), 12)   # never slow it down
+    $me.PriorityClass = 'Normal'; [void]$x::NtSetInformationProcess($me.Handle, 33, [uint32[]]@(2), 4); [void]$x::SetProcessInformation($me.Handle, 0, [uint32[]]@(5), 4)
+}
+try { Set-OwnFullSpeed } catch {}
+
+# Whether the process with the lock's number is the one that wrote it. After a restart of the PC, Windows can give that
+# number to any program. OpenClaw takes that one for a running gateway then, and doesn't start (its issue #160061).
+function Test-LockOwner($Born, $Lock) {
+    if (-not $Born) { return $true }
+    try { $at = [double]$Lock.startTime; if ($at -gt 1e12 -and $at -lt 1e14) { return [math]::Abs(($Born.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds - $at) -lt 5000 } } catch {}
+    try { $at = $(if ($Lock.createdAt -is [datetime]) { $Lock.createdAt } else { [datetime]::Parse("$($Lock.createdAt)", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind') }); return $Born.ToUniversalTime() -le $at.ToUniversalTime().AddSeconds(30) } catch {}
+    $true
+}
+# The node.exe that the gateway is started with, as its start file says. '' if that says nothing.
+function Get-GatewayNodePath {
+    try { $m = [regex]::Match([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\gateway.cmd"), '(?im)^\s*(?:"([^"\r\n]+\\node\.exe)"|([a-z%]\S*\\node\.exe)\s)'); if ($m.Success) { return [Environment]::ExpandEnvironmentVariables("$($m.Groups[1].Value)$($m.Groups[2].Value)") } } catch {}
+    ''
+}
 # Who holds OpenClaw's gateway state lock. Same idea as Get-GatewayLockHolder in upgrade-gui.ps1
 # (kept separate: this script must run on its own from Task Scheduler). The holder is often a
 # respawned child whose own command line is just `node --import data:...`, so the OpenClaw
@@ -206,14 +254,17 @@ function Get-LockHolder {
         try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         $lock = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
     } catch { return [pscustomobject]@{ State = 'unreadable'; Text = "lock file unreadable: $($_.Exception.Message)" } }
-    $h = [ordered]@{ State = ''; Text = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Phase = "$($lock.startupPhase)"; Kind = $null; TopPid = 0; Started = $null; Launcher = $null }
+    $h = [ordered]@{ State = ''; Text = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Phase = "$($lock.startupPhase)"; Kind = $null; TopPid = 0; Started = $null; Launcher = $null; NowIs = '' }
     $byId = @{}
     foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $byId[[int]$p.ProcessId] = $p }
     $proc = $byId[$h.Pid]
-    if (-not $proc) {
-        $h.State = 'stale'; $h.Text = "role=$($h.Role) PID $($h.Pid) (not running -- stale)"
+    if (-not $proc -or -not (Test-LockOwner $proc.CreationDate $lock)) {
+        if ($proc) { $h.NowIs = "$($proc.Name)" }
+        $h.State = 'stale'; $h.Text = "role=$($h.Role) PID $($h.Pid) ($(if ($proc) { "that number is $($proc.Name)'s now" } else { 'not running' }) -- stale)"
         return [pscustomobject]$h
     }
+    # OpenClaw 2026.12.20 leaves this on "starting" for good. One that has answered isn't.
+    if ("$($state.answered)" -eq "$($h.Pid)") { $h.Phase = '' }
     $top = $proc; $cur = $proc
     for ($i = 0; $i -lt 12 -and $cur; $i++) {
         $cl = "$($cur.CommandLine)"
@@ -252,23 +303,22 @@ function Get-DownCause($h) {
     } catch {}
     $task = $null
     try { $task = Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop } catch {
-        return & $c 'no-task' "the '$GatewayTaskName' scheduled task is missing.$disk" "Run 'openclaw gateway install' to put it back."
+        # On an overloaded PC the lookup itself can fail: that doesn't mean the task is missing.
+        if ("$($_.CategoryInfo.Category)" -eq 'ObjectNotFound') { return & $c 'no-task' "the '$GatewayTaskName' scheduled task is missing.$disk" "Run 'openclaw gateway install' to put it back." }
     }
     if ($task.State -eq 'Disabled') {
         return & $c 'task-disabled' "the gateway's scheduled task is turned off.$disk" "Turn it on in Task Scheduler, or use Diagnose & Fix."
     }
-    try {
-        $l = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)[0]
-        if ($l) {
-            $p = Get-Process -Id $l.OwningProcess -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -ne 'node') {
-                return & $c 'port-taken' "port $Port is taken by $($p.ProcessName) (PID $($p.Id)), so the gateway can't listen there.$disk" "Close that program, or move it to another port."
-            }
-            return & $c 'frozen' "the gateway is listening on port $Port but not answering -- busy or frozen.$disk" "The watchdog restarts a gateway that stays like this for $StuckAfterMin min."
+    if (Test-PortListening) {
+        # Only for the name: Get-NetTCPConnection is slow, and on an overloaded PC it can fail.
+        $p = $null; try { $p = Get-Process -Id (@(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)[0].OwningProcess) -ErrorAction Stop } catch {}
+        if ($p -and $p.ProcessName -ne 'node') {
+            return & $c 'port-taken' "port $Port is taken by $($p.ProcessName) (PID $($p.Id)), so the gateway can't listen there.$disk" "Close that program, or move it to another port."
         }
-    } catch {}
+        return & $c 'frozen' "the gateway is listening on port $Port but not answering -- busy or frozen.$(Get-JamText)$disk" "The watchdog restarts a gateway that stays like this for $StuckAfterMin min."
+    }
     switch ($h.State) {
-        'stale' { return & $c 'stale-lock' "a gateway lock left behind by a process that's gone (PID $($h.Pid)).$disk" "The watchdog removes it." }
+        'stale' { return & $c 'stale-lock' "a gateway lock left behind by a process that's gone (PID $($h.Pid)$(if ($h.NowIs) { "; Windows has given that number to $($h.NowIs) since, which OpenClaw takes for a running gateway" })).$disk" "The watchdog removes it." }
         'blocker' {
             $pn = try { (Get-Process -Id $h.Pid -ErrorAction Stop).ProcessName } catch { 'a process' }
             $who = if ($h.Kind) { "the OpenClaw command 'openclaw $($h.Kind)' (PID $($h.Pid))" } else { "$pn (PID $($h.Pid))" }
@@ -276,12 +326,15 @@ function Get-DownCause($h) {
             return & $c 'blocked' "$who is holding the gateway's lock$from.$disk" "The watchdog stops it after $UnblockAfterMin min."
         }
         'gateway' {
+            if ("$($state.answered)" -eq "$($h.Pid)") { return & $c 'frozen' "the gateway process (PID $($h.Pid)) still runs, but doesn't listen on port $Port any more.$disk" "The watchdog restarts a gateway that stays like this for $StuckAfterMin min." }
             $age = if ($h.Started) { " for {0:N0} min" -f ((Get-Date) - $h.Started).TotalMinutes } else { '' }
             $phase = if ($h.Phase) { " (phase: $($h.Phase))" } else { '' }
             return & $c 'starting' "the gateway process (PID $($h.Pid)) has been starting$age$phase and isn't answering yet.$disk" "Start-ups here can take 10-20 minutes."
         }
         'unreadable' { return & $c 'lock-unreadable' "the gateway's lock file can't be read ($($h.Text)).$disk" '' }
     }
+    $exe = Get-GatewayNodePath
+    if ($exe -and -not (Test-Path -LiteralPath $exe)) { return & $c 'node-gone' "the Node.js that it's set to use is gone ($exe).$disk" "Run 'openclaw gateway install --force' in a terminal window: that writes the gateway's start file anew." }
     $last = ''
     try {
         $i = $task | Get-ScheduledTaskInfo
@@ -292,6 +345,13 @@ function Get-DownCause($h) {
     }
     & $c 'not-running' "no gateway process is running.$last$disk" "The watchdog starts it at $restartAfterMin min."
 }
+
+# Threads waiting for a processor: when they pile up, everything is slow, also with much of the processor free.
+function Get-JamText {
+    try { $n = [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_System -Property ProcessorQueueLength -OperationTimeoutSec 15 -ErrorAction Stop).ProcessorQueueLength; if ($n -ge 2 * [Environment]::ProcessorCount) { return " This PC is overloaded: $n threads are waiting for a processor." } } catch {}
+    ''
+}
+function Test-PortListening { foreach ($l in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) { if ($l.Port -eq $Port) { return $true } }; $false }
 
 function Test-GatewayPortOpen {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -345,7 +405,7 @@ function New-GatewaySnapshot([string]$Why, [bool]$Always) {
     $s.Add("")
     $s.Add("== Machine ==")
     try {
-        $os = Get-CimInstance Win32_OperatingSystem
+        $os = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory, TotalVisibleMemorySize, LastBootUpTime
         $s.Add(("Free RAM {0:N1} of {1:N1} GB; last boot {2}" -f ($os.FreePhysicalMemory / 1MB), ($os.TotalVisibleMemorySize / 1MB), $os.LastBootUpTime))
     } catch {}
     $s.Add("")
@@ -442,15 +502,40 @@ function Get-EventNames($e) {
     }
     [pscustomobject]@{ To = $to -join ' and '; From = $from -join ' and '; Change = $chg -join ', '; Both = ($to.Count -gt 1); Count = $to.Count }
 }
+# An error's text without what changes from one time to the next: colours, numbers and the end of a long one.
+function Get-ErrorKey([string]$Msg) { $k = ($Msg -replace '\\u(001|#)b\[[#\d;]*m', '' -replace '\d+', '#').Trim(); if ($k.Length -gt 100) { $k = $k.Substring(0, 100) }; $k }
+# Kinds of error that OpenClaw only logs since a change: in the days after it, but on no day before it. Whole
+# days, as the day itself has both versions in it, and only with three days or more to compare with. Once or
+# twice is no pattern. OpenClaw also logs the progress of a backup as errors.
+function Get-NewErrors($d, [datetime]$Start, [datetime]$End, [datetime]$Until) {
+    $old = @($d.Days | Where-Object { $_.Hours -gt 0 -and $_.Date -lt $Start.Date -and $_.Date -ge $Start.Date.AddDays(-60) }); if ($old.Count -lt 3) { return }
+    $new = @($d.Days | Where-Object { $_.Hours -gt 0 -and $_.Date -gt $End.Date -and ($_.Date -lt $Until.Date -or $Until -gt (Get-Date).AddMinutes(-5)) })
+    $least = [int]($old | Measure-Object Least -Maximum).Maximum; $sum = @{}; $most = @{}
+    foreach ($day in $new) { foreach ($k in $day.Kinds.Keys) { $n = $day.Kinds[$k]; $sum[$k] = [int]$sum[$k] + $n; if ($n -gt [int]$most[$k]) { $most[$k] = $n } } }
+    foreach ($k in @($sum.Keys | Sort-Object { -$sum[$_] }, { $_ })) {
+        if ($sum[$k] -lt 3 -or $most[$k] -le $least -or $k -match '^Backup progress:|^\?$' -or @($old | Where-Object { $_.Kinds.ContainsKey($k) }).Count) { continue }
+        [pscustomobject]@{ Msg = $k; Count = $sum[$k] }
+    }
+}
 function Get-ImpactData {
     $d = @{ Outages = New-Object System.Collections.ArrayList; Stalls = New-Object System.Collections.ArrayList
-            Starts = New-Object System.Collections.ArrayList; Days = New-Object System.Collections.ArrayList }
+            Starts = New-Object System.Collections.ArrayList; Days = New-Object System.Collections.ArrayList; Load = @{} }
+    # Outages the user took out of the count in the upgrade tool's Uptime window.
+    $skip = @(try { (Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-uptime.json" -Raw -ErrorAction Stop | ConvertFrom-Json).ignored | Where-Object { $_ } | ForEach-Object { [datetime]$_ } } catch {})
+    # How busy the PC was (since v1.20.0), by minute.
+    $lh = "$logDir\pc-load.csv"
+    if (Test-Path -LiteralPath $lh -PathType Leaf) {
+        foreach ($line in @([IO.File]::ReadAllLines($lh) | Select-Object -Skip 1)) { $p = $line -split ','; try { $d.Load[[datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm', $impactCulture)] = [double]$p[1] } catch {} }
+    }
+    # On average while a gateway started. $null if not known.
+    $busyAt = { param([datetime]$From, [datetime]$To) $n = 0; $s = 0.0; for ($t = $From.Date.AddMinutes([math]::Floor($From.TimeOfDay.TotalMinutes) - 1); $t -le $To.AddMinutes(1); $t = $t.AddMinutes(1)) { if ($d.Load.ContainsKey($t)) { $s += $d.Load[$t]; $n++ } }; $(if ($n) { $s / $n }) }
     foreach ($f in @(Get-ChildItem $logDir -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue)) {
         foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
             if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] RECOVERED: .*down since (.+?)\)\.?$') {
                 try {
                     $end = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $impactCulture)
                     $start = [datetime]::Parse($Matches[2], $impactCulture)
+                    if (@($skip | Where-Object { [math]::Abs(($_ - $start).TotalSeconds) -le 90 }).Count) { continue }
                     [void]$d.Outages.Add([pscustomobject]@{ Start = $start; End = $end })
                 } catch {}
             }
@@ -460,14 +545,16 @@ function Get-ImpactData {
     if (Test-Path -LiteralPath $sh -PathType Leaf) {
         foreach ($line in @([IO.File]::ReadAllLines($sh) | Select-Object -Skip 1)) {
             $p = $line -split ','
-            try { [void]$d.Stalls.Add([pscustomobject]@{ T = [datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm', $impactCulture); Sec = [double]$p[1] }) } catch {}
+            try { $t0 = [datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm', $impactCulture); $busy = $null   # written by the same run, up to a few minutes after pc-load.csv
+                if ($d.Load.Count) { foreach ($m in 0, -1, -2, -3) { $k = $t0.AddMinutes($m); if ($d.Load.ContainsKey($k)) { $busy = $d.Load[$k]; break } } }
+                [void]$d.Stalls.Add([pscustomobject]@{ T = $t0; Sec = [double]$p[1]; Busy = $busy }) } catch {}
         }
     }
     $su = "$logDir\startup-history.csv"
     if (Test-Path -LiteralPath $su -PathType Leaf) {
         foreach ($line in @([IO.File]::ReadAllLines($su) | Select-Object -Skip 1)) {
             $p = $line -split ','
-            try { [void]$d.Starts.Add([pscustomobject]@{ T = [datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm:ss', $impactCulture); Sec = [double]$p[1] }) } catch {}
+            try { $t0 = [datetime]::ParseExact($p[0], 'yyyy-MM-ddTHH:mm:ss', $impactCulture); [void]$d.Starts.Add([pscustomobject]@{ T = $t0; Sec = [double]$p[1]; Busy = $(if ($d.Load.Count) { & $busyAt $t0.AddSeconds(-[double]$p[1]) $t0.AddMinutes(4) }) }) } catch {}
         }
     }
     if (Test-Path -LiteralPath "$logDir\daily" -PathType Container) {
@@ -475,7 +562,11 @@ function Get-ImpactData {
             try {
                 $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
                 $hrs = if ($j.firstAt -and $j.lastAt) { ([datetime]$j.lastAt - [datetime]$j.firstAt).TotalHours } else { 0 }
-                [void]$d.Days.Add([pscustomobject]@{ Date = [datetime]::ParseExact($j.date, 'yyyy-MM-dd', $impactCulture); Errors = [double]$j.errors.count; Hours = $hrs })
+                $kinds = @{}; $least = 0; $top = @($j.errors.top | Where-Object { $_ -and $_.msg })
+                foreach ($e in $top) { $k = Get-ErrorKey $e.msg; $kinds[$k] = [int]$kinds[$k] + [int]$e.count }
+                # Only the most frequent kinds are listed (8 until v1.21.0): one that isn't can still have come up as often as the last of them.
+                if ($top.Count -and $(if ($null -ne $j.errors.kinds) { [int]$j.errors.kinds -gt $top.Count } else { $top.Count -ge 8 })) { $least = [int]($top | ForEach-Object { [int]$_.count } | Measure-Object -Minimum).Minimum }
+                [void]$d.Days.Add([pscustomobject]@{ Date = [datetime]::ParseExact($j.date, 'yyyy-MM-dd', $impactCulture); Errors = [double]$j.errors.count; Hours = $hrs; Kinds = $kinds; Least = $least })
             } catch {}
         }
     }
@@ -489,11 +580,15 @@ function Get-ImpactWindow($d, [datetime]$A, [datetime]$B) {
         $e = if ($o.End -lt $B) { $o.End } else { $B }
         if ($e -gt $s) { $n++; $down += ($e - $s).TotalMinutes }
     }
-    $ss = 0.0; $sn = 0
-    foreach ($s in $d.Stalls) { if ($s.T -gt $A -and $s.T -le $B) { $ss += $s.Sec; $sn++ } }
-    $st = @($d.Starts | Where-Object { $_.T -ge $A -and $_.T -lt $B } | ForEach-Object { $_.Sec } | Sort-Object)
-    $med = $null
-    if ($st.Count) { $med = if ($st.Count % 2) { $st[[math]::Floor($st.Count / 2)] } else { ($st[$st.Count / 2 - 1] + $st[$st.Count / 2]) / 2 } }
+    # "Calm": while other programs used less than 40% of the processor.
+    $ss = 0.0; $sn = 0; $cs = 0.0; $cn = 0
+    foreach ($s in $d.Stalls) { if ($s.T -gt $A -and $s.T -le $B) { $ss += $s.Sec; $sn++; if ($null -ne $s.Busy -and $s.Busy -lt 40) { $cs += $s.Sec; $cn++ } } }
+    $in = @($d.Starts | Where-Object { $_.T -ge $A -and $_.T -lt $B })
+    $median = { param($v) $v = @($v | Sort-Object); $(if ($v.Count) { $(if ($v.Count % 2) { $v[[math]::Floor($v.Count / 2)] } else { ($v[$v.Count / 2 - 1] + $v[$v.Count / 2]) / 2 }) }) }
+    $st = @($in | ForEach-Object { $_.Sec }); $med = & $median $st
+    $calm = @($in | Where-Object { $null -ne $_.Busy -and $_.Busy -lt 40 } | ForEach-Object { $_.Sec })
+    $ln = 0; $ls = 0.0; $lb = 0
+    foreach ($t in $d.Load.Keys) { if ($t -gt $A -and $t -le $B) { $ln++; $ls += $d.Load[$t]; if ($d.Load[$t] -ge 40) { $lb++ } } }
     # Errors: whole days only (the day of the change has both versions in it).
     $eSum = 0.0; $eHrs = 0.0; $eDays = 0
     foreach ($day in $d.Days) { if ($day.Date -gt $A.Date -and $day.Date -lt $B.Date -and $day.Hours -gt 0) { $eSum += $day.Errors; $eHrs += $day.Hours; $eDays++ } }
@@ -503,8 +598,10 @@ function Get-ImpactWindow($d, [datetime]$A, [datetime]$B) {
         OutagesPerDay = if ($hours -ge 12) { [math]::Round($n / ($hours / 24), 2) } else { $null }
         UptimePct = if ($hours -ge 12) { [math]::Round([math]::Max(0.0, 100 * (1 - $down / ($hours * 60))), 2) } else { $null }
         FrozenPerHour = if ($sn -ge 24) { [math]::Round($ss / ($sn * 5 / 60)) } else { $null }   # 2+ hours of samples
+        FrozenCalm = if ($cn -ge 24) { [math]::Round($cs / ($cn * 5 / 60)) } else { $null }
         StallHours = [math]::Round($sn * 5 / 60, 1)
-        Startups = $st.Count; StartupMedianSec = $med
+        Startups = $st.Count; StartupMedianSec = $med; StartupCalm = (& $median $calm)
+        BusyPct = if ($ln -ge 24 -and $ln -ge $sn / 2) { [math]::Round($ls / $ln) } else { $null }; BusyRuns = $lb
         ErrorsPerDay = if ($eHrs -ge 12) { [math]::Round($eSum / $eHrs * 24) } else { $null }
         ErrorDays = $eDays
     }
@@ -512,19 +609,27 @@ function Get-ImpactWindow($d, [datetime]$A, [datetime]$B) {
 function Format-ImpactSec($s) { if ($null -eq $s) { 'n/a' } else { "{0}m {1:00}s" -f [math]::Floor($s / 60), ([math]::Round($s) % 60) } }
 # One line per measure: before -> after, and whether that's better. A change under 15% (or under
 # the measure's own noise floor) counts as about the same.
+# On 2026-12-24 this called OpenClaw 2026.12.17 "worse", after days of compiling and testing on this PC. So
+# freezes and start-ups are compared for the times the PC wasn't busy, if both sides have enough of those;
+# otherwise a change that a busier (or less busy) PC could explain doesn't count for or against the version.
 function Compare-ImpactWindows($b, $a) {
     $rows = New-Object System.Collections.ArrayList
     $defs = @(
-        @{ Name = 'Start-up time'; Key = 'StartupMedianSec'; Min = 30; Fmt = { param($v) Format-ImpactSec $v }; Lower = $true; Good = 'faster'; Bad = 'slower' }
-        @{ Name = 'Frozen time'; Key = 'FrozenPerHour'; Min = 10; Fmt = { param($v) "$v s/h" }; Lower = $true; Good = 'less'; Bad = 'more' }
+        @{ Name = 'Start-up time'; Key = 'StartupMedianSec'; Calm = 'StartupCalm'; Min = 30; Fmt = { param($v) Format-ImpactSec $v }; Lower = $true; Good = 'faster'; Bad = 'slower' }
+        @{ Name = 'Frozen time'; Key = 'FrozenPerHour'; Calm = 'FrozenCalm'; Min = 10; Fmt = { param($v) "$v s/h" }; Lower = $true; Good = 'less'; Bad = 'more' }
         @{ Name = 'Outages'; Key = 'OutagesPerDay'; Min = 0.3; Fmt = { param($v) "{0:N1}/day" -f $v }; Lower = $true; Good = 'fewer'; Bad = 'more' }
         @{ Name = 'Uptime'; Key = 'UptimePct'; Min = 0.5; Fmt = { param($v) "{0:N1}%" -f $v }; Lower = $false; Good = 'higher'; Bad = 'lower' }
-        @{ Name = 'Errors'; Key = 'ErrorsPerDay'; Min = 20; Fmt = { param($v) "{0:N0}/day" -f $v }; Lower = $true; Good = 'fewer'; Bad = 'more' }
+        @{ Name = 'Errors'; Key = 'ErrorsPerDay'; Min = 20; Fmt = { param($v) "{0:N0}/day" -f $v }; Lower = $true; Good = 'fewer'; Bad = 'more'; Own = $true }
     )
+    $known = $null -ne $b.BusyPct -and $null -ne $a.BusyPct
+    $busier = $(if (-not $known -or [math]::Abs($a.BusyPct - $b.BusyPct) -lt 10) { 0 } elseif ($a.BusyPct -gt $b.BusyPct) { 1 } else { -1 })
+    $moot = 0; $unsure = $false
     foreach ($m in $defs) {
-        $bv = $b.($m.Key); $av = $a.($m.Key)
+        $key = $m.Key; $name = $m.Name; $calm = $false
+        if ($m.Calm -and $null -ne $b.($m.Calm) -and $null -ne $a.($m.Calm) -and ($b.BusyRuns + $a.BusyRuns)) { $key = $m.Calm; $calm = $true; $name += ' (PC not busy)' }
+        $bv = $b.$key; $av = $a.$key
         if ($null -eq $bv -or $null -eq $av) {
-            [void]$rows.Add([pscustomobject]@{ Name = $m.Name; Before = $(if ($null -eq $bv) { 'n/a' } else { & $m.Fmt $bv })
+            [void]$rows.Add([pscustomobject]@{ Name = $name; Before = $(if ($null -eq $bv) { 'n/a' } else { & $m.Fmt $bv })
                                                After = $(if ($null -eq $av) { 'n/a' } else { & $m.Fmt $av }); Change = 'not enough data'; Score = 0 })
             continue
         }
@@ -535,12 +640,21 @@ function Compare-ImpactWindows($b, $a) {
             $score = if (($diff -lt 0) -eq $m.Lower) { 1 } else { -1 }
         }
         $change = if ($score -gt 0) { $m.Good } elseif ($score -lt 0) { $m.Bad } else { 'about the same' }
-        [void]$rows.Add([pscustomobject]@{ Name = $m.Name; Before = (& $m.Fmt $bv); After = (& $m.Fmt $av); Change = $change; Score = $score })
+        if ($score -and -not $m.Own -and -not $calm) {
+            if ($score -eq -$busier) { $change += ", but the PC was $(if ($busier -gt 0) { 'busier' } else { 'less busy' })"; $score = 0; $moot++ }
+            elseif (-not $known) { $unsure = $true }
+        }
+        [void]$rows.Add([pscustomobject]@{ Name = $name; Before = (& $m.Fmt $bv); After = (& $m.Fmt $av); Change = $change; Score = $score })
     }
     $rated = @($rows | Where-Object { $_.Change -ne 'not enough data' })
     $good = @($rated | Where-Object { $_.Score -gt 0 }).Count; $bad = @($rated | Where-Object { $_.Score -lt 0 }).Count
-    $verdict = if (-not $rated.Count) { 'not enough data yet' } elseif ($good -and -not $bad) { 'better' } elseif ($bad -and -not $good) { 'worse' } elseif ($good -and $bad) { 'mixed' } else { 'about the same' }
-    [pscustomobject]@{ Verdict = $verdict; Rows = @($rows) }
+    $verdict = if (-not $rated.Count) { 'not enough data yet' } elseif ($good -and -not $bad) { 'better' } elseif ($bad -and -not $good) { 'worse' } elseif ($good -and $bad) { 'mixed' }
+               elseif ($moot) { "can't tell, the PC was $(if ($busier -gt 0) { 'busier' } else { 'less busy' })" } else { 'about the same' }
+    if ($null -ne $b.BusyPct -or $null -ne $a.BusyPct) {
+        $f = { param($v) $(if ($null -eq $v) { 'not known' } else { "$v%" }) }
+        [void]$rows.Add([pscustomobject]@{ Name = 'Other programs'; Before = (& $f $b.BusyPct); After = (& $f $a.BusyPct); Change = 'of the processor, on average'; Score = 0 })
+    }
+    [pscustomobject]@{ Verdict = $verdict; Rows = @($rows); Unsure = $unsure; Moot = $moot }
 }
 # -Only: just the event with that index (the default is all of them).
 function Get-UpgradeImpact([int]$Only = -1) {
@@ -560,16 +674,20 @@ function Get-UpgradeImpact([int]$Only = -1) {
         $after = Get-ImpactWindow $d $e.End $aB
         $cmp = Compare-ImpactWindows $before $after
         $changed = @($cmp.Rows | Where-Object { $_.Score -ne 0 } | ForEach-Object { "$($_.Name.ToLower()) $($_.Before) -> $($_.After) ($($_.Change))" })
+        $fresh = @(Get-NewErrors $d $e.At $e.End $aB | Select-Object -First 10)
         $detail = ''
         if ($changed) { $detail = (($changed -join '; ').Substring(0, 1).ToUpper()) + (($changed -join '; ').Substring(1)) + '.' }
+        elseif ($cmp.Moot) { $detail = "$((@($cmp.Rows | Where-Object { $_.Change -match ', but the PC was' } | ForEach-Object { "$($_.Name) $($_.Before) -> $($_.After)" })) -join '; '). Other programs used $($before.BusyPct)% of the processor before and $($after.BusyPct)% since, which can explain that." }
         elseif ($cmp.Verdict -ne 'not enough data yet') { $detail = 'No real change in start-up time, freezes, outages or errors.' }
+        if ($cmp.Unsure) { $detail += " How busy the PC was wasn't recorded for all of that time, so that could be the reason too." }
+        if ($fresh) { $detail = "$detail $(if ($fresh.Count -eq 1) { 'One kind of error is' } else { "$($fresh.Count) kinds of error are" }) new since then (see Upgrade Results).".Trim() }
         if ($nm.Both) { $detail = "$detail $(if ($nm.Count -gt 2) { 'All of them changed within a day, so any of them' } else { 'Both changed within a day, so either' }) could be the reason.".Trim() }
         $summary = "$($nm.To.Substring(0, 1).ToUpper() + $nm.To.Substring(1))$(if ($nm.From) { " vs $($nm.From)" }) after {0:N1} days$(if ($cut) { ' (until the next change)' }): {1}. {2}" -f $after.Days, $cmp.Verdict, $detail
         $oc = $e.Changes['openclaw']; $nd = $e.Changes['node']; $sp = $e.Changes['speed']
         [pscustomobject]@{
             Version = $(if ($oc) { $oc.To } elseif ($nd) { "Node $($nd.To)" } else { "$($sp.To) speed" }); From = $(if ($oc) { $oc.From } elseif ($nd) { $(if ($nd.From) { "Node $($nd.From)" } else { '' }) } else { "$($sp.From) speed" })
             At = $e.At.ToString('yyyy-MM-ddTHH:mm:ss'); Name = $nm.To.Substring(0, 1).ToUpper() + $nm.To.Substring(1); Change = $nm.Change; Both = $nm.Both; Cut = $cut
-            Verdict = $cmp.Verdict; Summary = $summary.Trim(); Detail = $detail; Rows = $cmp.Rows; Before = $before; After = $after
+            Verdict = $cmp.Verdict; Summary = $summary.Trim(); Detail = $detail; Rows = $cmp.Rows; NewErrors = $fresh; Before = $before; After = $after
         }
     }
 }
@@ -1080,7 +1198,7 @@ function Get-LogDigest([string]$Path) {
             $errCount++
             $msg = if ($line -match '^\{"0":"(?:[^"\\]|\\.)*","1":"((?:[^"\\]|\\.)*)"') { $Matches[1] }
                    elseif ($line -match '^\{"0":"((?:[^"\\]|\\.)*)"') { $Matches[1] } else { '?' }
-            $msg = ($msg -replace '\\"', '"' -replace '\d+', '#')
+            $msg = ($msg -replace '\\u001b\[[\d;]*m', '' -replace '\\"', '"' -replace '\d+', '#')
             if ($msg.Length -gt 140) { $msg = $msg.Substring(0, 140) }
             $errs[$msg] = [int]$errs[$msg] + 1
         }
@@ -1099,8 +1217,8 @@ function Get-LogDigest([string]$Path) {
         hotSpots    = @($hot.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 |
                         ForEach-Object { [ordered]@{ frame = $_.Key; sec = [math]::Round($_.Value, 1); pct = if ($hotTotal) { [math]::Round(100 * $_.Value / $hotTotal) } else { 0 } } })
         starts      = @($starts)
-        errors      = [ordered]@{ count = $errCount; warnCount = $warnCount
-                                  top = @($errs.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 8 |
+        errors      = [ordered]@{ count = $errCount; warnCount = $warnCount; kinds = $errs.Count
+                                  top = @($errs.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 60 |
                                           ForEach-Object { [ordered]@{ msg = $_.Key; count = $_.Value } }) }
     }
 }
@@ -1265,7 +1383,27 @@ namespace OCWatch {
   }
 }
 '@
-function Initialize-Native { if (-not ('OCWatch.Native' -as [type])) { Add-Type -TypeDefinition $nativeSrc } }
+# Compiled once and kept: the compiler is a program of its own, which runs on the slow cores, every 5 minutes.
+function Initialize-Native {
+    if ('OCWatch.Native' -as [type]) { return }
+    $dll = $null; $new = $null
+    try {
+        $dir = "$env:USERPROFILE\.openclaw\cache\upgrade-tool"
+        $id = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($nativeSrc))).Replace('-', '').Substring(0, 16)
+        $name = "watchdog-$($PSVersionTable.PSVersion.Major)-"; $dll = "$dir\$name$id.dll"
+        if (-not (Test-Path -LiteralPath $dll)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $new = "$dir\new-$PID.dll"; Add-Type -TypeDefinition $nativeSrc -OutputAssembly $new -OutputType Library; Move-Item -LiteralPath $new -Destination $dll -Force
+            Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -like "$name*.dll" -and $_.Name -ne "$name$id.dll" } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        Add-Type -LiteralPath $dll
+        if (-not ('OCWatch.Native' -as [type])) { throw 'not in there' }
+    } catch {
+        # Damaged, or this PC doesn't allow it: as before.
+        foreach ($f in $dll, $new) { if ($f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
+        if (-not ('OCWatch.Native' -as [type])) { Add-Type -TypeDefinition $nativeSrc }
+    }
+}
 
 # The gateway's process, from its lock file. 0 if there's none.
 function Get-GatewayPid {
@@ -1273,7 +1411,10 @@ function Get-GatewayPid {
         $fs = [System.IO.File]::Open($lockPath, 'Open', 'Read', 'ReadWrite, Delete')
         try { $raw = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         $l = $raw.Substring(0, $raw.LastIndexOf('}') + 1) | ConvertFrom-Json
-        if ("$($l.role)" -eq 'gateway' -and (Get-Process -Id ([int]$l.pid) -ErrorAction Stop).ProcessName -eq 'node') { return [int]$l.pid }
+        if ("$($l.role)" -eq 'gateway') {
+            $p = Get-Process -Id ([int]$l.pid) -ErrorAction Stop; $born = $null; try { $born = $p.StartTime } catch {}
+            if ($p.ProcessName -eq 'node' -and (Test-LockOwner $born $l)) { return [int]$l.pid }
+        }
     } catch {}
     0
 }
@@ -1295,6 +1436,13 @@ function Save-CpuSnapshot($Procs, [datetime]$At, $CoreTimes) {
     $l.Add((@($At.ToUniversalTime().Ticks.ToString()) + @($CoreTimes | Where-Object { $null -ne $_ } | ForEach-Object { ([double]$_).ToString('F1', [Globalization.CultureInfo]::InvariantCulture) })) -join ',')
     foreach ($p in $Procs) { if ($p.Id -eq 0 -or $p.Cpu -ge 0.5) { $l.Add([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0},{1},{2:F1},{3},{4}', $p.Id, $p.Started, $p.Cpu, $p.HardFaults, $p.Name)) } }
     [IO.File]::WriteAllLines($cpuFile, $l)
+}
+# How busy other programs kept the PC, in per cent of its processor: one line per run.
+$loadHistoryFile = "$logDir\pc-load.csv"
+function Add-LoadHistory([double]$Busy, [datetime]$At) {
+    if (-not (Test-Path -LiteralPath $loadHistoryFile)) { Set-Content -LiteralPath $loadHistoryFile -Value 'time,busyPercent' -Encoding ASCII }
+    Add-Content -LiteralPath $loadHistoryFile -Value ("{0},{1}" -f $At.ToString('yyyy-MM-ddTHH:mm'), [math]::Round([math]::Max(0, $Busy))) -Encoding ASCII
+    if ((Get-Item -LiteralPath $loadHistoryFile).Length -gt 2MB) { $all = [IO.File]::ReadAllLines($loadHistoryFile); [IO.File]::WriteAllLines($loadHistoryFile, @($all[0]) + @($all | Select-Object -Last 50000)) }
 }
 function Read-CpuSnapshot {
     if (-not (Test-Path -LiteralPath $cpuFile)) { return $null }
@@ -1474,6 +1622,9 @@ function Get-FolderGB([string]$Path) {
 function Get-ClearableSpace {
     $l = @()
     $l += [pscustomobject]@{ Name = "npm's download cache"; How = 'Clear Cache'; GB = Get-FolderGB "$env:LOCALAPPDATA\npm-cache" }
+    $old = 0.0
+    foreach ($d in @(Get-ChildItem -LiteralPath "$env:APPDATA\npm", "$env:APPDATA\npm\node_modules" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\.openclaw(-previous|\.package-backup-|\.update-stage-)' })) { $old += Get-FolderGB $d.FullName }
+    $l += [pscustomobject]@{ Name = 'old copies of OpenClaw'; How = 'Clear Cache'; GB = $old }
     $l += [pscustomobject]@{ Name = 'OpenClaw backups'; How = 'Backups'; GB = Get-FolderGB "$env:USERPROFILE\OpenClawBackups" }
     foreach ($d in @(Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(\.openclaw-before-restore-|OpenClawRestore-)' })) { $l += [pscustomobject]@{ Name = "$($d.Name), left by a restore"; How = 'delete it if all is well'; GB = Get-FolderGB $d.FullName } }
     $cmd = "$env:USERPROFILE\.openclaw\gateway.cmd"
@@ -1535,11 +1686,122 @@ function Test-BackupDue($Cfg, $Status, [datetime]$Now) {
 # The version of the node.exe that gateway.cmd names (or the one on PATH), from the file itself:
 # nothing is run. '' if there isn't one.
 function Get-GatewayNodeVersion {
-    $exe = ''
-    $cmd = "$env:USERPROFILE\.openclaw\gateway.cmd"
-    if (Test-Path -LiteralPath $cmd) { if ((Get-Content -LiteralPath $cmd -Raw) -match '(?im)^\s*"([^"\r\n]+\\node\.exe)"') { $exe = $Matches[1] } }
+    $exe = Get-GatewayNodePath
     if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { $c = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; $exe = $(if ($c) { $c.Source } else { '' }) }
     if ($exe -and "$((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion)" -match '^\d+\.\d+\.\d+') { $Matches[0] } else { '' }
+}
+
+# --- Channels ------------------------------------------------------------------------------------
+# The functions up to Update-Channels are the same as in upgrade-gui.ps1 ($channelSrc) -- keep them in step (a test compares them).
+function Start-ChannelStatus([int]$Port = 18789, [string]$Ask = 'channels status') {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { $a = $c.BeginConnect('127.0.0.1', $Port, $null, $null); if (-not ($a.AsyncWaitHandle.WaitOne(1000) -and $c.Connected)) { return $null } } catch { return $null } finally { $c.Close() }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo 'cmd.exe', "/d /c openclaw $Ask --json 2>nul"
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    try { $p = [System.Diagnostics.Process]::Start($psi); [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync() } } catch { $null }
+}
+function ConvertFrom-ChannelStatus([string]$Text) {
+    try { $j = $Text.Substring($Text.IndexOf('{')) | ConvertFrom-Json } catch { return $null }
+    if ($j.gatewayReachable -eq $false -or $j.configOnly -or -not $j.channelAccounts) { return $null }
+    $all = @(foreach ($p in $j.channelAccounts.PSObject.Properties) {
+        $label = "$($j.channelLabels.($p.Name))"; if (-not $label) { $label = $p.Name }
+        $on = @(@($p.Value) | Where-Object { $_ -and $_.enabled -ne $false -and $_.configured -ne $false })
+        foreach ($a in $on) {
+            $ok = $a.running -eq $true -and $a.connected -ne $false -and "$($a.lifecycle)" -notin 'blocked', 'stopped'
+            $why = ConvertTo-ShortReason "$($a.lastError)"
+            if (-not $why) { $why = $(if ($a.running -ne $true) { "it isn't running" } else { 'no connection' }) }
+            [pscustomobject]@{ Id = "$($p.Name)/$($a.accountId)"; Name = $label + $(if ($on.Count -gt 1) { " ($($a.accountId))" }); Ok = $ok; Busy = $a.busy -eq $true; Why = $(if ($ok) { '' } else { $why }) }
+        }
+    })
+    [pscustomobject]@{ Accounts = $all }
+}
+function Read-StatusText($Run, [int]$MaxSec = 60) {
+    if (-not $Run) { return '' }
+    $done = $false; try { $done = $Run.Out.Wait($MaxSec * 1000) } catch {}
+    if (-not $done) { try { & taskkill.exe /T /F /PID $Run.P.Id 2>$null | Out-Null } catch {}; return '' }
+    $Run.Out.Result
+}
+function Complete-ChannelStatus($Run, [int]$MaxSec = 60) { ConvertFrom-ChannelStatus (Read-StatusText $Run $MaxSec) }
+# What can be shown of an error: an address can hold a bot's token (Telegram's do), and so can any long word.
+function ConvertTo-ShortReason([string]$Text) {
+    $t = "$(@($Text -split "`r?`n" | Where-Object { $_.Trim() })[0])".Trim() -replace '\w+://\S+', '(address)' -replace '[\w.:~+/=-]{24,}', '(...)'
+    if ($t.Length -gt 160) { $t.Substring(0, 157) + '...' } else { $t }
+}
+# OpenClaw's own scheduled jobs, from 'openclaw cron list --all'. Trouble is '' for a job that's fine, and otherwise
+# what to say after its name. Failing once is no trouble: OpenClaw tries again by itself. $null = it couldn't say.
+function ConvertFrom-JobList([string]$Text) {
+    try { $j = $Text.Substring($Text.IndexOf('{')) | ConvertFrom-Json } catch { return $null }
+    if (-not $j.PSObject.Properties['jobs']) { return $null }
+    $all = @(foreach ($x in @($j.jobs | Where-Object { $_ })) {
+        $s = $x.state; $n = [int]$s.consecutiveErrors; $why = ConvertTo-ShortReason "$($s.lastError)"; $say = ''
+        if ($x.enabled -eq $false) {
+            if (-not $s.autoDisabled) { continue }   # switched off by the user, or a one-time job that's done
+            $say = "was switched off by OpenClaw$(if ("$($s.autoDisabled.reason)" -eq 'schedule-errors') { ", because it can't work out when to run it" } else { ' after too many errors' })"
+        } elseif ($x.reauthorizationRequired -eq $true) { $say = 'has to be allowed again before it can run' }
+        elseif ($n -ge 2) { $say = "has failed $n times in a row" }
+        [pscustomobject]@{ Id = "$($x.id)"; Name = @(@("$($x.displayName)", "$($x.name)", "$($x.id)") | Where-Object { $_ })[0]; Running = "$($x.status)" -eq 'running'
+                           Kind = ($say -replace '\d+', '#'); Trouble = $(if ($say) { $say + $(if ($why) { ": $($why.TrimEnd('.'))" }) } else { '' }) }
+    })
+    [pscustomobject]@{ Jobs = $all }
+}
+# "Discord", "Discord and Telegram", "Discord, Slack and Telegram"
+function Join-Names([string[]]$Names) { $n = @($Names | Where-Object { $_ }); $(if ($n.Count -lt 2) { "$n" } else { "$($n[0..($n.Count - 2)] -join ', ') and $($n[-1])" }) }
+# In the state file: when it was last asked, and each channel that has been connected at some point, with since
+# when it's gone. One that never was isn't news, and one that was switched off or removed is forgotten.
+function Update-Channels([datetime]$Now) {
+    $old = $(if ($state.PSObject.Properties['channels']) { $state.channels } else { $null }); $list = @($(if ($old) { $old.list }) | Where-Object { $_ })
+    $wait = $(if (@($list | Where-Object { $_.since }).Count) { [math]::Min(9, $ChannelEveryMin) } else { $ChannelEveryMin - 1 })
+    if ($old -and $old.at -and ($Now - [datetime]$old.at).TotalMinutes -lt $wait) { return }
+    $run = Start-ChannelStatus $Port; if ($run) { try { $run.P.PriorityClass = 'BelowNormal' } catch {} }
+    $got = Complete-ChannelStatus $run 60
+    if ($got) {
+        $list = @(foreach ($a in $got.Accounts) {
+            $was = @($list | Where-Object { $_.id -eq $a.Id })[0]
+            if ($a.Ok) {
+                if ($was -and $was.since) { Write-Log "CHANNEL: $($a.Name) is connected again." }
+                if ($was -and $was.told) {
+                    $m = "It was gone for about $([math]::Round(($Now - [datetime]$was.since).TotalMinutes)) minutes."
+                    Send-Toast "OpenClaw: $($a.Name) is connected again" $m; Send-Alert 'channels' "OpenClaw: $($a.Name) is connected again" $m
+                }
+                [pscustomobject]@{ id = $a.Id; name = $a.Name; since = ''; told = $false }
+            } elseif ($was) {
+                $since = $(if ($was.since) { ([datetime]$was.since) } else { $Now }); $told = [bool]$was.told
+                if (-not $was.since) { Write-Log "CHANNEL: $($a.Name) isn't connected: $($a.Why)." }
+                elseif (-not $told -and ($Now - $since).TotalMinutes -ge 9) {
+                    $told = $true; $m = "Since about $($since.ToString('h:mm tt')), although the gateway itself runs: $($a.Why). Messages there get no answer. Diagnose & Fix in the upgrade tool says more."
+                    Write-Log "CHANNEL: $($a.Name) still isn't connected -- notified."
+                    Send-Toast "OpenClaw: $($a.Name) isn't connected" $m; Send-Alert 'channels' "OpenClaw: $($a.Name) isn't connected" $m
+                }
+                [pscustomobject]@{ id = $a.Id; name = $a.Name; since = $since.ToString('s'); told = $told }
+            }
+        })
+    }
+    Set-StateValue 'channels' ([pscustomobject]@{ at = $Now.ToString('s'); list = @($list) })
+}
+
+# OpenClaw's scheduled jobs. One that keeps failing does so in silence, unless it was given a place to report
+# to. Kept in the state file: the jobs in trouble, each told once. Asked right away after OpenClaw changed.
+function Update-Jobs([datetime]$Now) {
+    $old = $(if ($state.PSObject.Properties['jobs']) { $state.jobs } else { $null }); $ver = "$($state.installedVersion)"; $at = $Now
+    if ($old -and $old.at -and "$($old.version)" -eq $ver -and ($Now - [datetime]$old.at).TotalMinutes -lt $JobEveryMin - 1) { return }
+    $list = @($(if ($old) { $old.list }) | Where-Object { $_ })
+    $run = Start-ChannelStatus $Port 'cron list --all'; if ($run) { try { $run.P.PriorityClass = 'BelowNormal' } catch {} }
+    $got = ConvertFrom-JobList (Read-StatusText $run 60)
+    if ($got) {
+        $bad = @($got.Jobs | Where-Object { $_.Trouble }); $new = @($bad | Where-Object { $b = $_; -not @($list | Where-Object { $_.id -eq $b.Id -and $_.kind -eq $b.Kind }).Count })
+        $fine = @($got.Jobs | Where-Object { $j = $_; -not $j.Trouble -and @($list | Where-Object { $_.id -eq $j.Id }).Count })
+        foreach ($j in $new) { Write-Log "JOB: '$($j.Name)' $($j.Trouble)." }
+        foreach ($j in $fine) { Write-Log "JOB: '$($j.Name)' works again." }
+        if ($new) {
+            $hint = ''; try { $e = @(Get-UpgradeEvents | ForEach-Object { $_ } | Where-Object { $_.Changes['openclaw'] })[-1]; if ($e -and ($Now - $e.End).TotalHours -lt 72) { $hint = " OpenClaw was updated to $($e.Changes['openclaw'].To) on $($e.End.ToString('MMM d')), so that may be why." } } catch {}
+            $m = "$(@($new | ForEach-Object { "'$($_.Name)' $($_.Trouble)." }) -join ' ')$hint Diagnose & Fix in the upgrade tool says more."
+            $title = $(if ($new.Count -eq 1) { "OpenClaw: trouble with the scheduled job '$($new[0].Name)'" } else { "OpenClaw: trouble with $($new.Count) scheduled jobs" })
+            Send-Toast $title $m; Send-Alert 'channels' $title $m
+        }
+        if ($fine) { $title = "OpenClaw: $(Join-Names @($fine | ForEach-Object { "'$($_.Name)'" })) $(if ($fine.Count -eq 1) { 'works' } else { 'work' }) again"; $m = 'A scheduled job that was in trouble ran without an error.'; Send-Toast $title $m; Send-Alert 'channels' $title $m }
+        $list = @($bad | ForEach-Object { [pscustomobject]@{ id = $_.Id; name = $_.Name; kind = $_.Kind } })
+    } else { $at = $Now.AddMinutes([math]::Min(0, 30 - $JobEveryMin)) }   # no answer: again in half an hour
+    Set-StateValue 'jobs' ([pscustomobject]@{ at = $at.ToString('s'); version = $ver; list = @($list) })
 }
 
 # New state fields are added on the fly, so a watchdog-state.json from an older version still loads.
@@ -1564,6 +1826,35 @@ if ($SetSpeed) {
     exit 0
 }
 
+# The upgrade tool takes the gateway down on purpose. It says so in this file, and holds a mutex that Windows
+# drops when the tool ends, however it ends. Until v1.21.0 it switched this task off instead, and a PC that
+# restarted in the middle of an upgrade was left without a gateway and without a watchdog.
+$workFile = "$env:USERPROFILE\.openclaw\upgrade-tool-at-work.json"
+if (Test-Path -LiteralPath $workFile) {
+    $atWork = $false
+    # Not allowed to open it (the tool runs as administrator) means that it's there.
+    try { [System.Threading.Mutex]::OpenExisting('Global\OpenClawUpgradeToolAtWork').Dispose(); $atWork = $true } catch { $atWork = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
+    # The tool is gone, but what it had started can still be converting the databases. For two hours at most.
+    if (-not $atWork -and ((Get-Date) - (Get-Item -LiteralPath $workFile).LastWriteTime).TotalHours -lt 2) { $atWork = [bool]@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -match 'openclaw\.mjs"?\s+doctor\b' }).Count }
+    if ($atWork) { exit 0 }
+    $w = $null; try { $w = Get-Content -LiteralPath $workFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+    Remove-Item -LiteralPath $workFile -Force -ErrorAction SilentlyContinue
+    $what = $(if ($w -and $w.what) { "$($w.what)" } else { 'a run of the upgrade tool' })
+    Write-Log "CUT OFF: $what$(if ($w -and $w.at) { " from $(([datetime]$w.at).ToString('MMM d, h:mm tt'))" }) didn't finish: the PC restarted, or the tool was closed. Watching the gateway again."
+    # For Diagnose & Fix, which offers to finish it.
+    if ($what -notmatch '^the (gateway restart|plugin test)') { try { ConvertTo-Json @{ what = $what; at = $(if ($w -and $w.at) { ([datetime]$w.at).ToString('s') } else { (Get-Date).ToString('s') }) } | Set-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-cut-off.json" -Encoding ASCII } catch {} }
+    # Cut off in the second or two in which two versions of OpenClaw change places: there's none at all now, and
+    # the one from before is whole, one folder further.
+    $dir = "$env:APPDATA\npm\node_modules\openclaw"; $was = "$env:APPDATA\npm\.openclaw-previous\node_modules\openclaw"; $back = ''
+    if (-not (Test-Path -LiteralPath $dir) -and (Test-Path -LiteralPath "$was\openclaw.mjs")) {
+        try { [IO.Directory]::Move($was, $dir); $back = 'OpenClaw'; try { $back = "OpenClaw $((Get-Content -LiteralPath "$dir\package.json" -Raw | ConvertFrom-Json).version)" } catch {}; Write-Log "CUT OFF: OpenClaw's own folder was missing. $back is back in its place." }
+        catch { Write-Log "CUT OFF: OpenClaw's own folder is missing, and the kept one couldn't be put back: $($_.Exception.Message)" }
+    }
+    $title = "$($what.Substring(0, 1).ToUpper())$($what.Substring(1)) didn't finish"
+    $m = "The PC restarted, or the upgrade tool was closed, in the middle of it.$(if ($back) { " $back, from before, is back in place." }) If the gateway stays down, the watchdog starts it. Open the upgrade tool and run Diagnose & Fix to see if all is well."
+    Send-Toast $title $m; Send-Alert 'upgrades' $title $m
+}
+
 $state = $null
 if (Test-Path $stateFile) {
     try { $state = Get-Content $stateFile -Raw | ConvertFrom-Json } catch { $state = $null }
@@ -1580,12 +1871,19 @@ if (-not $state) {
 # Before anything else, and also while the gateway is still starting and doesn't answer yet.
 Update-GatewaySpeed
 
-$up = $false
-try {
-    $r = Invoke-WebRequest -Uri $gatewayUrl -UseBasicParsing -TimeoutSec 10
-    if ($r.StatusCode -eq 200) { $up = $true }
-} catch {
-    $up = $false
+# The upgrade tool can be on a PC before OpenClaw is: no gateway has answered here so far, and nothing would start one.
+# That's no outage. It lasts until OpenClaw's own setup has made the gateway's task.
+function Test-NoGatewayYet {
+    foreach ($n in 'downSince', 'installedVersion', 'nodeVersion') { if ($state.PSObject.Properties[$n] -and $state.$n) { return $false } }
+    if ((Test-Path -LiteralPath "$env:USERPROFILE\.openclaw\gateway.cmd") -or (Get-GatewayPid) -or (Test-PortListening)) { return $false }
+    try { [void](Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction Stop); $false } catch { "$($_.CategoryInfo.Category)" -eq 'ObjectNotFound' }
+}
+function Test-Gateway([int]$Sec) { try { (Invoke-WebRequest -Uri $gatewayUrl -UseBasicParsing -TimeoutSec $Sec).StatusCode -eq 200 } catch { $false } }
+$probeAt = [Diagnostics.Stopwatch]::StartNew()
+$up = Test-Gateway 10
+if (-not $up -and $SlowProbeSec -gt 0 -and (Test-PortListening)) {
+    $up = Test-Gateway $SlowProbeSec
+    if ($up) { Write-Log ("SLOW: the gateway needed {0:N0} s and a second try to answer. That's no outage, but it (or the PC) was very busy." -f $probeAt.Elapsed.TotalSeconds) }
 }
 
 $now = Get-Date
@@ -1611,6 +1909,22 @@ try {
         if ($lvl -ne $was) { Set-StateValue 'diskLevel' $lvl }
     }
 } catch { Write-Log "disk space check failed: $($_.Exception.Message)" }
+
+# CPU used by the gateway and everything else since the last run, to explain a freeze with, and to compare
+# upgrades fairly. Also while the gateway is down or starting.
+$load = $null; $gwPid = Get-GatewayPid
+try {
+    Initialize-Native
+    $procs = [OCWatch.Native]::Processes(); $at = Get-Date
+    if ($procs.Count) {
+        $ct = [OCWatch.Native]::CoreTimes()
+        $load = Compare-CpuSnapshot (Read-CpuSnapshot) $procs $at $gwPid ([Environment]::ProcessorCount) $ct
+        Save-CpuSnapshot $procs $at $ct
+        if ($load) { Add-LoadHistory ($load.Busy - $(if ($load.Gateway) { 100 * $load.Gateway.Cpu / ($load.Sec * [Environment]::ProcessorCount) } else { 0 })) $now }
+        # One that was switched just now ran without it until now.
+        if ($load -and $load.Gateway) { $sp = [OCWatch.Native]::GetSpeed($gwPid); $load.Gateway | Add-Member -NotePropertyName FullSpeed -NotePropertyValue ($sp -and $sp[3] -eq 1 -and "$($state.speedBefore)" -eq "$gwPid") -Force; Set-StateValue 'speedBefore' $(if ($sp -and $sp[3] -eq 1) { "$gwPid" } else { '' }) }
+    }
+} catch { Write-Log "CPU check failed: $($_.Exception.Message)" }
 
 if ($up) {
     if ($state.lastKnownUp -eq $false) {
@@ -1647,20 +1961,6 @@ if ($up) {
             Set-StateValue 'nodeVersion' $nv
         }
     } catch {}
-
-    # CPU used by the gateway and everything else since the last run, to explain a freeze with.
-    $load = $null; $gwPid = Get-GatewayPid
-    try {
-        Initialize-Native
-        $procs = [OCWatch.Native]::Processes(); $at = Get-Date
-        if ($procs.Count) {
-            $ct = [OCWatch.Native]::CoreTimes()
-            $load = Compare-CpuSnapshot (Read-CpuSnapshot) $procs $at $gwPid ([Environment]::ProcessorCount) $ct
-            Save-CpuSnapshot $procs $at $ct
-            # One that was switched just now ran without it until now.
-            if ($load -and $load.Gateway) { $sp = [OCWatch.Native]::GetSpeed($gwPid); $load.Gateway | Add-Member -NotePropertyName FullSpeed -NotePropertyValue ($sp -and $sp[3] -eq 1 -and "$($state.speedBefore)" -eq "$gwPid") -Force; Set-StateValue 'speedBefore' $(if ($sp -and $sp[3] -eq 1) { "$gwPid" } else { '' }) }
-        }
-    } catch { Write-Log "CPU check failed: $($_.Exception.Message)" }
 
     # Early warning: the gateway answers, but its main thread is frozen a large share of the time.
     # One notice per episode; an episode ends after 30 minutes without heavy stalling.
@@ -1714,6 +2014,7 @@ if ($up) {
     } catch { Write-Log "stall check failed: $($_.Exception.Message)" }
     try { Update-LogDigest } catch { Write-Log "log digest failed: $($_.Exception.Message)" }
     $state.lastKnownUp = $true
+    Set-StateValue 'answered' $gwPid
     $state.downSince = $null
     $state.lastRestartAttempt = $null
     $state.lastAlertSent = $null
@@ -1826,6 +2127,12 @@ if ($up) {
         }
     } catch { Write-Log "watched issues check failed: $($_.Exception.Message)" }
 
+    # Not while it's struggling: then the question itself takes too long, and it's asked again later.
+    if ($ChannelEveryMin -lt 0) { $ChannelEveryMin = $(if ((Get-WatchdogPref 'checkChannels') -eq $false) { 0 } else { 30 }) }
+    if ($ChannelEveryMin -gt 0 -and -not $heavy) { try { Update-Channels $now } catch { Write-Log "channel check failed: $($_.Exception.Message)" } }
+    if ($JobEveryMin -lt 0) { $JobEveryMin = $(if ((Get-WatchdogPref 'checkChannels') -eq $false) { 0 } else { 120 }) }
+    if ($JobEveryMin -gt 0 -and -not $heavy) { try { Update-Jobs $now } catch { Write-Log "scheduled jobs check failed: $($_.Exception.Message)" } }
+
     # Backups: report what the last one did, then start one if it's due -- but not while the gateway
     # is struggling, when it would only make things worse.
     try {
@@ -1863,7 +2170,14 @@ if ($up) {
             }
         }
     } catch { Write-Log "backup check failed: $($_.Exception.Message)" }
+    Set-StateValue 'noGatewayYet' $false
+} elseif (Test-NoGatewayYet) {
+    if (-not ($state.PSObject.Properties['noGatewayYet'] -and $state.noGatewayYet)) {
+        Write-Log "WAITING: OpenClaw isn't set up on this PC yet, so there's no gateway to watch. The upgrade tool can install it."
+        Set-StateValue 'noGatewayYet' $true
+    }
 } else {
+    Set-StateValue 'noGatewayYet' $false
     $firstFailure = ($state.lastKnownUp -ne $false -or -not $state.downSince)
     if ($firstFailure) {
         $state.downSince = $now.ToString('o')
@@ -1937,7 +2251,7 @@ if ($up) {
                 if ($again.State -eq 'stale' -and [int]$again.Pid -eq [int]$lh.Pid) {
                     $snap = New-GatewaySnapshot "before removing a stale gateway lock (PID $($lh.Pid))" $true
                     Remove-Item -LiteralPath $lockPath -Force -ErrorAction Stop
-                    Write-Log ("AUTOFIX: removed a stale gateway lock (PID {0} is gone). Snapshot: {1}" -f $lh.Pid, $snap)
+                    Write-Log ("AUTOFIX: removed a stale gateway lock (PID {0} {2}). Snapshot: {1}" -f $lh.Pid, $snap, $(if ($again.NowIs) { "is $($again.NowIs) now" } else { 'is gone' }))
                     Send-Alert 'autofix' 'OpenClaw gateway lock cleared' "A gateway lock was left behind by a process that's gone (PID $($lh.Pid)). The watchdog removed it and is starting the gateway."
                     $canRestart = $true
                 }
@@ -2018,12 +2332,18 @@ if ($up) {
     }
 
     $state.lastKnownUp = $false
+    # Not gone, only too busy to answer in time: asked again right away. Otherwise a moment like that counts as an
+    # outage until the next run, five minutes or more.
+    if ($firstFailure -and $AskAgainSec -gt 0 -and $cause -and $cause.Code -eq 'frozen' -and (Test-PortListening) -and (Test-Gateway $AskAgainSec)) {
+        Write-Log "RECOVERED: gateway responding again (was down since $($state.downSince)). It was only too busy to answer."
+        $state.lastKnownUp = $true; $state.downSince = $null; foreach ($k in 'downCause', 'downCauseCode', 'autoFixed') { Set-StateValue $k $null }
+    }
     # Down only just now, or the PC has just started: a gateway that shows up in the next moments gets full
     # speed for its whole start-up, not from the next run on.
     if ($downMin -lt $alertAfterMin) { Update-GatewaySpeed 45 }
 }
 
-$state | ConvertTo-Json | Set-Content -Path $stateFile
+$state | ConvertTo-Json -Depth 5 | Set-Content -Path $stateFile
 
 } finally {
     $mutex.ReleaseMutex()

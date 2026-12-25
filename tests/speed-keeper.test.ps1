@@ -27,8 +27,10 @@ Invoke-Tests {
     Check 'without a job, nothing the tool started is touched' ((& $speed $free.Id) -ne $full) (& $speed $free.Id)
     $run = Start-BackgroundScript 'param($n, $f) $p = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{ FileName = "cmd.exe"; Arguments = "/c `"`"$n`" `"$f`"`""; UseShellExecute = $false; CreateNoWindow = $true })); $p.WaitForExit(8000) | Out-Null' @($NodeExe, "$h\job.js")
     $k = & $kids "$h\j.txt"; $r = & $wait $k[0] 5; Check 'a program a job runs gets full speed' ($r -eq $full) $r; $r = & $wait $k[1] 5; Check 'and what that starts' ($r -eq $full) $r
+    Check 'the PC is kept awake while a job runs' ([OCTool.Keeper]::Awake)
     Check 'but not one with a priority of its own, or one that is not part of the job''s tools' ((& $speed $k[2]) -like '40 *' -and (& $speed $k[3]) -ne $full) "$(& $speed $k[2]) / $(& $speed $k[3])"
     for ($i = 0; $i -lt 100 -and -not $run.Async.IsCompleted; $i++) { Start-Sleep -Milliseconds 100 }; $run.PS.Dispose()
+    for ($i = 0; $i -lt 50 -and [OCTool.Keeper]::Awake; $i++) { Start-Sleep -Milliseconds 100 }; Check 'and no longer than that' ($run.Async.IsCompleted -and -not [OCTool.Keeper]::Awake)
 
     # The speed test, through the real Task Scheduler
     $wd = "$h\.openclaw\gateway-watchdog.ps1"; Copy-Script 'gateway-watchdog.ps1' $wd; $file = "$h\.openclaw\upgrade-tool-speedtest.json"

@@ -13,7 +13,8 @@ function Check([string]$Name, $Ok, [string]$Detail = '') {
     if ($Ok) { $script:passed++; Write-Host "  ok    $Name" }
     else { $script:failed++; Write-Host "  FAIL  $Name$(if ($Detail) { "  [$Detail]" })"; if ($env:GITHUB_ACTIONS) { Write-Host "::error::$([IO.Path]::GetFileName($MyInvocation.ScriptName)): $Name $Detail" } }
 }
-function Remove-Folder([string]$Path) { if (Test-Path -LiteralPath $Path) { & cmd.exe /c rd /s /q "\\?\$Path" 2>$null | Out-Null } }
+# A virus scanner can still be looking at a program that was only just made: a few tries.
+function Remove-Folder([string]$Path) { for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $Path); $i++) { if ($i) { Start-Sleep -Milliseconds 250 }; & cmd.exe /d /c "rd /s /q `"\\?\$Path`" >nul 2>nul" } }
 
 # A home folder of its own, with OpenClaw $Version "installed" in it.
 function New-TestHome([string]$Name, [string]$Version = '2026.12.16') {
@@ -78,11 +79,26 @@ function New-FakeGateway([string]$HomeDir, [int]$Port, [string]$Task) {
     Set-Content "$HomeDir\gateway-works" 1
     New-TestTask $Task 'conhost.exe' "--headless `"$NodeExe`" `"$HomeDir\start-gateway.js`""
 }
+# For a job's text: starting the stand-in's task starts the stand-in directly as well. On a PC whose slow cores
+# are busy, each start through Task Scheduler can take over a minute. The module comes first: loaded later, it
+# would put its own Start-ScheduledTask in the place of this one.
+function Add-DirectStart([string]$Text, [string]$HomeDir) {
+    $x = 'function Out($m) { Write-Output $m }'; if (-not $Text.Contains($x)) { throw "the job doesn't contain $x" }
+    $Text.Replace($x, "$x; Import-Module ScheduledTasks; function Start-ScheduledTask { [CmdletBinding()]param([string]`$TaskName) ScheduledTasks\Start-ScheduledTask -TaskName `$TaskName -ErrorAction Stop; & '$NodeExe' '$HomeDir\start-gateway.js' }")
+}
 function Stop-FakeGateway { try { $p = Get-Process -Id ([int](Get-Content -LiteralPath $env:FAKE_GATEWAY_PID)) -ErrorAction Stop; if ($p.ProcessName -eq 'node') { $p | Stop-Process -Force } } catch {} }
 # A scheduled task under a test name, removed at the end.
 function New-TestTask([string]$Name, [string]$Exe = 'cmd.exe', [string]$Arguments = '/c exit 0') {
     $script:tasks += $Name
     Register-ScheduledTask -TaskName $Name -Action (New-ScheduledTaskAction -Execute $Exe -Argument $Arguments) -Force | Out-Null
+}
+# One of the tool's jobs in a runspace of its own, as the tool does it. Each line with the second it came in.
+function Invoke-Job([string]$Text, [object[]]$With) {
+    $ps = [powershell]::Create(); [void]$ps.AddScript($Text); foreach ($a in $With) { [void]$ps.AddArgument($a) }
+    $o = New-Object 'System.Management.Automation.PSDataCollection[psobject]'; $in = New-Object 'System.Management.Automation.PSDataCollection[psobject]'; $in.Complete()
+    $at = [Diagnostics.Stopwatch]::StartNew(); $run = $ps.BeginInvoke($in, $o); $script:when = @{}; $n = 0
+    while (-not $run.IsCompleted -or $n -lt $o.Count) { while ($n -lt $o.Count) { $script:when["$($o[$n])"] = $at.Elapsed.TotalSeconds; $n++ }; Start-Sleep -Milliseconds 100; if ($at.Elapsed.TotalSeconds -gt 500) { $ps.Stop(); throw "the upgrade job hung: $(@($o) -join ' / ')" } }
+    try { $ps.EndInvoke($run) } catch { "$($_.Exception.Message)" }; $errs = @($ps.Streams.Error | ForEach-Object { "ERROR $_" }); $ps.Dispose(); (@($o | ForEach-Object { "$_" }) + $errs) -join "`n"
 }
 function Save-Json($Value, [string]$Path) { ConvertTo-Json -InputObject $Value -Depth 8 | Set-Content -LiteralPath $Path -Encoding UTF8 }
 function Read-Json([string]$Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
@@ -96,7 +112,9 @@ function New-Backup([string]$Stamp, [string]$Version = '2026.12.16', [string]$Mo
 function Initialize-Watchdog([hashtable]$Replace = @{}) {
     $script:wd = "$env:USERPROFILE\.openclaw\gateway-watchdog.ps1"; $script:wdLog = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format 'yyyy-MM').log"
     $script:wdState = "$env:USERPROFILE\.openclaw\watchdog-state.json"; $script:posts = "$env:USERPROFILE\posts.txt"
-    Copy-Script 'gateway-watchdog.ps1' $script:wd $Replace
+    # Started without the test's own folders, a copy would write to the real watchdog's files: it refuses.
+    $own = '$logDir   = "$env:USERPROFILE\.openclaw\logs"'
+    Copy-Script 'gateway-watchdog.ps1' $script:wd ($Replace + @{ $own = "if (-not `$SpeedProbe -and `$env:USERPROFILE -ne '$env:USERPROFILE') { throw 'a test copy, started outside its test folder' }; $own" })
     if (-not (Test-Path -LiteralPath $script:wdLog)) { New-Item -ItemType File $script:wdLog | Out-Null }
     if (-not (Test-Path "$env:USERPROFILE\.openclaw\upgrade-tool-issues.json")) { Set-Content "$env:USERPROFILE\.openclaw\upgrade-tool-issues.json" '{"issues":[]}' }
 }
@@ -113,10 +131,54 @@ function Invoke-Watchdog([int]$Port, [string]$Task = 'OCUT no such task', [strin
     $a = "-NoProfile -ExecutionPolicy Bypass -File `"$($script:wd)`" -Port $Port -GatewayTaskName `"$Task`" -SlowStartupMin 0 $More"
     if ($More -notmatch 'StallWarnSec') { $a += ' -StallWarnSec 0' }
     if ($More -notmatch 'LowDiskGB') { $a += ' -LowDiskGB 0' }
+    if ($More -notmatch 'SlowProbeSec') { $a += ' -SlowProbeSec 1' }
+    if ($More -notmatch 'ChannelEveryMin') { $a += ' -ChannelEveryMin 0' }
+    if ($More -notmatch 'JobEveryMin') { $a += ' -JobEveryMin 0' }
     $x = Start-Process $ThisHost -ArgumentList $a -PassThru -WindowStyle Hidden; if (-not $x.WaitForExit(180000)) { Stop-Process -Id $x.Id -Force; throw 'the watchdog run hung' }
     [pscustomobject]@{ Log = (@(Get-Content -LiteralPath $script:wdLog | Select-Object -Skip $l) -join "`n"); Posts = (@(Get-Content -LiteralPath $script:posts -ErrorAction SilentlyContinue | Select-Object -Skip $p) -join "`n") }
 }
+# A Node.js of a few KB, which says that it's $Version and hands everything else to the real one, with npm's stand-in.
+function New-FakeNode([string]$Dir, [string]$Version) {
+    New-Item -ItemType Directory -Force $Dir | Out-Null; $q = [char]34; $cs = "$Dir\node.cs"
+    Set-Content $cs @"
+using System; using System.Diagnostics;
+class P { static int Main(string[] a) {
+  if (a.Length == 1 && (a[0] == "-v" || a[0] == "--version")) { Console.WriteLine("v$Version"); return 0; }
+  string c = Environment.CommandLine; int i = c[0] == '"' ? c.IndexOf('"', 1) + 1 : c.IndexOf(' ');
+  Process p = Process.Start(new ProcessStartInfo(@"$NodeExe", i < 1 ? "" : c.Substring(i)) { UseShellExecute = false }); p.WaitForExit(); return p.ExitCode; } }
+"@
+    $said = & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$Dir\node.exe" $cs; if ($LASTEXITCODE) { throw "csc: $said" }; Remove-Item $cs
+    Set-Content "$Dir\npm.cmd" '@echo off', 'set "FAKE_NPM_PREFIX=%~dp0"', "$q%~dp0node.exe$q --no-warnings $q$Fakes\npm.js$q %*", 'exit /b %ERRORLEVEL%'
+}
+# A stand-in for nodejs.org and npm's registry, with Node.js $Version to get from it.
+function New-FakeSite([int]$Port, [string]$Version, [string]$OpenClaw = '2026.12.19') {
+    $s = "$Root\site"; $arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }); $name = "node-v$Version-win-$arch"; $d = "$s\node\dist\v$Version"
+    New-Item -ItemType Directory -Force $d, "$s\npm\openclaw" | Out-Null; New-FakeNode "$Root\pack\$name" $Version
+    Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory("$Root\pack", "$d\$name.zip")
+    [IO.File]::WriteAllText("$d\SHASUMS256.txt", "$('0' * 64)  node-v$Version.tar.gz`n$((Get-FileHash "$d\$name.zip" -Algorithm SHA256).Hash.ToLower())  $name.zip`n")
+    $all = @(foreach ($v in @('27.0.0', $false), @($Version, 'Lithium'), @('25.9.0', $false), @('24.24.0', 'Krypton'), @('22.24.0', 'Jod')) { @{ version = "v$($v[0])"; date = '2026-12-17'; lts = $v[1]; files = @("win-$arch-zip", "win-$arch-msi") } })
+    Set-Content "$s\node\dist\index.json" (ConvertTo-Json -InputObject $all -Depth 4) -Encoding ASCII
+    Set-Content "$s\npm\openclaw\latest" (ConvertTo-Json @{ name = 'openclaw'; version = $OpenClaw; engines = @{ node = '>=24.16.0 <25 || >=26.1.0' } }) -Encoding ASCII
+    [void]$script:procs.Add((Start-Process $NodeExe -ArgumentList "`"$Fakes\site.js`"", $Port, "`"$s`"" -PassThru -WindowStyle Hidden))
+    for ($i = 0; $i -lt 100; $i++) { if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { return $s }; Start-Sleep -Milliseconds 100 }
+    throw "nothing listens on port $Port"
+}
+# Has a job's text use that site, a port and a watchdog task of the test's, and instead of the user's PATH (and the PC's) one under a key of the test's own.
+$script:regKey = ''
+function Use-TestPlaces([string]$Text, [int]$Port, [int]$Site) {
+    $script:regKey = "Software\OCUT test $PID"; if (-not (Test-Path "HKCU:\$script:regKey")) { [void](New-Item "HKCU:\$script:regKey" -Force) }   # it would empty one that's there
+    $all = [ordered]@{ '18789' = "$Port"; 'https://nodejs.org' = "http://127.0.0.1:$Site/node"; 'https://registry.npmjs.org' = "http://127.0.0.1:$Site/npm"; '"OpenClaw Gateway Watchdog"' = "'OCUT no such watchdog'"; "'OpenClaw Gateway Watchdog'" = "'OCUT no such watchdog'"
+        "OpenSubKey('Environment', `$true)" = "CreateSubKey('$script:regKey')"; "OpenSubKey('Environment', `$false)" = "CreateSubKey('$script:regKey')"
+        "[Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', '1', 'User'); [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', `$null, 'User')" = ''
+        "[Environment]::GetEnvironmentVariable('Path', `$scope)" = "`$(if (`$scope -eq 'User') { (Get-ItemProperty -LiteralPath 'HKCU:\$script:regKey').Path })"; "[Environment]::GetEnvironmentVariable('Path', 'Machine')" = '$null' }
+    foreach ($k in $all.Keys) { $Text = $Text.Replace($k, $all[$k]) }
+    if ($Text -match "'Environment'|SetEnvironmentVariable\(|Global\\OpenClaw(?!UpgradeToolAtWork)") { throw "this would touch the real PC: $($Matches[0])" }
+    $Text
+}
+function Set-TestPath([string]$Path) { Set-ItemProperty -LiteralPath "HKCU:\$script:regKey" -Name Path -Value $Path -Type ExpandString }
+function Get-TestPath { "$((Get-Item -LiteralPath "HKCU:\$script:regKey").GetValue('Path', '', 'DoNotExpandEnvironmentNames'))" }
 function Complete-Tests {
+    if ($script:regKey) { Remove-Item -LiteralPath "HKCU:\$script:regKey" -Recurse -Force -ErrorAction SilentlyContinue }
     if ($env:FAKE_GATEWAY_PID -and (Test-Path -LiteralPath $env:FAKE_GATEWAY_PID)) { Stop-FakeGateway }
     foreach ($p in @($script:procs)) { try { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } } catch {} }
     foreach ($n in $script:tasks) { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }

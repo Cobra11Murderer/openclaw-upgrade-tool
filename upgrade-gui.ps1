@@ -136,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.19.0"
+$toolVersion = "1.23.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -158,11 +158,13 @@ function Set-FlatButtonStyle([System.Windows.Forms.Button]$btn, [bool]$Primary =
     $btn.FlatAppearance.BorderSize = 1
     $btn.Cursor = [System.Windows.Forms.Cursors]::Hand
     if ($Primary) {
-        $btn.BackColor = $colorAccent
+        # Switched off, it's gray: Windows only dims the text, which on green still looked like something to click.
+        $look = { $c = $(if ($btn.Enabled) { $colorAccent } else { $colorButtonBorder }); $btn.BackColor = $c; $btn.FlatAppearance.BorderColor = $c }.GetNewClosure()
         $btn.ForeColor = [System.Drawing.Color]::White
-        $btn.FlatAppearance.BorderColor = $colorAccent
+        & $look
+        $btn.Add_EnabledChanged($look)
         $btn.Add_MouseEnter({ $btn.BackColor = $colorAccentHover }.GetNewClosure())
-        $btn.Add_MouseLeave({ $btn.BackColor = $colorAccent }.GetNewClosure())
+        $btn.Add_MouseLeave($look)
     } else {
         $btn.BackColor = $colorButtonBg
         $btn.ForeColor = $colorText
@@ -170,6 +172,18 @@ function Set-FlatButtonStyle([System.Windows.Forms.Button]$btn, [bool]$Primary =
         $btn.Add_MouseEnter({ $btn.BackColor = $colorButtonHover }.GetNewClosure())
         $btn.Add_MouseLeave({ $btn.BackColor = $colorButtonBg }.GetNewClosure())
     }
+}
+# For windows without a Close button: Esc closes them too.
+function Set-EscCloses([System.Windows.Forms.Form]$Window) { $Window.KeyPreview = $true; $Window.Add_KeyDown({ if ($_.KeyCode -eq 'Escape') { $this.Close() } }) }
+# A 1080p laptop at 150% has room for about 670 pixels. A window that's taller gets smaller once everything is in it;
+# one with a fixed size also gets a scroll bar, or its Save button would be out of reach.
+function Get-ScreenRoom { [System.Windows.Forms.Screen]::FromControl($form).WorkingArea }
+function Limit-ToScreen([System.Windows.Forms.Form]$Window) {
+    $room = Get-ScreenRoom
+    if ($Window.Height -le $room.Height) { return }
+    if ("$($Window.FormBorderStyle)" -eq 'Sizable') { $Window.Height = $room.Height; return }
+    $Window.AutoScrollMargin = New-Object System.Drawing.Size(0, 12); $Window.AutoScroll = $true
+    $Window.Size = New-Object System.Drawing.Size(($Window.Width + [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth), $room.Height)
 }
 
 $form = New-Object System.Windows.Forms.Form
@@ -246,13 +260,13 @@ $toolTip.ReshowDelay = 200
 
 $lblGateway = New-Object System.Windows.Forms.Label
 $lblGateway.Location = New-Object System.Drawing.Point(15, 15)
-$lblGateway.Size = New-Object System.Drawing.Size(450, 20)
+$lblGateway.Size = New-Object System.Drawing.Size(450, 19)
 $lblGateway.Text = "Gateway: checking..."
 $lblGateway.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
 $form.Controls.Add($lblGateway)
 
 $btnRefreshGateway = New-Object System.Windows.Forms.Button
-$btnRefreshGateway.Location = New-Object System.Drawing.Point(470, 11)
+$btnRefreshGateway.Location = New-Object System.Drawing.Point(470, 6)
 $btnRefreshGateway.Size = New-Object System.Drawing.Size(65, 24)
 $btnRefreshGateway.Text = "&Refresh"
 $form.Controls.Add($btnRefreshGateway)
@@ -263,10 +277,11 @@ $lblWatchdog.Location = New-Object System.Drawing.Point(15, 36)
 $lblWatchdog.Size = New-Object System.Drawing.Size(360, 20)
 $lblWatchdog.Text = "Last watchdog event: checking..."
 $lblWatchdog.ForeColor = [System.Drawing.Color]::DimGray
+$lblWatchdog.AutoEllipsis = $true   # what doesn't fit shows when pointed at
 $form.Controls.Add($lblWatchdog)
 
 $btnToggleWatchdog = New-Object System.Windows.Forms.Button
-$btnToggleWatchdog.Location = New-Object System.Drawing.Point(385, 32)
+$btnToggleWatchdog.Location = New-Object System.Drawing.Point(385, 34)
 $btnToggleWatchdog.Size = New-Object System.Drawing.Size(150, 24)
 $btnToggleWatchdog.Text = "Watchdog: ..."
 $btnToggleWatchdog.Enabled = $false
@@ -338,7 +353,8 @@ $btnUpgrade.Size = New-Object System.Drawing.Size(160, 32)
 $btnUpgrade.Text = "&Upgrade Now"
 $btnUpgrade.Enabled = $false
 $form.Controls.Add($btnUpgrade)
-$toolTip.SetToolTip($btnUpgrade, "Back up, stop the gateway, install the target version via npm, run doctor --fix, then restart and wait for it to come back up.")
+$upgradeTip = "Back up, stop the gateway, install the target version via npm, run doctor --fix, then restart and wait for it to come back up."
+$toolTip.SetToolTip($btnUpgrade, $upgradeTip)
 
 $btnUpdatePlugins = New-Object System.Windows.Forms.Button
 $btnUpdatePlugins.Location = New-Object System.Drawing.Point(185, 140)
@@ -446,7 +462,9 @@ $form.Controls.Add($progress)
 
 # Busy = a moving marquee; idle = an empty bar. Switching Style rather than only setting the
 # marquee speed to 0, which under visual styles leaves a frozen stripe that looks like progress.
-function Set-Busy([bool]$on) {
+# $Change: OpenClaw is being changed, so Windows shows why a shutdown should wait.
+function Set-Busy([bool]$on, [bool]$Change = $true) {
+    if ($Change -or -not $on) { try { [void][OCTool.Keeper]::HoldShutdown($form.Handle, $(if ($on) { "OpenClaw is being changed. Give it a few minutes: cut off now, it can be left without a running gateway." } else { [NullString]::Value })) } catch {} }
     if ($on) {
         $progress.Style = "Marquee"
         $progress.MarqueeAnimationSpeed = 30
@@ -471,7 +489,7 @@ $form.Controls.Add($txtLog)
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Location = New-Object System.Drawing.Point(15, 589)
 $lblStatus.Size = New-Object System.Drawing.Size(520, 20)
-$lblStatus.Text = "Ready."
+$lblStatus.Text = "Ready."; $lblStatus.AutoEllipsis = $true
 $form.Controls.Add($lblStatus)
 
 $sep = New-Object System.Windows.Forms.Label
@@ -675,10 +693,13 @@ function Show-Tour {
     $steps = @(
         @{ Control = $lblGateway;      Title = "Gateway status";   Text = "Live status of your OpenClaw gateway -- up or down, which port, and the last watchdog event. Refreshes automatically every 10 seconds." }
         @{ Control = $btnToggleWatchdog; Title = "Watchdog toggle"; Text = "Turns the external auto-restart watchdog on or off. Every action below already pauses and resumes it automatically -- this is only for leaving it off on purpose." }
-        @{ Control = $btnUpgrade;      Title = "Upgrade Now";      Text = "The main action: a real backup, graceful stop, npm install, doctor --fix, restart, and a wait to confirm the gateway actually comes back up." }
-        @{ Control = $btnRollback;     Title = "Rollback";         Text = "Picked a bad version? This runs the exact same safe sequence as Upgrade Now, targeting any previous published version instead." }
+        @{ Control = $btnUpgrade;      Title = "Upgrade Now";      Text = "The main action: a real backup while npm installs the new version next to the current one, then a graceful stop, the switch, doctor --fix, restart, and a wait to confirm the gateway actually comes back up." }
+        @{ Control = $btnRollback;     Title = "Rollback";         Text = "Picked a bad version? The one you had before is still here, so going back is quick. If it can't read today's data, your data from before the upgrade comes back with it." }
+        @{ Control = $btnBackups;      Title = "Backups";          Text = "All backups, and whether each one was proven to work. Set up automatic ones here, with a second copy on another drive, or go back to any of them." }
+        @{ Control = $btnDiagnose;     Title = "Diagnose & Fix";   Text = "Something off? This checks for the usual traps on Windows, says in plain words what it found, and offers fixes that ask first." }
         @{ Control = $btnViewCrashes;  Title = "Recent Crashes";   Text = "Browse past crash bundles with their error and slowest startup phases. From here you can also export a diagnostics bundle to share when asking for help." }
         @{ Control = $btnOpenPortal;   Title = "Open Portal";      Text = "Jumps straight to the gateway's own web Control UI, already signed in with a short-lived token -- no manual login." }
+        @{ Control = $linkUptime;      Title = "Uptime";           Text = "How often the gateway was down and why, when it froze, and whether the last upgrade made things better or worse." }
         @{ Control = $linkCheckUpdate; Title = "This tool updates itself too"; Text = "Click here anytime to check whether a newer version of this upgrade tool is out." }
     )
     $i = 0
@@ -726,26 +747,29 @@ function Write-RunMarker([string]$text) {
 # with FileShare.ReadWrite so it never fights the watchdog task's own writer for the file.
 function Show-LiveLogViewer {
     $logForm = New-Object System.Windows.Forms.Form
+    Set-EscCloses $logForm
     $logForm.Text = "Gateway Watchdog Log (live)"
     if ($form.Icon) { $logForm.Icon = $form.Icon }
     $logForm.Size = New-Object System.Drawing.Size(760, 520)
     $logForm.StartPosition = "CenterScreen"
     $logForm.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 
+    $logTop = New-Object System.Windows.Forms.Panel
+    $logTop.Dock = "Top"
+    $logTop.Height = 26
+    $logForm.Controls.Add($logTop)
     $logStatus = New-Object System.Windows.Forms.Label
-    $logStatus.Dock = "Top"
-    $logStatus.Height = 24
-    $logStatus.Padding = New-Object System.Windows.Forms.Padding(8, 4, 0, 0)
+    $logStatus.Dock = "Fill"
+    $logStatus.Padding = New-Object System.Windows.Forms.Padding(8, 5, 0, 0)
+    $logStatus.AutoEllipsis = $true
     $logStatus.Text = "Watching: ..."
-    $logForm.Controls.Add($logStatus)
+    $logTop.Controls.Add($logStatus)
 
     $btnCopyLog = New-Object System.Windows.Forms.Button
     $btnCopyLog.Text = "Copy All"
-    $btnCopyLog.Size = New-Object System.Drawing.Size(90, 22)
-    $btnCopyLog.Anchor = "Top,Right"
-    $logForm.Controls.Add($btnCopyLog)
-    $btnCopyLog.Location = New-Object System.Drawing.Point(($logForm.ClientSize.Width - $btnCopyLog.Width - 8), 1)
-    $btnCopyLog.BringToFront()
+    $btnCopyLog.Width = 90
+    $btnCopyLog.Dock = "Right"
+    $logTop.Controls.Add($btnCopyLog)
 
     $logBox = New-Object System.Windows.Forms.TextBox
     $logBox.Multiline = $true
@@ -756,8 +780,7 @@ function Show-LiveLogViewer {
     $logBox.ForeColor = [System.Drawing.Color]::LightGreen
     $logBox.Font = New-Object System.Drawing.Font("Consolas", 9)
     $logForm.Controls.Add($logBox)
-    $logStatus.BringToFront()
-    $btnCopyLog.BringToFront()
+    $logBox.BringToFront()   # laid out last, so it gets what the line above leaves (that line used to cover the first line of the log)
 
     $btnCopyLog.Add_Click({
         try {
@@ -826,6 +849,7 @@ $btnViewLog.Add_Click({
 # files, by hand, for every gateway outage diagnosed this session and the many before it.
 function Show-CrashViewer {
     $crashForm = New-Object System.Windows.Forms.Form
+    Set-EscCloses $crashForm
     $crashForm.Text = "OpenClaw Recent Crashes and Outages"
     if ($form.Icon) { $crashForm.Icon = $form.Icon }
     $crashForm.Size = New-Object System.Drawing.Size(820, 520)
@@ -1031,6 +1055,9 @@ function Show-CrashViewer {
 # running (PC asleep or off) and are reported as "not observed" instead of counted as downtime.
 # Jobs this tool runs pause the watchdog, so planned downtime (upgrades) isn't counted either.
 $uptimeSrc = @'
+# Outages that don't count (the PC was overloaded, say), by their start: ~\.openclaw\upgrade-tool-uptime.json.
+# The watchdog's upgrade results skip them too.
+function Get-IgnoredOutages { try { @((Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-uptime.json" -Raw -ErrorAction Stop | ConvertFrom-Json).ignored | Where-Object { $_ } | ForEach-Object { [datetime]$_ }) } catch { @() } }
 function Get-OutageHistory {
     $logDir = "$env:USERPROFILE\.openclaw\logs"
     $crashes = @(Get-ChildItem "$logDir\stability" -Filter *.json -ErrorAction SilentlyContinue | ForEach-Object {
@@ -1110,7 +1137,12 @@ function Get-OutageHistory {
         $o | Add-Member -NotePropertyName Cause -NotePropertyValue $cause
         $o | Add-Member -NotePropertyName Snapshot -NotePropertyValue $(if ($snap) { $snap.FullName } else { $null })
     }
-    [PSCustomObject]@{ Outages = $outages; Since = $firstSeen }
+    # Out of Outages, so nothing that counts them has to know.
+    $skip = @(Get-IgnoredOutages); $ignored = New-Object System.Collections.ArrayList
+    if ($skip) {
+        foreach ($o in @($outages)) { foreach ($s in $skip) { if ($o.End -and [math]::Abs(($o.Start - $s).TotalSeconds) -le 90) { [void]$ignored.Add($o); $outages.Remove($o); break } } }
+    }
+    [PSCustomObject]@{ Outages = $outages; Ignored = $ignored; Since = $firstSeen }
 }
 
 function Get-UptimePercent($history, [double]$days) {
@@ -1197,6 +1229,23 @@ function Get-FreezeName([string]$Code) {
 #   before that can stay as it was.
 # "Full speed" lifts both. The watchdog script does it, and does it again after each start.
 $speedSrc = @'
+# Get-ScheduledTask takes 1.5 seconds a call here, because it asks Windows for every task there is; the
+# window stood still for that, two or three times, while it opened. Asking Task Scheduler itself for one
+# task takes 0.02. $null if there's no such task. State is the same word Get-ScheduledTask uses.
+$script:taskFolder = $null
+function Get-TaskQuick([string]$Name) {
+    foreach ($try in 1, 2) {
+        try {
+            if (-not $script:taskFolder) { $s = New-Object -ComObject Schedule.Service; $s.Connect(); $script:taskFolder = $s.GetFolder('\') }
+            $t = $script:taskFolder.GetTask($Name); $d = $t.Definition; $a = $(if ($d.Actions.Count) { $d.Actions.Item(1) })
+            return [pscustomobject]@{ Name = $Name; State = @('Unknown', 'Disabled', 'Queued', 'Ready', 'Running')[[int]$t.State]; Priority = [int]$d.Settings.Priority; Execute = "$($a.Path)"; Arguments = "$($a.Arguments)" }
+        } catch {
+            $script:taskFolder = $null
+            if ($_.Exception.GetBaseException().HResult -eq -2147024894) { return $null }   # no such task
+        }   # otherwise Task Scheduler has restarted since: once more
+    }
+    $null
+}
 if (-not ('OCTool.Speed' -as [type])) { Add-Type -TypeDefinition @"
 using System; using System.Collections.Concurrent; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text.RegularExpressions; using System.Threading;
 namespace OCTool {
@@ -1253,6 +1302,12 @@ namespace OCTool {
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, IntPtr b, int l, out int r);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool b, int p);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint s);
+    // Windows shows the reason to whoever shuts the PC down while a job runs. Null: no reason any more.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool ShutdownBlockReasonCreate(IntPtr h, string why);
+    [DllImport("user32.dll")] static extern bool ShutdownBlockReasonDestroy(IntPtr h);
+    public static bool HoldShutdown(IntPtr window, string why) { return why == null ? ShutdownBlockReasonDestroy(window) : ShutdownBlockReasonCreate(window, why); }
+    public static volatile bool Awake;     // the PC is kept from falling asleep: a job runs
     public static int Port;                // the gateway's; 0: never look for one
     public static volatile bool Gateway;   // keep the gateway at full speed
     public static readonly ConcurrentQueue<string> Said = new ConcurrentQueue<string>();
@@ -1272,6 +1327,8 @@ namespace OCTool {
       bool failed = false;
       while (true) {
         bool busy; lock (jobs) { jobs.RemoveAll(j => j.IsCompleted); busy = jobs.Count > 0; }
+        // Asked for by this thread, so it also ends with this program. The screen may still go dark.
+        if (busy != Awake && SetThreadExecutionState(busy ? 0x80000001 : 0x80000000) != 0) Awake = busy;
         try { if (busy || (Gateway && Port > 0)) Pass(busy); }
         catch (Exception x) { if (!failed) Said.Enqueue("stopped looking: " + x.Message); failed = true; }
         wake.WaitOne(busy ? 700 : Gateway ? 5000 : Timeout.Infinite);
@@ -1347,7 +1404,7 @@ function Format-SpeedTest($T) {
 }
 function Get-GatewaySpeedState([string]$TaskName) {
     $r = [pscustomobject]@{ Task = $null; Process = ''; Full = $false; Kept = $false; SlowCores = [OCTool.Speed]::SlowCores(); Low = $false; Known = $false; Short = ''; Text = "Couldn't read the gateway's speed settings." }
-    try { $r.Task = [int](Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).Settings.Priority } catch {}
+    $gt = Get-TaskQuick $TaskName; if ($gt) { $r.Task = $gt.Priority }
     try { $r.Kept = [bool](Get-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json" -Raw -ErrorAction Stop | ConvertFrom-Json).fullSpeed } catch {}
     $new = $false
     try {
@@ -1460,15 +1517,23 @@ function Update-UptimeLink {
     $uptimeTimer.Start()
 }
 
-function Show-UptimeHistory {
+function Set-OutageIgnored([datetime]$Start, [bool]$On) {
+    $all = @(Get-IgnoredOutages | Where-Object { [math]::Abs(($_ - $Start).TotalSeconds) -gt 90 }); if ($On) { $all += $Start }
+    ConvertTo-Json @{ ignored = @($all | Sort-Object | Select-Object -Last 200 | ForEach-Object { $_.ToString('s') }) } | Set-Content -LiteralPath "$env:USERPROFILE\.openclaw\upgrade-tool-uptime.json" -Encoding ASCII
+    Log "Outage of $($Start.ToString('yyyy-MM-dd HH:mm')): $(if ($On) { "doesn't count any more" } else { 'counts again' })"
+}
+# Shown again, in the same place, after an outage was taken out of the count or put back.
+function Show-UptimeHistory { $again = @{ Bounds = $null; Start = $null }; do { $again.Next = $false; Show-UptimeWindow $again } while ($again.Next) }
+function Show-UptimeWindow($again) {
     $hist = Get-OutageHistory
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "OpenClaw Gateway Uptime"
     $dlg.Size = New-Object System.Drawing.Size(860, 740)
-    $dlg.MinimumSize = New-Object System.Drawing.Size(700, 580)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(800, 580)
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $dlg.BackColor = $colorBg
+    Set-EscCloses $dlg
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $parts = foreach ($w in @(@('24 hours', 1), @('7 days', 7), @('30 days', 30))) {
@@ -1480,6 +1545,7 @@ function Show-UptimeHistory {
     $lblSum.Size = New-Object System.Drawing.Size(815, 20)
     $lblSum.Anchor = "Top, Left, Right"
     $lblSum.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblSum.AutoEllipsis = $true
     $lblSum.Text = $(if ($parts) { $parts -join ("   " + [char]0x00B7 + "   ") } else { "No watchdog log yet." })
     $dlg.Controls.Add($lblSum)
 
@@ -1639,8 +1705,8 @@ function Show-UptimeHistory {
     # Start-up times, from the watchdog's startup-history.csv (time from process start to "ready").
     $lblStart = New-Object System.Windows.Forms.Label
     $lblStart.Location = New-Object System.Drawing.Point(15, 270)
-    $lblStart.Size = New-Object System.Drawing.Size(815, 20)
-    $lblStart.Anchor = "Top, Left, Right"
+    $lblStart.Size = New-Object System.Drawing.Size(675, 20)
+    $lblStart.Anchor = "Top, Left, Right"; $lblStart.AutoEllipsis = $true
     $lblStart.Text = "Start-ups: none recorded yet (the watchdog records each one from OpenClaw's log)."
     try {
         $sf = "$env:USERPROFILE\.openclaw\logs\startup-history.csv"
@@ -1681,28 +1747,54 @@ function Show-UptimeHistory {
     [void]$list.Columns.Add("Down", 70)
     [void]$list.Columns.Add("Cause", 330)
     [void]$list.Columns.Add("Notes", 260)
-    foreach ($o in ($hist.Outages | Sort-Object Start -Descending)) {
+    foreach ($o in (@($hist.Outages) + @($hist.Ignored) | Sort-Object Start -Descending)) {
         $item = New-Object System.Windows.Forms.ListViewItem($o.Start.ToString('yyyy-MM-dd HH:mm'))
         [void]$item.SubItems.Add((Format-Minutes $o.Minutes))
         [void]$item.SubItems.Add($o.Cause)
         $notes = @()
         if ($o.Restarts) { $notes += "$($o.Restarts) restart attempt$(if ($o.Restarts -ne 1) { 's' })" }
         if ($o.Unobserved -ge 15) { $notes += "$(Format-Minutes $o.Unobserved) unobserved (PC off?)" }
+        $counts = -not $hist.Ignored.Contains($o); if (-not $counts) { $notes = @('not counted') + $notes }
         if ($o.Snapshot) { $notes += "snapshot -- double-click" }
         [void]$item.SubItems.Add(($notes -join "; "))
-        $item.Tag = $o.Snapshot
-        if (-not $o.End) { $item.ForeColor = [System.Drawing.Color]::DarkRed }
+        $item.Tag = [pscustomobject]@{ Snapshot = $o.Snapshot; Start = $o.Start; Over = [bool]$o.End; Counts = $counts }
+        if (-not $counts) { $item.ForeColor = [System.Drawing.Color]::Gray }
+        elseif (-not $o.End) { $item.ForeColor = [System.Drawing.Color]::DarkRed }
         elseif ($o.Cause -like 'early restart*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 30, 90, 160) }
         elseif ($o.Cause -like 'blocked*' -or $o.Cause -like 'auto-unblocked*' -or $o.Cause -like 'crash*' -or $o.Cause -like 'gateway stuck*' -or $o.Cause -like 'auto-fixed*') { $item.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 60, 0) }
         [void]$list.Items.Add($item)
+        if ($again.Start -and $o.Start -eq $again.Start) { $item.Selected = $true; $item.Focused = $true }
     }
+    $list.MultiSelect = $false; $list.HideSelection = $false
     $list.Add_DoubleClick({
         try {
             $sel = $list.SelectedItems
-            if ($sel.Count -and $sel[0].Tag) { Start-Process explorer.exe "`"$($sel[0].Tag)`"" }
+            if ($sel.Count -and $sel[0].Tag.Snapshot) { Start-Process explorer.exe "`"$($sel[0].Tag.Snapshot)`"" }
         } catch {}
     }.GetNewClosure())
     $dlg.Controls.Add($list)
+
+    $btnCount = New-Object System.Windows.Forms.Button
+    $btnCount.Location = New-Object System.Drawing.Point(700, 264)
+    $btnCount.Size = New-Object System.Drawing.Size(130, 26)
+    $btnCount.Anchor = "Top, Right"
+    Set-FlatButtonStyle $btnCount
+    $dlg.Controls.Add($btnCount)
+    $tipCount = New-Object System.Windows.Forms.ToolTip
+    $tipCount.SetToolTip($btnCount, "For an outage that says nothing about OpenClaw, like while the PC was overloaded.`nIt stays in the list, but not in the percentages, the charts, the weekly report or the upgrade results.")
+    $label = {
+        $t = $(if ($list.SelectedItems.Count) { $list.SelectedItems[0].Tag })
+        $btnCount.Text = $(if ($t -and -not $t.Counts) { 'Count it again' } else { "Don't count it" }); $btnCount.Enabled = [bool]($t -and $t.Over)
+    }.GetNewClosure()
+    & $label
+    $list.Add_SelectedIndexChanged($label)
+    $btnCount.Add_Click({
+        try {
+            $t = $list.SelectedItems[0].Tag; Set-OutageIgnored $t.Start $t.Counts
+            $again.Start = $t.Start; $again.Bounds = $dlg.Bounds; $again.Next = $true; $dlg.Close()
+        } catch { Log "UPTIME COUNT ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    if ($again.Bounds) { $dlg.StartPosition = 'Manual'; $dlg.Bounds = $again.Bounds }
 
     $lblNote = New-Object System.Windows.Forms.Label
     $lblNote.Location = New-Object System.Drawing.Point(15, 653)
@@ -1710,6 +1802,7 @@ function Show-UptimeHistory {
     $lblNote.Anchor = "Bottom, Left, Right"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
     $lblNote.Text = "From the watchdog's 5-minute checks$(if ($hist.Since) { " since $($hist.Since.ToString('MMM d, yyyy'))" }) (+-5 min). Not counted: upgrades, and time the PC was asleep or off."
+    $lblNote.AutoEllipsis = $true
     $dlg.Controls.Add($lblNote)
 
     $btnLog = New-Object System.Windows.Forms.Button
@@ -1748,8 +1841,10 @@ function Show-UptimeHistory {
     $btnFroze.Add_Click({ try { Show-FreezeCauses } catch { Log "WHAT FROZE IT ERROR: $($_.Exception.Message)" } })
     $dlg.Controls.Add($btnFroze)
 
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
+    if ($again.Next) { Update-UptimeLink }
 }
 
 # Day-by-day view of the watchdog's daily digests of OpenClaw's own log (logs\daily\*.json):
@@ -1775,6 +1870,7 @@ function Show-DigestViewer {
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $dlg.BackColor = $colorBg
+    Set-EscCloses $dlg
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $lblTop = New-Object System.Windows.Forms.Label
@@ -1847,7 +1943,7 @@ function Show-DigestViewer {
             }
             $o.Add("")
             $o.Add("ERRORS: $($d.errors.count)   WARNINGS: $($d.errors.warnCount)")
-            foreach ($e in @($d.errors.top | Where-Object { $_ })) { $o.Add(("  {0,4}x  {1}" -f $e.count, $e.msg)) }
+            foreach ($e in @($d.errors.top | Where-Object { $_ } | Select-Object -First 20)) { $o.Add(("  {0,4}x  {1}" -f $e.count, $e.msg)) }
             $txt.Text = $o -join "`r`n"
         } catch { $txt.Text = "Couldn't show this day: $($_.Exception.Message)" }
     }.GetNewClosure())
@@ -1862,6 +1958,7 @@ function Show-DigestViewer {
     $dlg.Controls.Add($btnDir)
 
     $dlg.Add_Shown({ if ($list.Items.Count) { $list.Items[0].Selected = $true } }.GetNewClosure())
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -1873,53 +1970,6 @@ $linkUptime.Add_Click({
 $btnViewCrashes.Add_Click({
     try { Show-CrashViewer } catch { Log "VIEW CRASHES ERROR: $($_.Exception.Message)" }
 })
-
-# Runs a command with CreateNoWindow so it never flashes its own console window.
-# Goes through powershell.exe -Command (not cmd.exe /c): on this machine both `npm` and
-# `openclaw` resolve to .ps1 scripts (npm.ps1 under C:\tools\node-26.12.1, openclaw.ps1 in
-# the npm global folder) which cmd.exe cannot execute at all -- it silently falls through to
-# a different, unrelated binary on PATH instead, which is why this returned npm's generic
-# usage text ("npm <command>") rather than the real version.
-# Real incident: ReadToEnd() here has NO timeout of its own, and it's called BEFORE
-# WaitForExit(15000) -- so that 15s figure was never actually enforced on the read, only on
-# whatever came after it, which nothing did. This call runs synchronously in the Shown handler
-# on the UI thread, so when `openclaw`/`npm` hit the known "prints real output then a node
-# grandchild keeps stdout open" bug (documented and worked around everywhere else in this file
-# via Invoke-OpenClawCommand's async-read + taskkill pattern), this one just hung forever with
-# zero protection -- confirmed live: the window froze solid, "Not Responding", immediately after
-# "Shown event fired" and before "Shown handler completed" ever printed. Fixed to use the same
-# async-read + bounded-timeout + taskkill pattern as Invoke-OpenClawCommand.
-function Invoke-Silent([string]$commandLine, [int]$timeoutSec = 15) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "powershell.exe"
-    $psi.Arguments = "-NoProfile -NonInteractive -Command `"$commandLine`""
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $p = New-Object System.Diagnostics.Process
-    $p.StartInfo = $psi
-    $started = Get-Date
-    $p.Start() | Out-Null
-    # Only for openclaw commands (the cleanup enumerates every process, ~0.3s): clean up whatever
-    # the command left behind -- see Stop-ProcessTreeSince.
-    $cleanup = ($commandLine -match 'openclaw') -and [bool](Get-Command Stop-ProcessTreeSince -ErrorAction SilentlyContinue)
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit($timeoutSec * 1000)) {
-        if ($cleanup) { $null = Stop-ProcessTreeSince $p.Id $started }
-        # THE REAL BUG, confirmed live from repeated multi-minute-to-80-minute hangs with no
-        # exception ever logged: -Wait here blocks until taskkill ITSELF finishes, and Windows
-        # can take a very long time to actually tear down a process stuck in a kernel-level I/O
-        # wait (e.g. `npm view ...`'s real network call hanging) -- this was reintroducing an
-        # unbounded block on the UI thread right inside the code meant to bound it. Fire-and-
-        # forget the kill instead; we don't need to wait for it to finish to return control.
-        try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
-        return "(timed out after ${timeoutSec}s)"
-    }
-    if ($cleanup) { $null = Stop-ProcessTreeSince $p.Id $started }
-    return $outTask.GetAwaiter().GetResult()
-}
 
 # --- Tool self-update ------------------------------------------------------------------------
 # Checks this tool's GitHub releases in a Runspace (never on the UI thread -- a slow network
@@ -2135,13 +2185,18 @@ function Update-GatewayStatus {
     # without bound for no ongoing benefit now that both functions are known-fast. The Shown
     # handler's own STEP log lines around the call to this function are enough to localize any
     # future one-time hang to "inside Update-GatewayStatus" without this per-tick noise.
-    $listening = Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800
+    # Windows needs 2 seconds to say that nobody listens on a port, and the window stands still meanwhile. Its list of
+    # ports says so at once.
+    $listening = (Test-GatewayPort) -and (Test-PortOpen -ComputerName "127.0.0.1" -Port 18789 -TimeoutMs 800)
     $wasUp = $script:gatewayUp
     $script:gatewayUp = $listening
-    try { Update-LockHolderCheck -JustWentDown ($wasUp -eq $true -and -not $listening) } catch { Log "LOCK CHECK ERROR: $($_.Exception.Message)" }
+    if (-not $script:openClawMissing) { try { Update-LockHolderCheck -JustWentDown ($wasUp -eq $true -and -not $listening) } catch { Log "LOCK CHECK ERROR: $($_.Exception.Message)" } }
     if ($listening) {
         $lblGateway.Text = [char]0x25CF + "  Gateway: UP  (listening on 127.0.0.1:18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkGreen
+    } elseif ($script:openClawMissing -or $script:openClawNew) {
+        $lblGateway.Text = [char]0x25CF + "  Gateway: none yet  (it comes with OpenClaw's setup)"
+        $lblGateway.ForeColor = [System.Drawing.Color]::DimGray
     } else {
         $lblGateway.Text = [char]0x25CF + "  Gateway: DOWN  (not listening on 18789)"
         $lblGateway.ForeColor = [System.Drawing.Color]::DarkRed
@@ -2175,7 +2230,7 @@ function Update-GatewayStatus {
     $watchdogPath = "$env:USERPROFILE\.openclaw\logs\watchdog-$(Get-Date -Format yyyy-MM).log"
     if (Test-Path $watchdogPath) {
         $last = Get-Content $watchdogPath -Tail 1 -ErrorAction SilentlyContinue
-        $lblWatchdog.Text = if ($last) { "Last watchdog event: $last" } else { "Last watchdog event: (log empty)" }
+        $lblWatchdog.Text = if ($last -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d):\d\d\] (.*)$') { "Watchdog, $(([datetime]$Matches[1]).ToString('MMM d h:mm tt')): $($Matches[2])" } elseif ($last) { "Last watchdog event: $last" } else { "Last watchdog event: (log empty)" }
     } else {
         $lblWatchdog.Text = "Last watchdog event: (no watchdog log found)"
     }
@@ -2252,6 +2307,12 @@ function Show-LockHolder($h) {
             $lblLockHolder.ForeColor = [System.Drawing.Color]::DimGray
             $btnStopLockHolder.Visible = $false
         }
+        'stale' {
+            $text = [char]0x26A0 + " A gateway that's gone (PID $($h.Pid)) left its lock behind$(if ($h.NowIs) { "; that number is $($h.NowIs)'s now" })"
+            $tip = "$text`n`nThe watchdog removes such a lock and starts the gateway again. Diagnose does it right away."
+            $lblLockHolder.ForeColor = [System.Drawing.Color]::DarkRed
+            $btnStopLockHolder.Visible = $false
+        }
         default {
             $text = "Nothing holds the gateway lock -- the gateway just isn't running."
             $tip = "$text`n`nThe watchdog restarts it after 8 minutes down, or use Restart Gateway now."
@@ -2290,7 +2351,7 @@ $lockTimer.Add_Tick({
         }
     }
     $run.PS.Dispose()
-    Show-LockHolder $holder
+    if (-not $script:openClawMissing) { Show-LockHolder $holder }   # nothing to hold it otherwise
   } catch {
     Log "LOCK TIMER ERROR: $($_.Exception.Message)"
     $script:lockRun = $null
@@ -2344,12 +2405,12 @@ Get-GatewayLockHolder
   }
 })
 
-# Deliberately NOT called from the 10s $statusTimer: Get-ScheduledTask is the same kind of
-# WMI-backed call that bit us with Get-NetTCPConnection earlier in this file. Only refreshed on
+# Deliberately NOT called from the 10s $statusTimer: a WMI-backed call bit us earlier in this file with
+# Get-NetTCPConnection, and this used to be one (Get-TaskQuick isn't). Only refreshed on
 # Shown, Refresh, and after a job finishes -- same cadence as Update-BackupStats.
 function Update-WatchdogButton {
-    try {
-        $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
+    $t = Get-TaskQuick "OpenClaw Gateway Watchdog"
+    if ($t) {
         if ($t.State -eq "Disabled") {
             $btnToggleWatchdog.Text = [char]0x25CF + " &Watchdog: OFF"
             $toolTip.SetToolTip($btnToggleWatchdog, "The auto-restart watchdog is OFF -- click to turn it back on. If the gateway goes down, nothing restarts it while it's off.")
@@ -2361,7 +2422,7 @@ function Update-WatchdogButton {
             $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::DarkGreen
             $script:watchdogDisabled = $false
         }
-    } catch {
+    } else {
         $btnToggleWatchdog.Text = "Watchdog: not found"
         $btnToggleWatchdog.ForeColor = [System.Drawing.Color]::Gray
         $script:watchdogDisabled = $false
@@ -2396,7 +2457,7 @@ function Update-BackupStats {
     # true for a file, so this function went ahead and called Get-ChildItem -File -Recurse on a
     # literal file path -- not a directory -- which hung catastrophically (confirmed: >60s and
     # still not returned, reproduced directly outside the GUI entirely). Every bug fixed earlier
-    # in this file (the Invoke-Silent timeout, the taskkill -Wait) was real but was never the
+    # in this file (a timeout, the taskkill -Wait) was real but was never the
     # actual blocker for THIS symptom. Now verifies it's genuinely a directory first, and if
     # something else is sitting at that path, reports that clearly instead of ever calling
     # Get-ChildItem on it.
@@ -2469,12 +2530,30 @@ $statusTimer.Start()
 # process (version checks, the portal lookup, the job's own commands) is excluded. Defined once
 # as text so both the UI (dot-sourced below) and every job Runspace get the same copy.
 $openClawProcSrc = @'
+# Is this PC overloaded? Its processor use doesn't say: programs in the background share a few slow cores. Here, with
+# 27% of the processor in use, 140 threads were waiting for their turn and programs took up to a minute to start.
+# $null if it isn't, or if it can't be told.
+function Get-PcJam {
+    $cpu = { $h = @{}; foreach ($p in @(Get-Process)) { try { $h[$p.Id] = @($p.ProcessName, $p.TotalProcessorTime.TotalSeconds) } catch {} }; $h }
+    $a = & $cpu; $sw = [Diagnostics.Stopwatch]::StartNew(); $n = @()
+    foreach ($i in 1..3) {
+        try { $n += [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_System -Property ProcessorQueueLength -OperationTimeoutSec 15 -ErrorAction Stop).ProcessorQueueLength } catch { return }
+        if ($i -lt 3) { Start-Sleep -Milliseconds 600 }
+    }
+    $wait = @($n | Sort-Object)[0]; if ($wait -lt 2 * [Environment]::ProcessorCount) { return }
+    $b = & $cpu; $sec = $sw.Elapsed.TotalSeconds; $by = @{}
+    foreach ($id in $b.Keys) { if ($a[$id]) { $by[$b[$id][0]] += $b[$id][1] - $a[$id][1] } }
+    [pscustomobject]@{ Waiting = $wait; Top = @($by.Keys | Where-Object { $by[$_] / $sec -ge 0.3 } | Sort-Object { -$by[$_] } | Select-Object -First 3) }
+}
+# How long something took, for people: "45 s", "6m 40s".
+function Format-Took([double]$Sec) { $s = [int][math]::Round($Sec); $(if ($s -lt 60) { "$s s" } else { "{0}m {1:00}s" -f [math]::Floor($s / 60), ($s % 60) }) }
 function Get-OpenClawCliProcesses {
     $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
     $parent = @{}
     foreach ($p in $all) { $parent[[int]$p.ProcessId] = [int]$p.ParentProcessId }
     foreach ($p in $all) {
         if ($p.Name -ne 'node.exe' -or "$($p.CommandLine)" -notmatch 'openclaw\.mjs') { continue }
+        if ("$($p.CommandLine)" -match 'openclaw\.mjs"?\s+channels status --json') { continue }   # the watchdog asking, for a few seconds
         $id = [int]$p.ProcessId
         $ours = $false
         for ($i = 0; $i -lt 40 -and $id; $i++) {
@@ -2528,9 +2607,41 @@ function Stop-ProcessTreeSince([int]$RootId, [datetime]$Since) {
     try { Stop-Process -Id $RootId -Force -ErrorAction Stop } catch {}
     $stopped
 }
-function Test-GatewayProcessAlive {
+# Get-NetTCPConnection takes 1 to 3 seconds for this, .NET 10 milliseconds.
+function Test-GatewayPort { foreach ($l in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) { if ($l.Port -eq 18789) { return $true } }; $false }
+# The process that listens there, 0 if none. Asked while the gateway still runs, so its seconds don't count.
+function Get-GatewayListener { try { [int]@(Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction Stop)[0].OwningProcess } catch { 0 } }
+# Until the port is quiet and that process is gone: only then has it let go of its files. 30 seconds at most.
+function Wait-GatewayStopped([int]$Id) {
+    $end = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $end -and ((Test-GatewayPort) -or ($Id -and (Get-Process -Id $Id -ErrorAction SilentlyContinue)))) { Start-Sleep -Milliseconds 300 }
+    Start-Sleep -Seconds 1
+}
+function Test-GatewayProcessAlive([datetime]$Since = [datetime]::MinValue) {
     [bool](Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' })
+        Where-Object { "$($_.CommandLine)" -match 'index\.js"?\s+gateway' -and $_.CreationDate -ge $Since })
+}
+# The node.exe that the gateway is started with, as its start file says. '' if that says nothing.
+function Get-GatewayNodePath {
+    try { $m = [regex]::Match([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\gateway.cmd"), '(?im)^\s*(?:"([^"\r\n]+\\node\.exe)"|([a-z%]\S*\\node\.exe)\s)'); if ($m.Success) { return [Environment]::ExpandEnvironmentVariables("$($m.Groups[1].Value)$($m.Groups[2].Value)") } } catch {}
+    ''
+}
+# After an 'openclaw update', OpenClaw can look after itself: the gateway then runs a release of its own in
+# ~\.openclaw\git-install, npm's copy only leads there, and another one from npm doesn't reach the gateway.
+# Where that is; '' for an ordinary npm install.
+function Get-ManagedRelease {
+    $oc = Join-Path $env:USERPROFILE '.openclaw'
+    try { $m = [regex]::Match([IO.File]::ReadAllText("$oc\gateway.cmd"), '(?im)^(?!\s*(?:rem\b|::)).*?([a-z%][^"\r\n]*?[\\/]git-install)[\\/]'); if ($m.Success) { return "$oc\git-install" } } catch {}
+    if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'npm\node_modules\openclaw\.openclaw-launcher')) { return "$oc\git-install" }
+    ''
+}
+# Whether the process with the lock's number is the one that wrote it. After a restart of the PC, Windows can give that
+# number to any program. OpenClaw takes that one for a running gateway then, and doesn't start (its issue #160061).
+function Test-LockOwner($Born, $Lock) {
+    if (-not $Born) { return $true }
+    try { $at = [double]$Lock.startTime; if ($at -gt 1e12 -and $at -lt 1e14) { return [math]::Abs(($Born.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds - $at) -lt 5000 } } catch {}
+    try { $at = $(if ($Lock.createdAt -is [datetime]) { $Lock.createdAt } else { [datetime]::Parse("$($Lock.createdAt)", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind') }); return $Born.ToUniversalTime() -le $at.ToUniversalTime().AddSeconds(30) } catch {}
+    $true
 }
 # Who holds OpenClaw's gateway state lock (~\.openclaw\tmp\openclaw\gateway.state.lock). Real
 # incidents (2026-12-11, twice): with the gateway down, `openclaw message send` from a Command
@@ -2559,12 +2670,12 @@ function Get-GatewayLockHolder([string]$Path = (Join-Path $env:USERPROFILE '.ope
                 [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime() }
     } catch {}
     $info = [ordered]@{ State = ''; Pid = [int]$lock.pid; Role = "$($lock.role)"; Phase = "$($lock.startupPhase)"
-                        LockedAt = $lockedAt; Kind = $null; TopPid = 0; Started = $null; Launcher = $null }
+                        LockedAt = $lockedAt; Kind = $null; TopPid = 0; Started = $null; Launcher = $null; NowIs = '' }
     $byId = @{}
     foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $byId[[int]$p.ProcessId] = $p }
     $proc = $byId[$info.Pid]
-    if (-not $proc -or ($lockedAt -and $proc.CreationDate -and $proc.CreationDate -gt $lockedAt.AddSeconds(30))) {
-        $info.State = 'stale'
+    if (-not $proc -or -not (Test-LockOwner $proc.CreationDate $lock)) {
+        $info.State = 'stale'; if ($proc) { $info.NowIs = "$($proc.Name)" }
         return [PSCustomObject]$info
     }
     $top = $proc; $launcher = $null; $cur = $proc
@@ -2606,6 +2717,152 @@ function Stop-GatewayLockHolder([int]$ExpectedPid) {
 '@
 . ([scriptblock]::Create($openClawProcSrc))
 
+# Plugins that didn't come with OpenClaw itself (from npm). OpenClaw passes over one that needs a newer OpenClaw,
+# and only its log says so. After a rollback that is the plugin of the newer version: 'doctor --fix' gets
+# plugins that are too old, but leaves newer ones alone. So Discord, say, would be gone.
+$pluginFitSrc = @'
+function Get-PlainVersion([string]$v) { if ($v -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+# Enough of npm's range syntax for plugin peerDependencies: >=, <=, >, <, =, ^, ~, x/*,
+# space-separated AND, || OR.
+function Test-VersionRange([string]$range, [version]$v) {
+    if (-not $range -or $range.Trim() -in @('*', 'x', 'latest')) { return $true }
+    foreach ($alt in ($range -split '\|\|')) {
+        $ok = $true
+        foreach ($c in ($alt.Trim() -split '\s+' | Where-Object { $_ })) {
+            if ($c -notmatch '^(>=|<=|>|<|=|\^|~)?v?(\d+)\.(\d+)\.(\d+)') { continue }
+            $op = $Matches[1]; $b = [version]"$($Matches[2]).$($Matches[3]).$($Matches[4])"
+            $pass = switch ($op) {
+                '>=' { $v -ge $b } '<=' { $v -le $b } '>' { $v -gt $b } '<' { $v -lt $b }
+                '^'  { $v -ge $b -and $v.Major -eq $b.Major }
+                '~'  { $v -ge $b -and $v.Major -eq $b.Major -and $v.Minor -eq $b.Minor }
+                default { $v -eq $b }
+            }
+            if (-not $pass) { $ok = $false; break }
+        }
+        if ($ok) { return $true }
+    }
+    $false
+}
+# The copy in use of each. OpenClaw puts a marker next to one that it has replaced; of others, the newest counts.
+function Get-OwnPlugins {
+    $all = foreach ($d in @(Get-ChildItem -LiteralPath "$env:USERPROFILE\.openclaw\npm\projects" -Directory -ErrorAction SilentlyContinue)) {
+        if (Test-Path -LiteralPath "$($d.FullName)\.openclaw-retained-npm-installs") { continue }
+        try { $deps = ([IO.File]::ReadAllText("$($d.FullName)\package.json") | ConvertFrom-Json).dependencies } catch { continue }
+        foreach ($name in @($deps.PSObject.Properties | ForEach-Object { $_.Name })) {
+            $at = "$($d.FullName)\node_modules\$($name -replace '/', '\')"
+            try { $p = [IO.File]::ReadAllText("$at\package.json") | ConvertFrom-Json } catch { continue }
+            if (-not $p.openclaw) { continue }
+            # Windows PowerShell can't read a property without a name, and Discord's file has one.
+            $id = ''; $title = ''; try { $m = [IO.File]::ReadAllText("$at\openclaw.plugin.json") -replace '""\s*:', '"_":' | ConvertFrom-Json; $id = "$($m.id)"; $title = "$($m.name)" } catch {}
+            $lock = "$($d.FullName)\package-lock.json"
+            [pscustomobject]@{ Package = $name; Id = $id; Name = $(if ($title) { $title } else { $name }); Version = "$($p.version)"
+                               Needs = @(@($p.openclaw.compat.pluginApi, $p.openclaw.install.minHostVersion) | Where-Object { $_ } | ForEach-Object { "$_" }); At = $(if (Test-Path -LiteralPath $lock) { (Get-Item -LiteralPath $lock).LastWriteTime } else { $d.LastWriteTime }) }
+        }
+    }
+    @($all | Where-Object { $_ } | Group-Object Package | Sort-Object Name | ForEach-Object { @($_.Group | Sort-Object At)[-1] })
+}
+# Why this version of OpenClaw passes over a plugin, '' if it doesn't.
+function Get-Misfit($Plugin, [string]$Version) {
+    $v = Get-PlainVersion $Version; if (-not $v) { return '' }
+    foreach ($n in $Plugin.Needs) { if (-not (Test-VersionRange $n $v)) { return $(if ($n -match '^>=\s*(\S+)$') { "needs OpenClaw $($Matches[1]) or newer" } else { "needs OpenClaw $n" }) } }
+    ''
+}
+# What 'openclaw plugins list --json' says about plugins that are on and can't be loaded: name and reason.
+function Get-PluginTrouble([string]$Text) {
+    try { $j = $Text.Substring($Text.IndexOf('{')) | ConvertFrom-Json } catch { return }
+    $names = @{}; foreach ($p in @($j.plugins)) { if ($p.id) { $names["$($p.id)"] = "$($p.name)" } }
+    $all = @($j.plugins | Where-Object { $_ -and $_.status -eq 'error' -and $_.enabled -ne $false } | ForEach-Object { [pscustomobject]@{ Id = "$($_.id)"; Why = "$($_.error)" } }) +
+           @($j.diagnostics | Where-Object { $_ -and $_.level -eq 'error' -and $_.pluginId } | ForEach-Object { [pscustomobject]@{ Id = "$($_.pluginId)"; Why = "$($_.message)" } })
+    foreach ($g in @($all | Group-Object Id | Sort-Object Name)) { [pscustomobject]@{ Name = $(if ($names[$g.Name]) { $names[$g.Name] } else { $g.Name }); Why = "$(@($g.Group | Where-Object { $_.Why })[0].Why)" } }
+}
+# In a job, after doctor and before the gateway starts: the matching release of each plugin that doesn't fit.
+function Repair-Plugins([string]$Version) {
+    $odd = @(Get-OwnPlugins | Where-Object { (Get-Misfit $_ $Version) -and $_.Id -match '^[\w-]+$' }); if (-not $odd) { return }
+    foreach ($p in $odd) { "The $($p.Name) plugin ($($p.Version)) $(Get-Misfit $p $Version), so OpenClaw $Version would leave it out." }
+    # Doctor can have started the gateway already, and OpenClaw changes no plugins while it runs.
+    if (Test-GatewayPort) { $id = Get-GatewayListener; $null = Invoke-OpenClawCommand 'gateway stop --force' 60; Wait-GatewayStopped $id }
+    "Getting the release that goes with OpenClaw $Version (this can take a few minutes)..."
+    $r = Invoke-OpenClawCommand "plugins update $(@($odd | ForEach-Object { $_.Id }) -join ' ') --accept-capabilities --acknowledge-install-policy-warning" 900
+    # A line for every place in a plugin's code that OpenClaw can't compile: hundreds, and nothing to act on.
+    "$($r.Output)" -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s*Plugin runtime compatibility:' } | Select-Object -Last 25 | ForEach-Object { "  $_" }
+    foreach ($p in @(Get-OwnPlugins | Where-Object { $_.Package -in $odd.Package })) {
+        $why = Get-Misfit $p $Version
+        if ($why) { "  The $($p.Name) plugin still $why. It won't work until you upgrade OpenClaw again; 'Update Plugins' tries this once more." } else { "  $($p.Name) $($p.Version) is in place." }
+    }
+}
+'@
+
+# Which chat channels (Discord, Telegram, ...) are connected, as the gateway itself records it. A gateway
+# that answers can still have a dead channel, and an upgrade is when that happens. Reading it changes
+# nothing and shows no secrets, but OpenClaw's command takes 5-15 seconds: start it early, read it later.
+$channelSrc = @'
+function Start-ChannelStatus([int]$Port = 18789, [string]$Ask = 'channels status') {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { $a = $c.BeginConnect('127.0.0.1', $Port, $null, $null); if (-not ($a.AsyncWaitHandle.WaitOne(1000) -and $c.Connected)) { return $null } } catch { return $null } finally { $c.Close() }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo 'cmd.exe', "/d /c openclaw $Ask --json 2>nul"
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    try { $p = [System.Diagnostics.Process]::Start($psi); [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync() } } catch { $null }
+}
+# Accounts: the channel accounts that are switched on. $null if the gateway couldn't say (down, starting).
+function ConvertFrom-ChannelStatus([string]$Text) {
+    try { $j = $Text.Substring($Text.IndexOf('{')) | ConvertFrom-Json } catch { return $null }
+    if ($j.gatewayReachable -eq $false -or $j.configOnly -or -not $j.channelAccounts) { return $null }
+    $all = @(foreach ($p in $j.channelAccounts.PSObject.Properties) {
+        $label = "$($j.channelLabels.($p.Name))"; if (-not $label) { $label = $p.Name }
+        $on = @(@($p.Value) | Where-Object { $_ -and $_.enabled -ne $false -and $_.configured -ne $false })
+        foreach ($a in $on) {
+            $ok = $a.running -eq $true -and $a.connected -ne $false -and "$($a.lifecycle)" -notin 'blocked', 'stopped'
+            $why = ConvertTo-ShortReason "$($a.lastError)"
+            if (-not $why) { $why = $(if ($a.running -ne $true) { "it isn't running" } else { 'no connection' }) }
+            [pscustomobject]@{ Id = "$($p.Name)/$($a.accountId)"; Name = $label + $(if ($on.Count -gt 1) { " ($($a.accountId))" }); Ok = $ok; Busy = $a.busy -eq $true; Why = $(if ($ok) { '' } else { $why }) }
+        }
+    })
+    [pscustomobject]@{ Accounts = $all }
+}
+function Read-StatusText($Run, [int]$MaxSec = 60) {
+    if (-not $Run) { return '' }
+    $done = $false; try { $done = $Run.Out.Wait($MaxSec * 1000) } catch {}
+    if (-not $done) { try { & taskkill.exe /T /F /PID $Run.P.Id 2>$null | Out-Null } catch {}; return '' }
+    $Run.Out.Result
+}
+function Complete-ChannelStatus($Run, [int]$MaxSec = 60) { ConvertFrom-ChannelStatus (Read-StatusText $Run $MaxSec) }
+# What can be shown of an error: an address can hold a bot's token (Telegram's do), and so can any long word.
+function ConvertTo-ShortReason([string]$Text) {
+    $t = "$(@($Text -split "`r?`n" | Where-Object { $_.Trim() })[0])".Trim() -replace '\w+://\S+', '(address)' -replace '[\w.:~+/=-]{24,}', '(...)'
+    if ($t.Length -gt 160) { $t.Substring(0, 157) + '...' } else { $t }
+}
+# OpenClaw's own scheduled jobs, from 'openclaw cron list --all'. Trouble is '' for a job that's fine, and otherwise
+# what to say after its name. Failing once is no trouble: OpenClaw tries again by itself. $null = it couldn't say.
+function ConvertFrom-JobList([string]$Text) {
+    try { $j = $Text.Substring($Text.IndexOf('{')) | ConvertFrom-Json } catch { return $null }
+    if (-not $j.PSObject.Properties['jobs']) { return $null }
+    $all = @(foreach ($x in @($j.jobs | Where-Object { $_ })) {
+        $s = $x.state; $n = [int]$s.consecutiveErrors; $why = ConvertTo-ShortReason "$($s.lastError)"; $say = ''
+        if ($x.enabled -eq $false) {
+            if (-not $s.autoDisabled) { continue }   # switched off by the user, or a one-time job that's done
+            $say = "was switched off by OpenClaw$(if ("$($s.autoDisabled.reason)" -eq 'schedule-errors') { ", because it can't work out when to run it" } else { ' after too many errors' })"
+        } elseif ($x.reauthorizationRequired -eq $true) { $say = 'has to be allowed again before it can run' }
+        elseif ($n -ge 2) { $say = "has failed $n times in a row" }
+        [pscustomobject]@{ Id = "$($x.id)"; Name = @(@("$($x.displayName)", "$($x.name)", "$($x.id)") | Where-Object { $_ })[0]; Running = "$($x.status)" -eq 'running'
+                           Kind = ($say -replace '\d+', '#'); Trouble = $(if ($say) { $say + $(if ($why) { ": $($why.TrimEnd('.'))" }) } else { '' }) }
+    })
+    [pscustomobject]@{ Jobs = $all }
+}
+# "Discord", "Discord and Telegram", "Discord, Slack and Telegram"
+function Join-Names([string[]]$Names) { $n = @($Names | Where-Object { $_ }); $(if ($n.Count -lt 2) { "$n" } else { "$($n[0..($n.Count - 2)] -join ', ') and $($n[-1])" }) }
+# From a job, for the check after it: which channels are connected before anything is stopped.
+function Write-ChannelsBefore($Now) {
+    if (-not $Now) { return }
+    $on = @($Now.Accounts | Where-Object { $_.Ok })
+    if ($on) { "Connected now: $(Join-Names $on.Name). Once the gateway has settled afterwards, this is checked again." }
+    foreach ($a in @($Now.Accounts | Where-Object { -not $_.Ok })) { "Not connected, already before this run: $($a.Name) ($($a.Why))" }
+    "__CHANNELS__:$(ConvertTo-Json -InputObject @($on | Select-Object Id, Name, Ok) -Compress)"
+}
+# What was connected in $Before and isn't now.
+function Get-LostChannels($Before, $Now) { foreach ($b in @($Before | Where-Object { $_.Ok })) { $a = @($Now.Accounts | Where-Object { $_.Id -eq $b.Id })[0]; if (-not $a -or -not $a.Ok) { [pscustomobject]@{ Name = $b.Name; Why = $(if ($a) { $a.Why } else { "OpenClaw doesn't list it any more" }) } } } }
+'@
+. ([scriptblock]::Create($channelSrc))
+
 # --- Version check on load ---------------------------------------------------------------
 # The whole body is wrapped in one try/catch: an exception thrown inside a WinForms event
 # handler is NOT caught by the outer try/catch around Application.Run (that only guards
@@ -2614,10 +2871,62 @@ function Stop-GatewayLockHolder([int]$ExpectedPid) {
 # exception in this handler taking down the whole process via .NET's default UI-thread
 # unhandled-exception policy. Every event handler in this script needs this same guard; a crash
 # here must never again disappear with zero trace.
+# Is OpenClaw on this PC? State: 'here' (this tool can work with it), 'elsewhere' (one that it can't look after, Why
+# says which) or 'none'. Gone: there are signs of one, but its program files are missing. Data: it has been set up.
+# Also brings this program's own PATH up to date: started before Node.js or OpenClaw was installed, it doesn't know
+# their folders yet.
+$openClawFindSrc = @'
+function Update-OwnPath {
+    $have = @($env:PATH -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ })
+    foreach ($scope in 'Machine', 'User') {
+        foreach ($d in @("$([Environment]::GetEnvironmentVariable('Path', $scope))" -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ })) {
+            if ($have -notcontains $d) { $env:PATH = "$($env:PATH.TrimEnd(';'));$d"; $have += $d }
+        }
+    }
+}
+function Find-OpenClaw {
+    Update-OwnPath
+    $r = [pscustomobject]@{ State = 'none'; Version = ''; Path = ''; Why = ''; Gone = $false; Data = $false }
+    $oc = Join-Path $env:USERPROFILE '.openclaw'; $npm = Join-Path $env:APPDATA 'npm'
+    $ver = { param($Dir) try { "$((Get-Content -LiteralPath "$Dir\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } catch { '' } }
+    $whole = { param($Dir) (Test-Path -LiteralPath "$Dir\openclaw.mjs") -and (& $ver $Dir) }
+    $r.Data = [bool]((Test-Path -LiteralPath "$oc\openclaw.json") -or $env:OPENCLAW_CONFIG_PATH -or $env:OPENCLAW_STATE_DIR)
+    $cmd = @(Get-Command openclaw.cmd, openclaw.exe, openclaw.bat -CommandType Application -ErrorAction SilentlyContinue)[0]
+    if ($cmd) {
+        # npm's launcher (and pnpm's) says where the program is. One that says nothing is taken at its word.
+        $at = Split-Path $cmd.Source; $text = ''
+        if ($cmd.Source -notlike '*.exe') { try { $text = [IO.File]::ReadAllText($cmd.Source) } catch {} }
+        $m = [regex]::Match($text, '(?:%~dp0|%dp0%)\\?([^"\r\n]*?node_modules\\openclaw)\\', 'IgnoreCase')
+        $dir = $(if ($m.Success) { [IO.Path]::GetFullPath((Join-Path $at $m.Groups[1].Value)) } else { '' })
+        if (-not $dir -or (& $whole $dir) -or (Test-Path -LiteralPath "$dir\.openclaw-launcher")) {
+            $r.State = 'here'; $r.Path = $cmd.Source; $r.Version = & $ver $(if ($dir) { $dir } else { "$npm\node_modules\openclaw" }); return $r
+        }
+        $r.Gone = $true
+    } elseif ((& $whole "$npm\node_modules\openclaw") -and (Test-Path -LiteralPath "$npm\openclaw.cmd")) {
+        $env:PATH = "$($env:PATH.TrimEnd(';'));$npm"
+        $r.State = 'here'; $r.Path = "$npm\openclaw.cmd"; $r.Version = & $ver "$npm\node_modules\openclaw"; return $r
+    }
+    # Another kind of OpenClaw: a second one next to it would want the same port and the same data.
+    $runs = ''
+    try { $m = [regex]::Match([IO.File]::ReadAllText("$oc\gateway.cmd"), '([A-Za-z]:\\[^"\r\n]*?\\node_modules\\openclaw)\\', 'IgnoreCase'); if ($m.Success) { $runs = $m.Groups[1].Value } } catch {}
+    if ($runs -and (& $whole $runs)) { $r.State = 'elsewhere'; $r.Path = $runs; $r.Why = "OpenClaw's gateway runs from $runs, a copy without an openclaw command. This tool only looks after an OpenClaw that was installed with npm install -g." }
+    elseif (Test-Path -LiteralPath "$oc\bin\openclaw.cmd") { $r.State = 'elsewhere'; $r.Path = "$oc\bin\openclaw.cmd"; $r.Why = "OpenClaw's desktop app has put its own OpenClaw on this PC ($oc\bin), and keeps it up to date itself." }
+    else {
+        $d = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.GetValue('DistributionName'))" } | Where-Object { $_ -match 'openclaw' })[0]
+        if ($d) { $r.State = 'elsewhere'; $r.Why = "OpenClaw's Windows app has set up a gateway inside WSL (its '$d' Linux), and looks after it itself." }
+        elseif (Test-GatewayPort) {
+            $p = $null; try { $p = Get-Process -Id (Get-GatewayListener) -ErrorAction Stop } catch {}
+            $r.State = 'elsewhere'; $r.Why = $(if ($p.ProcessName -match '^wsl') { "An OpenClaw inside WSL (Linux on Windows) already answers on port 18789." } else { "Something already answers on port 18789, OpenClaw's own$(if ($p) { ": the program $($p.ProcessName)" }). That can be OpenClaw's Windows app, for example." }) + " Two gateways can't share a port."
+        } elseif ($runs) { $r.Gone = $true }
+    }
+    $r
+}
+'@
+
 # Version checks run off the UI thread: done inline they froze the freshly opened window for
 # ~3s on every launch (openclaw --version plus npm view, back to back). Both commands start at
 # once here, so the wait is the slower of the two rather than their sum.
-$versionScriptText = $openClawProcSrc + @'
+$versionScriptText = $openClawProcSrc + $openClawFindSrc + @'
 
 function Start-Cmd([string]$cmdLine) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -2643,6 +2952,12 @@ function Finish-Cmd($c, [datetime]$deadline) {
     $null = Stop-ProcessTreeSince $c.P.Id $c.Started
     return $c.Out.GetAwaiter().GetResult().Trim()
 }
+$f = Find-OpenClaw; "__FOUND__:" + (ConvertTo-Json -InputObject $f -Compress)
+if ($f.State -ne 'here') {
+    "__CUR__:"; $v = ''
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $v = "$((Invoke-RestMethod -Uri 'https://registry.npmjs.org/openclaw/latest' -TimeoutSec 20 -UseBasicParsing).version)" } catch {}
+    "__LATEST__:$v"; return
+}
 $deadline = (Get-Date).AddSeconds(20)
 $cur = Start-Cmd "openclaw --version"
 $latest = Start-Cmd "npm view openclaw version"
@@ -2662,6 +2977,7 @@ function Start-VersionCheck {
     $lblLatest.ForeColor = $colorText
     $linkWhatsNew.Visible = $false
     $script:versionRun = Start-BackgroundScript -ScriptText $versionScriptText -ArgumentList @()
+    $script:versionRun | Add-Member Found $false
     $versionTimer.Start()
 }
 
@@ -2691,9 +3007,43 @@ function Update-UpdateBanner([string]$curText, [string]$latestText) {
     }
 }
 
+# No OpenClaw yet, or one that hasn't been set up: the main button leads there instead of to an upgrade.
+$script:openClaw = $null; $script:openClawMissing = $false; $script:openClawNew = $false; $script:firstRun = $false
+function Set-OpenClawFound($Found) {
+    $was = $script:openClawMissing -or $script:openClawNew
+    $script:openClaw = $Found; $script:openClawMissing = $Found.State -ne 'here'
+    $script:openClawNew = $Found.State -eq 'here' -and -not $Found.Data -and -not $script:gatewayUp
+    if ($script:openClawMissing) {
+        $lblCurrent.Text = $(if ($Found.State -eq 'elsewhere') { "OpenClaw: not one that this tool can look after" } elseif ($Found.Gone) { "OpenClaw's program files are missing" } else { "OpenClaw isn't installed on this PC" })
+    }
+    if ($script:openClawMissing -or $script:openClawNew) {
+        $btnUpgrade.Text = $(if ($script:openClawMissing) { "&Install OpenClaw..." } else { "Set &Up OpenClaw..." })
+        $toolTip.SetToolTip($btnUpgrade, "Node.js if it's needed, OpenClaw from npm, then OpenClaw's own setup. Nothing is changed before you click Install in the window that opens.")
+        Log "OpenClaw: $($Found.State)$(if ($Found.Gone) { ', program files missing' })$(if ($script:openClawNew) { ', not set up yet' }) $($Found.Why)"
+    } elseif ($was) { $btnUpgrade.Text = "&Upgrade Now"; $toolTip.SetToolTip($btnUpgrade, $upgradeTip) }
+    if (-not $script:bgRun) { Enable-ActionButtons }
+    if ($script:openClawMissing) { Set-LockRow $false }
+    Update-GatewayStatus
+    if ($script:firstRun) { Start-FirstRun }
+}
+# First launch: Quick setup (which offers the tour), or first of all OpenClaw itself.
+function Start-FirstRun {
+    $script:firstRun = $false
+    [void]$form.BeginInvoke([Action]{
+        try { if ($script:openClawMissing -or $script:openClawNew) { Show-InstallOpenClaw } else { Show-QuickSetup } } catch { Log "QUICK SETUP ERROR: $($_.Exception.Message)" }
+    })
+}
+
 $versionTimer.Add_Tick({
   try {
-    if (-not $script:versionRun -or -not $script:versionRun.Async.IsCompleted) { return }
+    if (-not $script:versionRun) { return }
+    # Where OpenClaw is comes first, long before the two commands have answered.
+    if (-not $script:versionRun.Found) {
+        # One by one: a pipe from the output of a script that still runs waits until it's done, and the window with it.
+        $s = ''; $o = $script:versionRun.Output; for ($i = 0; $i -lt $o.Count -and -not $s; $i++) { if ("$($o[$i])" -like '__FOUND__:*') { $s = "$($o[$i])" } }
+        if ($s) { $script:versionRun.Found = $true; Set-OpenClawFound ($s.Substring(10) | ConvertFrom-Json) }
+    }
+    if (-not $script:versionRun.Async.IsCompleted) { return }
     $versionTimer.Stop()
     try { $script:versionRun.PS.EndInvoke($script:versionRun.Async) | Out-Null } catch {}
     $cur = ""; $latest = ""
@@ -2705,9 +3055,12 @@ $versionTimer.Add_Tick({
     $script:versionRun.PS.Dispose()
     $script:versionRun = $null
     Log "STEP: version check returned: current=[$cur] latest=[$latest]"
-    $lblCurrent.Text = $(if ($cur) { "Current version: $cur" } else { "Current version: (could not detect -- is openclaw on PATH?)" })
+    # A command that didn't answer in time (a busy PC): the program's own files say which version it is.
+    if (-not $cur -and $script:openClaw -and $script:openClaw.State -eq 'here' -and $script:openClaw.Version) { $cur = "OpenClaw $($script:openClaw.Version)" }
+    if (-not $script:openClawMissing) { $lblCurrent.Text = $(if ($cur) { "Current version: $cur" } else { "Current version: (could not detect -- is openclaw on PATH?)" }) }
     $lblLatest.Text = $(if ($latest) { "Latest on npm: $latest" } else { "Latest on npm: (could not check -- offline?)" })
-    Update-UpdateBanner $cur $latest
+    if (-not $script:openClawMissing -and -not $script:openClawNew) { Update-UpdateBanner $cur $latest }
+    if ($script:firstRun) { Start-FirstRun }
     if ($script:latestVersion) { Send-UpdateNotice 'openclaw' $script:latestVersion (ConvertTo-PlainVersion $cur) }
   } catch {
     Log "VERSION CHECK ERROR: $($_.Exception.Message)"
@@ -2818,7 +3171,7 @@ function Set-WatchdogNotifiedVersion([string]$ver) {
         if (-not $owned) { Log "Update notice: watchdog busy, its state not updated"; return }
         $s = Get-Content $watchdogStateFile -Raw -ErrorAction Stop | ConvertFrom-Json
         $s | Add-Member -NotePropertyName 'lastNotifiedVersion' -NotePropertyValue $ver -Force
-        $s | ConvertTo-Json | Set-Content -Path $watchdogStateFile
+        $s | ConvertTo-Json -Depth 5 | Set-Content -Path $watchdogStateFile
     } catch { Log "Update notice: could not update watchdog state: $($_.Exception.Message)" }
     finally { if ($owned) { try { $m.ReleaseMutex() } catch {} }; if ($m) { $m.Dispose() } }
 }
@@ -2877,7 +3230,7 @@ function Update-TrayStatus {
             'watchdog-off' { "OpenClaw gateway: up (watchdog OFF)" }
             'struggling'   { "OpenClaw gateway: up but struggling ($($script:struggling.Sec)s frozen/10 min)" }
             'blocked'      { "OpenClaw gateway: BLOCKED by openclaw $($h.Kind)" }
-            default        { "OpenClaw gateway: DOWN" }
+            default        { $(if ($script:openClawMissing -or $script:openClawNew) { "OpenClaw isn't $(if ($script:openClawNew) { 'set up' } else { 'installed' }) yet" } else { "OpenClaw gateway: DOWN" }) }
         }
         if ($script:bgRun) { $tip = "OpenClaw: job running -- $($lblStatus.Text)" }
         $notifyIcon.Text = $(if ($tip.Length -gt 63) { $tip.Substring(0, 60) + "..." } else { $tip })
@@ -2973,10 +3326,16 @@ $notifyIcon.Add_BalloonTipClicked({
 $notifyIcon.Add_BalloonTipClosed({ if (-not $script:trayMode) { $notifyIcon.Visible = $false } })
 
 # Closing the window: hide to the tray in tray mode; otherwise (or via Exit) really close, asking
-# first if a job is running. Shutdown/logoff closes are never blocked.
+# first if a job is running. A shutdown is held up for a job only (Set-Busy gave Windows the reason, and
+# whoever sits there can still choose to shut down anyway). Windows only listens to a program with a visible
+# window: from the tray, nothing holds it up, and the watchdog notices afterwards that the job was cut off.
 $form.Add_FormClosing({
     param($sender, $e)
     try {
+        if ($e.CloseReason -eq [System.Windows.Forms.CloseReason]::WindowsShutDown -and $script:bgRun) {
+            if ($form.Visible) { $e.Cancel = $true; Log 'Windows wants to shut down: asked it to wait for the running job'; return }
+            Log 'Windows shuts down in the middle of a job. The watchdog will say so when it is back.'
+        }
         if ($e.CloseReason -ne [System.Windows.Forms.CloseReason]::UserClosing) { return }
         if ($script:trayMode -and -not $script:reallyExit) {
             $e.Cancel = $true
@@ -3112,7 +3471,7 @@ $alertConfigFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-alerts.jso
 function Get-AlertConfig {
     $c = $null
     try { if (Test-Path $alertConfigFile) { $c = Get-Content $alertConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json } } catch {}
-    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true; backup = $true; disk = $true }
+    $events = [ordered]@{ down = $true; recovered = $true; autofix = $true; struggling = $false; slowstart = $true; upgrades = $true; impact = $true; report = $true; issues = $true; backup = $true; disk = $true; channels = $true }
     if ($c -and $c.events) { foreach ($k in @($events.Keys)) { if ($c.events.PSObject.Properties[$k]) { $events[$k] = [bool]$c.events.$k } } }
     [pscustomobject]@{ Webhook = $(if ($c -and $c.webhook) { "$($c.webhook)" } else { '' }); Events = $events }
 }
@@ -3274,19 +3633,62 @@ function Stop-HealthWatch([string]$Why) {
     $healthTimer.Stop()
 }
 
+# After a passed health check: are the channels that were connected before the run connected again?
+# One that isn't gets a few minutes more: some services make a bot wait before it may reconnect.
+$channelCheckSrc = "param(`$Before, `$GapSec)`r`n" + $channelSrc + @'
+$list = $Before | ConvertFrom-Json; $lost = $null
+for ($i = 1; $i -le 4; $i++) {
+    $now = Complete-ChannelStatus (Start-ChannelStatus) 90
+    if ($now) { $lost = @(Get-LostChannels @($list | ForEach-Object { $_ }) $now); if (-not $lost.Count) { break } }
+    if ($i -lt 4) { Start-Sleep -Seconds $GapSec }
+}
+if ($null -eq $lost) { '?' } else { ConvertTo-Json -InputObject @($lost) -Compress }
+'@
+$script:chanRun = $null; $script:chanGapSec = 60
+$chanTimer = New-Object System.Windows.Forms.Timer; $chanTimer.Interval = 1000
+function Start-ChannelCheck([string]$Version, [string]$Kind) {
+    if ($script:chanRun -or -not $script:jobChannels -or $script:jobChannels -eq '[]') { return }
+    $script:chanRun = @{ Run = (Start-BackgroundScript -ScriptText $channelCheckSrc -ArgumentList @($script:jobChannels, $script:chanGapSec)); Version = $Version; Kind = $Kind; Names = (Join-Names @(($script:jobChannels | ConvertFrom-Json) | ForEach-Object { $_.Name })) }
+    $chanTimer.Start()
+}
+$chanTimer.Add_Tick({
+    $c = $script:chanRun; if (-not $c) { $chanTimer.Stop(); return }
+    if (-not $c.Run.Async.IsCompleted) { return }
+    $chanTimer.Stop(); $script:chanRun = $null
+    try {
+        $o = "$(@($c.Run.Output)[-1])"; try { $c.Run.PS.EndInvoke($c.Run.Async) | Out-Null } catch {}; $c.Run.PS.Dispose()
+        if (-not $o -or $o -eq '?') { Log 'Channel check: the gateway could not say'; Write-RunMarker "---- Channels: couldn't check whether $($c.Names) came back ----"; return }
+        $lost = @($o | ConvertFrom-Json | ForEach-Object { $_ })
+        $mine = -not $script:bgRun -and -not $script:health -and $lblStatus.Text -like "OpenClaw $($c.Version) is healthy*"
+        if (-not $lost.Count) {
+            Log "Channel check: $($c.Names) connected after the $($c.Kind)"; Write-RunMarker "---- Channels: connected again: $($c.Names) ----"
+            if ($mine) { $lblStatus.Text = "OpenClaw $($c.Version) is healthy$(if ($script:jobOffline) { " (offline for $($script:jobOffline))" }). Connected: $($c.Names)." }
+            return
+        }
+        $names = Join-Names @($lost | ForEach-Object { $_.Name }); $why = @($lost | ForEach-Object { "$($_.Name): $($_.Why)" }) -join '; '
+        Log "Channel check: NOT connected after the $($c.Kind): $names"; Write-RunMarker "---- Channels: NOT connected since the $($c.Kind): $why ----"
+        $is = $(if ($lost.Count -gt 1) { "aren't" } else { "isn't" })
+        if ($mine) { $lblStatus.Text = "OpenClaw $($c.Version) runs, but $names $is connected. Diagnose && Fix says why."; $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0) }
+        Show-TrayBalloon "$names $is connected" "It was before the $($c.Kind) to OpenClaw $($c.Version). $why" ([System.Windows.Forms.ToolTipIcon]::Warning)
+        Send-Alert 'upgrades' "$names $is connected since the $($c.Kind) to OpenClaw $($c.Version)" "The gateway itself runs. Diagnose & Fix in the upgrade tool says more."
+    } catch { Log "CHANNEL CHECK ERROR: $($_.Exception.Message)" }
+})
+
 function Complete-HealthWatch([bool]$Healthy, [string]$Why) {
     $h = $script:health
     $script:health = $null
     $healthTimer.Stop()
     if (-not $h) { return }
     if ($Healthy) {
-        $msg = "The gateway has answered steadily for $healthyAfterMin minutes since the $($h.Kind)$(if ($h.From -and $h.From -ne $h.To) { " from $($h.From)" })."
+        $off = $(if ($script:jobOffline) { "offline for $($script:jobOffline)" })
+        $msg = "The gateway has answered steadily for $healthyAfterMin minutes since the $($h.Kind)$(if ($h.From -and $h.From -ne $h.To) { " from $($h.From)" })$(if ($off) { ". It was $off for it" })."
         Log "Health check: OpenClaw $($h.To) healthy"
         Write-RunMarker "---- Health check passed: OpenClaw $($h.To) healthy ----"
-        $lblStatus.Text = "OpenClaw $($h.To) is healthy after the $($h.Kind)."
+        $lblStatus.Text = "OpenClaw $($h.To) is healthy after the $($h.Kind)$(if ($off) { " ($off)" })."
         $lblStatus.ForeColor = [System.Drawing.Color]::Green
         if (-not (Test-WindowInFront)) { Show-TrayBalloon "OpenClaw $($h.To) looks healthy" $msg ([System.Windows.Forms.ToolTipIcon]::Info) }
         Send-Alert 'upgrades' "OpenClaw $($h.To) is running well" $msg
+        Start-ChannelCheck "$($h.To)" "$($h.Kind)"
         return
     }
     $msg = "After the $($h.Kind) to $($h.To), the gateway $Why."
@@ -3300,25 +3702,36 @@ function Complete-HealthWatch([bool]$Healthy, [string]$Why) {
         Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy" $msg
         return
     }
+    $back = Get-RollbackPlan $h.From; $cant = ($back.Needed -eq 'yes' -and -not $back.Backup); $from = $(if ($back.Needed -eq 'yes') { $back.Backup } else { '' })
+    if ($cant) { $msg += " OpenClaw $($h.From) can't be put back: it can't read today's data ($($back.Why)), and there's no backup from before." }
     if ($h.Auto) {
-        if ($script:cfg.autoRollback -and -not $script:bgRun) {
-            Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy -- rolling back" "$msg Rolling back to $($h.From) automatically."
+        if ($cant) {
+            Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy, and can't be rolled back" $msg
+            Show-TrayBalloon "OpenClaw $($h.To) isn't healthy" "$msg Open the tool to check." ([System.Windows.Forms.ToolTipIcon]::Warning)
+        } elseif ($script:cfg.autoRollback -and -not $script:bgRun) {
+            Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy -- rolling back" "$msg Rolling back to $($h.From) automatically$(if ($from) { ", with its data from just before the upgrade ($($back.At.ToString('MMM d, h:mm tt')))" })."
             Show-TrayBalloon "Rolling back to OpenClaw $($h.From)" "$msg Rolling back automatically." ([System.Windows.Forms.ToolTipIcon]::Warning)
-            Start-OpenClawJob 'rollback' $h.From ([bool]$script:cfg.autoCloseOthers) $true
+            Start-OpenClawJob 'rollback' $h.From ([bool]$script:cfg.autoCloseOthers) $true $from
         } else {
             Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy" "$msg Automatic rollback is off -- open the tool to roll back to $($h.From)."
             Show-TrayBalloon "OpenClaw $($h.To) isn't healthy" "$msg Click to open the tool and roll back." ([System.Windows.Forms.ToolTipIcon]::Warning)
         }
         return
     }
+    if ($cant) {
+        Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy" $msg
+        Show-MainWindow
+        [System.Windows.Forms.MessageBox]::Show("$msg`n`nThe watchdog keeps trying to restart the gateway.", "Upgrade health check failed", "OK", "Warning") | Out-Null
+        return
+    }
     Send-Alert 'upgrades' "OpenClaw $($h.To) is NOT healthy" "$msg The tool is offering to roll back to $($h.From)."
     Show-MainWindow
     $a = [System.Windows.Forms.MessageBox]::Show(
-        "OpenClaw $($h.To) doesn't look healthy: the gateway $Why.`n`nRoll back to $($h.From) now? It runs the same sequence as an upgrade (backup, stop, install $($h.From), doctor --fix, restart), then checks health again.`n`nNo = leave $($h.To) installed (the watchdog keeps trying to restart the gateway).",
+        "OpenClaw $($h.To) doesn't look healthy: the gateway $Why.`n`nRoll back to $($h.From) now? $(if ($from) { "It can't read the data as it is now ($($back.Why)), so OpenClaw's data from just before the upgrade ($($back.At.ToString('MMM d, h:mm tt'))) comes back with it. Chats since then are set aside in a folder." } else { "It runs the same sequence as an upgrade (backup, stop, put $($h.From) in place, doctor --fix, restart)." }) Then the health is checked again.`n`nNo = leave $($h.To) installed (the watchdog keeps trying to restart the gateway).",
         "Upgrade health check failed", "YesNo", "Warning")
     if ($a -eq [System.Windows.Forms.DialogResult]::Yes) {
         if ($script:bgRun) { [System.Windows.Forms.MessageBox]::Show("Another job is running -- use Rollback when it finishes.", "Rollback", "OK", "Information") | Out-Null; return }
-        Start-OpenClawJob 'rollback' $h.From $false $false
+        Start-OpenClawJob 'rollback' $h.From $false $false $from
     }
 }
 
@@ -3354,10 +3767,10 @@ function Complete-OpenClawJob {
         Start-HealthWatch $kind $script:jobFrom $script:jobTarget $auto
         return
     }
-    $why = $(if ($res -eq 'FAIL') { "npm couldn't install openclaw@$($script:jobTarget)" } else { "the job ended unexpectedly" })
+    $why = $(if ($res -ne 'FAIL') { "the job ended unexpectedly" } elseif ($script:jobWhy) { "$($script:jobWhy)".TrimEnd('.') } else { "npm couldn't install openclaw@$($script:jobTarget)" })
     Log "Job result: $verb to $($script:jobTarget) failed: $why"
     if ($auto -or -not (Test-WindowInFront)) {
-        Send-Alert 'upgrades' "Automatic $verb to OpenClaw $($script:jobTarget) failed" "$why. The gateway may be stopped; the watchdog restarts it within about 10 minutes. Details: the tool's run log."
+        Send-Alert 'upgrades' "Automatic $verb to OpenClaw $($script:jobTarget) failed" "$why.$(if ($why -notmatch 'Nothing was changed') { ' If the gateway is stopped, the watchdog restarts it within about 10 minutes.' }) Details: the tool's run log."
     }
 }
 
@@ -3366,7 +3779,8 @@ function Complete-OpenClawJob {
 # no UAC prompt at every logon -- the tool needs admin to stop and start the gateway task.
 $startupTaskName = 'OpenClaw Upgrade Tool (tray)'
 function Get-StartupTaskEnabled {
-    try { return ((Get-ScheduledTask -TaskName $startupTaskName -ErrorAction Stop).State -ne 'Disabled') } catch { return $false }
+    $t = Get-TaskQuick $startupTaskName
+    [bool]($t -and $t.State -ne 'Disabled')
 }
 function Set-StartupTask([bool]$On) {
     if (-not $On) {
@@ -3391,11 +3805,33 @@ function Set-StartupTask([bool]$On) {
 # pre-flight check as the Upgrade button. It upgrades only when there's a newer release that has
 # been out long enough and the pre-flight found nothing wrong -- other OpenClaw programs being open
 # don't count (closed first only if that's switched on). Then the health check above takes over.
-$script:autoRun = $null
+# An agent that is just answering someone isn't cut off: it tries again every 10 minutes, for an hour. The same
+# while other programs overload the PC, but after that hour it goes ahead.
+$script:autoRun = $null; $script:autoTries = 0; $script:autoAsked = $false
 $autoTimer = New-Object System.Windows.Forms.Timer
 $autoTimer.Interval = 1000
+$autoAgain = New-Object System.Windows.Forms.Timer; $autoAgain.Interval = 600000
+$autoAgain.Add_Tick({ $autoAgain.Stop(); try { if ($script:cfg.autoUpgrade -or $script:autoAsked) { Start-AutoUpgrade $false $true } else { Log 'Overnight upgrade: switched off meanwhile' } } catch { Log "OVERNIGHT UPGRADE ERROR: $($_.Exception.Message)" } })
 
-function Start-AutoUpgrade([bool]$Manual) {
+# What the pre-flight check found, for a run that nobody watches. WarnLines: only what should stop it. Wait: why it
+# should be tried again later instead.
+function Read-PreflightRun([string[]]$Lines) {
+    $r = @{ Resolved = $null; Installed = $null; Strays = 0; Warn = -1; Published = $null; WarnLines = @(); Busy = ''; Jam = $false }
+    foreach ($l in $Lines) {
+        if ($l -like '__TARGET__:*') { $p = $l.Substring(11) -split '\|', 2; $r.Resolved = $p[0]; $r.Installed = $p[1] }
+        elseif ($l -like '__STRAYS__:*') { $r.Strays = [int]$l.Substring(11) }
+        elseif ($l -like '__WARN__:*') { $r.Warn = [int]$l.Substring(9) }
+        elseif ($l -like '__PUBLISHED__:*') { try { $r.Published = [datetime]$l.Substring(14) } catch {} }
+        elseif ($l -like '__JAM__:*') { $r.Jam = $true }
+        elseif ($l -like '__BUSY__:*') { $r.Busy = $(if ($r.Busy) { "$($r.Busy); " }) + $l.Substring(9) }
+        elseif ($l -like '  ! *' -and $l -notmatch 'other OpenClaw program|an agent is answering in|scheduled jobs? running right now|this PC is overloaded right now') { $r.WarnLines += $l.Substring(4) }
+    }
+    $r.Wait = $(if ($r.Busy) { "OpenClaw is at work ($($r.Busy))" } elseif ($r.Jam) { 'this PC is overloaded right now, so the gateway would be offline for longer' } else { '' })
+    [pscustomobject]$r
+}
+
+function Start-AutoUpgrade([bool]$Manual, [bool]$Again = $false) {
+    $autoAgain.Stop(); if (-not $Again) { $script:autoTries = 0; $script:autoAsked = $Manual }
     if ($script:bgRun -or $script:health -or $script:autoRun) { Log "Overnight upgrade: skipped -- a job or health check is running"; return }
     if (-not $script:gatewayUp) {
         Log "Overnight upgrade: skipped -- the gateway is down"
@@ -3415,15 +3851,8 @@ $autoTimer.Add_Tick({
     $autoTimer.Stop()
     $script:autoRun = $null
     try { $a.Run.PS.EndInvoke($a.Run.Async) | Out-Null } catch {}
-    $resolved = $null; $installed = $null; $strays = 0; $warn = -1; $published = $null; $warnLines = @()
-    foreach ($o in @($a.Run.Output)) {
-        $l = "$o"
-        if ($l -like '__TARGET__:*') { $p = $l.Substring(11) -split '\|', 2; $resolved = $p[0]; $installed = $p[1] }
-        elseif ($l -like '__STRAYS__:*') { $strays = [int]$l.Substring(11) }
-        elseif ($l -like '__WARN__:*') { $warn = [int]$l.Substring(9) }
-        elseif ($l -like '__PUBLISHED__:*') { try { $published = [datetime]$l.Substring(14) } catch {} }
-        elseif ($l -like '  ! *' -and $l -notmatch 'other OpenClaw program') { $warnLines += $l.Substring(4) }
-    }
+    $pre = Read-PreflightRun @($a.Run.Output | ForEach-Object { "$_" })
+    $resolved = $pre.Resolved; $installed = $pre.Installed; $strays = $pre.Strays; $warn = $pre.Warn; $published = $pre.Published; $warnLines = @($pre.WarnLines); $busy = $pre.Busy
     $a.Run.PS.Dispose()
     $tv = ConvertTo-PlainVersion $resolved; $iv = ConvertTo-PlainVersion $installed
     $say = { param($m) Log "Overnight upgrade: $m"; if ($a.Manual) { [System.Windows.Forms.MessageBox]::Show($m, "Overnight upgrade", "OK", "Information") | Out-Null } }
@@ -3442,6 +3871,13 @@ $autoTimer.Add_Tick({
         & $say ("not upgrading to $resolved -- the pre-flight check found: " + ($warnLines -join '; '))
         Send-Alert 'upgrades' "Overnight upgrade to OpenClaw $resolved skipped" ("The pre-flight check found:`n- " + ($warnLines -join "`n- ") + "`nUpgrade by hand from the tool once that's sorted.")
         if (-not $a.Manual) { Show-TrayBalloon "Overnight upgrade skipped" "The pre-flight check for OpenClaw $resolved found a problem. Click to open the tool." ([System.Windows.Forms.ToolTipIcon]::Warning) }
+        return
+    }
+    if ($pre.Wait -and $script:autoTries -lt 6) { $script:autoTries++; $autoAgain.Start(); & $say "$($pre.Wait). Trying again in 10 minutes."; return }
+    if ($pre.Jam) { Log "Overnight upgrade: this PC is still overloaded, an hour later." }
+    if ($busy) {
+        & $say "OpenClaw has been at work for an hour ($busy) -- nothing changed."
+        Send-Alert 'upgrades' "Overnight upgrade to OpenClaw $resolved skipped" "OpenClaw was at work every time the tool looked, for an hour ($busy). The next try is tomorrow night."
         return
     }
     $closeOthers = ($strays -gt 0 -and [bool]$script:cfg.autoCloseOthers)
@@ -3485,6 +3921,9 @@ $prev = Get-WindowStats $from.AddDays(-7) $from
 $ev = @{ restarts = 0; unblocks = 0; stuck = 0; struggling = 0; preempt = 0 }
 $versions = New-Object System.Collections.Generic.List[string]
 $releases = New-Object System.Collections.Generic.List[string]
+$cut = New-Object System.Collections.Generic.List[string]
+$jobs = [ordered]@{}   # OpenClaw's scheduled jobs that were in trouble -> works again
+$gone = [ordered]@{}   # channel -> how often and how long it wasn't connected while the gateway ran
 foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs" -Filter 'watchdog-*.log' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 2)) {
     foreach ($line in [System.IO.File]::ReadAllLines($f.FullName)) {
         if ($line -notmatch '^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.*)$') { continue }
@@ -3498,6 +3937,13 @@ foreach ($f in @(Get-ChildItem "$env:USERPROFILE\.openclaw\logs" -Filter 'watchd
         elseif ($m -match '^VERSION: OpenClaw (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): $($Matches[1]) -> $($Matches[2])") }
         elseif ($m -match '^NODE: Node (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): Node $($Matches[1]) -> $($Matches[2])") }
         elseif ($m -match '^SPEED: gateway (\S+) -> (\S+)') { $versions.Add("$($t.ToString('ddd MMM d h:mm tt')): gateway speed $($Matches[1]) -> $($Matches[2])") }
+        elseif ($m -match "^CHANNEL: (.+?) isn't connected: ") {
+            if (-not $gone.Contains($Matches[1])) { $gone[$Matches[1]] = [pscustomobject]@{ N = 0; Min = 0.0; Since = $null } }
+            $gone[$Matches[1]].N++; $gone[$Matches[1]].Since = $t
+        }
+        elseif ($m -match '^CHANNEL: (.+) is connected again\.') { $c = $gone[$Matches[1]]; if ($c -and $c.Since) { $c.Min += ($t - $c.Since).TotalMinutes; $c.Since = $null } }
+        elseif ($m -match "^JOB: '(.+?)' (works again\.$)?") { $jobs[$Matches[1]] = [bool]$Matches[2] }
+        elseif ($m -match "^CUT OFF: (.+?)( from .*)? didn't finish") { $cut.Add("$($t.ToString('ddd MMM d h:mm tt')): $($Matches[1])") }
         elseif ($m -match '^UPDATE: OpenClaw (\S+) is available' -and -not ($releases | Where-Object { $_ -like "$($Matches[1]) *" })) { $releases.Add("$($Matches[1]) (noticed $($t.ToString('ddd MMM d')))") }
     }
 }
@@ -3529,6 +3975,9 @@ if ($n) {
 }
 $md.Add("- **Watchdog fixes:** $($ev.restarts) restart attempt$(if ($ev.restarts -ne 1) { 's' }), $($ev.stuck) stuck-gateway restart$(if ($ev.stuck -ne 1) { 's' }), $($ev.unblocks) lock-holder unblock$(if ($ev.unblocks -ne 1) { 's' }), $($ev.preempt) early restart$(if ($ev.preempt -ne 1) { 's' }) of a struggling gateway")
 $md.Add("- **Struggling episodes** (gateway up but frozen much of the time): $($ev.struggling)")
+$lost = @(foreach ($k in $gone.Keys) { $c = $gone[$k]; "$k $(if ($c.N -eq 1) { 'once' } else { "$($c.N) times" }), $(Format-Minutes ($c.Min + $(if ($c.Since) { ($now - $c.Since).TotalMinutes } else { 0 })))$(if ($c.Since) { ' and still gone' })" }) -join '; '
+if ($lost) { $md.Add("- **Lost channels** (the gateway ran, but they weren't connected): $lost") }
+if ($jobs.Count) { $md.Add("- **Scheduled jobs in trouble:** $(@($jobs.Keys | ForEach-Object { "$_$(if ($jobs[$_]) { ' (works again)' })" }) -join '; ')") }
 # Heaviest hours of the day for main-thread stalls, from the watchdog's stall history.
 try {
     $byHour = @{}; $stallTotal = 0.0; $stallRuns = 0; $prevTotal = 0.0; $prevRuns = 0
@@ -3614,15 +4063,16 @@ if ($n) {
     $md.Add("| Started | Down | Cause |"); $md.Add("|---|---|---|")
     foreach ($o in ($week.Outages | Sort-Object Start)) { $md.Add("| $($o.Start.ToString('ddd MMM d h:mm tt')) | $(Format-Minutes $o.Minutes) | $($o.Cause) |") }
 }
-if ($versions.Count -or $runs.Count -or $releases.Count) {
+if ($versions.Count -or $runs.Count -or $releases.Count -or $cut.Count) {
     $md.Add(""); $md.Add("## Upgrades and versions"); $md.Add("")
     foreach ($v in $versions) { $md.Add("- Installed: $v") }
     foreach ($r in $runs) { $md.Add("- $r") }
+    foreach ($r in $cut) { $md.Add("- Cut off in the middle, noticed $r") }
     foreach ($r in $releases) { $md.Add("- New release: $r") }
 }
 $md.Add("")
 $md.Add("*From the watchdog's 5-minute checks (times +-5 min); time the PC was off or asleep isn't counted. Generated $($now.ToString('yyyy-MM-dd HH:mm')) by the Unofficial Upgrade Tool for OpenClaw.*")
-$discord = "$summary`nWatchdog fixes: $fixes ($($ev.stuck) stuck restarts, $($ev.unblocks) unblocks). Struggling episodes: $($ev.struggling).$(if ($versions.Count) { "`nVersion changes: " + ($versions -join '; ') })"
+$discord = "$summary`nWatchdog fixes: $fixes ($($ev.stuck) stuck restarts, $($ev.unblocks) unblocks). Struggling episodes: $($ev.struggling).$(if ($lost) { "`nLost channels: $lost." })$(if ($jobs.Count) { "`nScheduled jobs in trouble: $(@($jobs.Keys | ForEach-Object { "$_$(if ($jobs[$_]) { ' (works again)' })" }) -join '; ')." })$(if ($cut.Count) { "`nCut off in the middle: $($cut -join '; ')." })$(if ($versions.Count) { "`nVersion changes: " + ($versions -join '; ') })"
 [pscustomobject]@{ Markdown = ($md -join "`r`n"); Summary = $summary; Discord = $discord; Percent = $week.Percent }
 '@
 
@@ -3698,8 +4148,8 @@ $scheduleTimer.Add_Tick({
 # task command line overrides it).
 $watchdogPrefsFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-watchdog.json'
 function Get-WatchdogPrefs {
-    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10; fullSpeed = $false }
-    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB }; if ($null -ne $j.fullSpeed) { $p.fullSpeed = [bool]$j.fullSpeed } } catch {}
+    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10; fullSpeed = $false; checkChannels = $true }
+    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.checkChannels) { $p.checkChannels = [bool]$j.checkChannels }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB }; if ($null -ne $j.fullSpeed) { $p.fullSpeed = [bool]$j.fullSpeed } } catch {}
     $p
 }
 function Save-WatchdogPrefs($p) { ($p | ConvertTo-Json) | Set-Content -Path $watchdogPrefsFile -Encoding ASCII }
@@ -3763,11 +4213,11 @@ function Show-SettingsDialog {
     $txtHook = & $mk TextBox $g3 110 21 340 22 $null
     $txtHook.UseSystemPasswordChar = $true
     $lnkHelp = & $mk LinkLabel $g3 458 24 95 20 "How to get one"
-    $lblHookState = & $mk Label $g3 110 46 440 18 $(if ($alertCfg.Webhook) { "A webhook is saved (encrypted for your Windows account). Paste a new one to replace it." } else { "Not set up. In Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy URL." })
+    $lblHookState = & $mk Label $g3 110 46 440 18 $(if ($alertCfg.Webhook) { "A webhook is saved (encrypted for your Windows account). Paste a new one to replace it." } else { "Not set up. Discord: Server Settings > Integrations > Webhooks > New > Copy URL." })
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
     $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
                 @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'),
-                @('issues', 'Watched issues'), @('backup', 'Backup trouble'), @('disk', 'Low disk space'))
+                @('issues', 'Watched issues'), @('backup', 'Backup trouble'), @('disk', 'Low disk space'), @('channels', 'Channels and jobs'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
         $x = 12 + ($i % 4) * 137; $y = 72 + [math]::Floor($i / 4) * 24
@@ -3809,17 +4259,19 @@ function Show-SettingsDialog {
 
     # Gateway watchdog
     $wdPrefs = Get-WatchdogPrefs
-    $g5 = & $mk GroupBox $dlg 12 646 560 108 "Gateway watchdog"
+    $g5 = & $mk GroupBox $dlg 12 646 560 110 "Gateway watchdog"
     $chkPreempt = & $mk CheckBox $g5 12 22 352 22 "Restart the gateway early when it has been struggling for"
     $numPreempt = & $mk NumericUpDown $g5 366 22 50 22 $null
     $numPreempt.Minimum = 10; $numPreempt.Maximum = 120; $numPreempt.Increment = 5; $numPreempt.Value = [int]$wdPrefs.preemptAfterMin
     $lblPreMin = & $mk Label $g5 421 24 60 20 "minutes"
-    $lblPreNote = & $mk Label $g5 12 48 540 30 "Struggling = frozen 4+ minutes out of 10. At most once every 6 hours, never within 45 minutes of a start. The gateway is offline while it starts again (often 10+ minutes here)."
+    $lblPreNote = & $mk Label $g5 12 46 540 15 "Struggling = frozen 4+ minutes out of 10. At most once every 6 hours; it's offline while it starts again."
     $lblPreNote.ForeColor = $gray; $lblPreNote.Font = $small
-    $lblDisk1 = & $mk Label $g5 12 82 218 20 "Warn me when drive $env:SystemDrive has less than"
-    $numDisk = & $mk NumericUpDown $g5 232 79 50 22 $null
+    $lblDisk1 = & $mk Label $g5 12 64 218 20 "Warn me when drive $env:SystemDrive has less than"
+    $numDisk = & $mk NumericUpDown $g5 232 61 50 22 $null
     $numDisk.Minimum = 0; $numDisk.Maximum = 500; $numDisk.Value = [math]::Min(500, [math]::Max(0, [int]$wdPrefs.lowDiskGB))
-    $lblDisk2 = & $mk Label $g5 288 82 200 20 "GB free (0 = never)"
+    $lblDisk2 = & $mk Label $g5 288 64 200 20 "GB free (0 = never)"
+    $chkChannels = & $mk CheckBox $g5 12 84 540 22 "Check Discord and the other channels every half hour, and scheduled jobs every 2 hours"
+    $chkChannels.Checked = [bool]$wdPrefs.checkChannels
     $chkPreempt.Checked = [bool]$wdPrefs.preemptRestart
     $syncPre = { foreach ($c in @($numPreempt, $lblPreMin)) { $c.Enabled = $chkPreempt.Checked } }.GetNewClosure()
     $chkPreempt.Add_CheckedChanged($syncPre); & $syncPre
@@ -3881,6 +4333,7 @@ function Show-SettingsDialog {
         $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
     }.GetNewClosure())
 
+    Limit-ToScreen $dlg
     $result = $dlg.ShowDialog($form)
     if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
         try {
@@ -3901,7 +4354,7 @@ function Show-SettingsDialog {
             $hook = $(if ($txtHook.Text.Trim()) { Protect-Webhook $txtHook.Text.Trim() } elseif ($btnRemove.Tag -eq 'remove') { '' } else { $alertCfg.Webhook })
             Save-AlertConfig $hook $events
             if ($chkStartup.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStartup.Checked }
-            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value; fullSpeed = (Get-WatchdogPrefs).fullSpeed })
+            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value; fullSpeed = (Get-WatchdogPrefs).fullSpeed; checkChannels = $chkChannels.Checked })
             if ($script:trayMode) { $notifyIcon.Visible = $true }
             Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min, low disk under $([int]$numDisk.Value) GB)"
         } catch {
@@ -3974,10 +4427,8 @@ $form.Add_Shown({
         $btnToggleWatchdog.Enabled = $true
         Update-WatchdogTaskAction
         try { Initialize-WatchedIssues; Update-IssuesLink } catch { Log "WATCHED ISSUES START ERROR: $($_.Exception.Message)" }
-        # First launch: Quick setup (which offers the tour) instead of going straight into the tour.
-        if (-not $script:tourShownBefore -and $form.Visible) {
-            try { Show-QuickSetup } catch { Log "QUICK SETUP ERROR: $($_.Exception.Message)" }
-        }
+        # First launch: opens once the version check has said whether there's an OpenClaw at all.
+        if (-not $script:tourShownBefore -and $form.Visible) { $script:firstRun = $true }
         Log "Shown handler completed"
     } catch {
         Log "SHOWN HANDLER ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
@@ -4001,7 +4452,7 @@ $form.Add_Shown({
 # live that Start-Job's child process hangs the instant it tries to spawn cmd.exe itself (even
 # a harmless --dry-run never returned), something specific to that job/process boundary. A
 # Runspace stays in this already-elevated, already-console-hidden process and doesn't have
-# that problem -- same mechanism as Invoke-Silent above, just off the UI thread so the window
+# that problem. It's off the UI thread, so the window
 # stays responsive and we can poll its output live.
 function Start-BackgroundScript([string]$ScriptText, [object[]]$ArgumentList) {
     $ps = [powershell]::Create()
@@ -4041,9 +4492,8 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
         $null = Stop-ProcessTreeSince $p.Id $started
         # Fire-and-forget, not -Wait: waiting for taskkill itself to finish can reintroduce an
-        # unbounded block if the target is stuck in a kernel-level I/O wait -- see Invoke-Silent
-        # above for the live incident that found this (there it froze the GUI; here it would
-        # just make a background job's own timeout take much longer than advertised).
+        # unbounded block if the target is stuck in a kernel-level I/O wait. That once froze the GUI for minutes;
+        # here it would just make a background job's own timeout take much longer than advertised.
         try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
         return [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after ${timeoutSec}s (process tree killed)"; ExitCode = -1 }
     }
@@ -4061,20 +4511,61 @@ function Invoke-OpenClawCommand([string]$argsLine, [int]$timeoutSec = 300) {
 # takes the gateway down for a meaningful stretch pauses it first and restores it in a `finally`
 # block, so it comes back even if the job fails partway through -- never left disabled by an
 # aborted run.
-function Suspend-GatewayWatchdog {
+# The gateway goes down and up on purpose in a run. The watchdog of v1.21.0 and later waits by itself meanwhile:
+# the file says what is going on, and Windows drops the mutex when this program ends, however it ends. So after
+# a restart of the PC in the middle of an upgrade the watchdog takes over again. An older one is switched off.
+function Suspend-GatewayWatchdog([string]$What = 'a run of the upgrade tool') {
     try {
         $t = Get-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop
-        if ($t.State -ne "Disabled") {
-            Disable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop | Out-Null
-            return $true
-        }
+        if ($t.State -eq "Disabled") { return $false }
+        $name = 'Global\OpenClawUpgradeToolAtWork'
+        try {
+            if (Select-String -LiteralPath "$env:USERPROFILE\.openclaw\gateway-watchdog.ps1" -Pattern $name -SimpleMatch -Quiet -ErrorAction Stop) {
+                $m = New-Object System.Threading.Mutex($false, $name)
+                [IO.File]::WriteAllText("$env:USERPROFILE\.openclaw\upgrade-tool-at-work.json", (ConvertTo-Json -InputObject @{ what = $What; at = (Get-Date).ToString('s') } -Compress))
+                [AppDomain]::CurrentDomain.SetData('OpenClawUpgradeToolAtWork', $m)   # not this runspace's: that can end first
+                return $true
+            }
+        } catch {}
+        Disable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop | Out-Null
+        return $true
     } catch {}
     return $false
 }
 function Resume-GatewayWatchdog {
+    $m = [AppDomain]::CurrentDomain.GetData('OpenClawUpgradeToolAtWork')
+    if ($m) {
+        try { [IO.File]::Delete("$env:USERPROFILE\.openclaw\upgrade-tool-at-work.json") } catch {}
+        [AppDomain]::CurrentDomain.SetData('OpenClawUpgradeToolAtWork', $null); $m.Dispose(); return
+    }
     try { Enable-ScheduledTask -TaskName "OpenClaw Gateway Watchdog" -ErrorAction Stop | Out-Null } catch {}
 }
 '@ + $openClawProcSrc + @'
+
+# When the gateway began to listen again. Doctor can start it long before doctor itself is done.
+$script:PortUpAt = $null
+function Update-PortClock { if (-not (Test-GatewayPort)) { $script:PortUpAt = $null } elseif (-not $script:PortUpAt) { $script:PortUpAt = Get-Date } }
+# CPU seconds and MB read and written so far by a command and everything it started, by process.
+function Get-TreeUse([int]$RootId, [datetime]$Since) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CreationDate -ge $Since.AddSeconds(-2) }); $use = @{}
+    $ids = New-Object System.Collections.Generic.List[int]; $ids.Add($RootId)
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        foreach ($p in $all) {
+            if ([int]$p.ParentProcessId -eq $ids[$i] -and -not $ids.Contains([int]$p.ProcessId)) { $ids.Add([int]$p.ProcessId) }
+            if ([int]$p.ProcessId -eq $ids[$i]) { $use[$ids[$i]] = @((($p.KernelModeTime + $p.UserModeTime) / 1e7), (($p.ReadTransferCount + $p.WriteTransferCount) / 1MB)) }
+        }
+    }
+    $use
+}
+# What it did between two of those: is it working, or waiting for something?
+function Format-TreeUse($Before, $After, [double]$Sec) {
+    $cpu = 0.0; $mb = 0.0
+    foreach ($k in $After.Keys) { $o = $(if ($Before.ContainsKey($k)) { $Before[$k] } else { @(0, 0) }); $cpu += [math]::Max(0, $After[$k][0] - $o[0]); $mb += [math]::Max(0, $After[$k][1] - $o[1]) }
+    $cores = $cpu / [math]::Max(1, $Sec)
+    if ($cores -ge 0.2) { "working: {0:N1} processor cores and {1:N0} MB of disk use since the last line like this" -f $cores, $mb }
+    elseif ($mb -ge 20) { "working on the disk: {0:N0} MB since the last line like this" -f $mb }
+    else { "mostly waiting: hardly any processor or disk use since the last line like this" }
+}
 
 # Like Invoke-OpenClawCommand, but for steps that can legitimately run a long database migration
 # (doctor --fix). Real incident: doctor was force-killed at a fixed 20 min while it held OpenClaw's
@@ -4082,8 +4573,15 @@ function Resume-GatewayWatchdog {
 # took another ~28 min. Past $softSec this keeps waiting (with a note every minute) instead of
 # killing it, up to $hardSec. With $StopOthers it also closes, every 15s, any other OpenClaw CLI/TUI
 # process that starts up -- an auto-relaunching agent seat grabbing the database is exactly what
-# stalled that migration in the first place. Writes progress lines to the output stream, so call
-# it on its own line (not `$x = ...`) and read the result from $script:PatientResult.
+# stalled that migration in the first place. Its output goes to the output stream line by line, as it
+# comes (it used to be shown at the end, after minutes of nothing), so call it on its own line (not
+# `$x = ...`) and read the result from $script:PatientResult; don't print its Output again.
+# doctor's own steps ("Doctor: Config repairs") and how long each took, longest first. Plain words for the ones
+# whose work is known; the others keep OpenClaw's name for them.
+function Get-LongSteps($Steps, [int]$MinSec = 10, [int]$Top = 4) {
+    $plain = @{ 'Config repairs' = 'settings and plugin updates'; 'maintenance finish' = 'starting the gateway again'; 'maintenance begin' = 'making sure nothing else uses the data'; 'Chat history' = 'checking the chat history'; 'Database engines' = 'checking the databases' }
+    foreach ($k in @($Steps.Keys | Sort-Object { -$Steps[$_] } | Where-Object { $Steps[$_] -ge $MinSec } | Select-Object -First $Top)) { [pscustomobject]@{ name = $(if ($plain[$k]) { $plain[$k] } else { "'$k'" }); sec = [math]::Round($Steps[$k]) } }
+}
 function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$hardSec, [bool]$StopOthers) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
@@ -4096,31 +4594,73 @@ function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$h
     $p.StartInfo = $psi
     $start = Get-Date
     $p.Start() | Out-Null
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    $lastNote = $start
-    while (-not $p.WaitForExit(15000)) {
-        $el = ((Get-Date) - $start).TotalSeconds
-        if ($StopOthers) {
-            foreach ($s in @(Stop-OpenClawCliProcesses)) { Write-Output "  Closed OpenClaw $s -- it would block the database migration." }
+    $rd = @($p.StandardOutput, $p.StandardError); $next = @($rd[0].ReadLineAsync(), $rd[1].ReadLineAsync())
+    $text = New-Object System.Text.StringBuilder; $quiet = New-Object System.Collections.ArrayList
+    $lastLine = $start; $lastNote = $start; $lastSweep = $start; $drain = $null; $use = @{}; $used = @{}; $steps = @{}; $step = ''; $stepAt = $start
+    while ($true) {
+        $got = $false
+        foreach ($i in 0, 1) {
+            while ($next[$i] -and $next[$i].IsCompleted) {
+                $x = $(try { $next[$i].Result } catch { $null })
+                if ($null -eq $x) { $next[$i] = $null; break }
+                $next[$i] = $rd[$i].ReadLineAsync(); $got = $true; [void]$text.AppendLine($x)
+                if (-not $x.Trim()) { continue }
+                $now = Get-Date
+                $label = ($x -replace '[^\w\s.,:()''"/@&%-]', ' ' -replace '-{3,}', ' ' -replace '\s+', ' ').Trim()
+                if ($label) {
+                    if (($now - $lastLine).TotalSeconds -ge 10) { [void]$quiet.Add([pscustomobject]@{ Sec = ($now - $lastLine).TotalSeconds; Label = $(if ($label.Length -gt 60) { $label.Substring(0, 57) + '...' } else { $label }) }) }
+                    $lastLine = $now
+                }
+                # "Doctor: Config repairs", and every 10 seconds "Doctor: Config repairs (20s elapsed)", also for the step around it.
+                if ($x -match '^\s*Doctor: (.+?)\s*$' -and $Matches[1] -notmatch '\(\d+s elapsed\)$') { if ($step) { $steps[$step] += ($now - $stepAt).TotalSeconds }; $step = $Matches[1]; $stepAt = $now }
+                Write-Output "  $x"
+            }
+        }
+        $now = Get-Date; $el = ($now - $start).TotalSeconds
+        if ($p.HasExited) {
+            # A child it left behind can hold its output open forever: closed, then a last look at what's there.
+            if (-not $drain) { $null = Stop-ProcessTreeSince $p.Id $start; $drain = $now.AddSeconds(5) }
+            if ((-not $next[0] -and -not $next[1]) -or $now -ge $drain) { break }
+            Start-Sleep -Milliseconds 50; continue
         }
         if ($el -ge $hardSec) {
             $null = Stop-ProcessTreeSince $p.Id $start
             try { Start-Process taskkill -ArgumentList "/T","/F","/PID",$p.Id -NoNewWindow -ErrorAction SilentlyContinue } catch {}
-            $script:PatientResult = [PSCustomObject]@{ Success = $false; Output = "TIMED OUT after $([int]($hardSec/60)) min (process tree killed)"; ExitCode = -1 }
+            Write-Output "  TIMED OUT after $([int]($hardSec/60)) min (process tree killed)"
+            $script:PatientResult = [PSCustomObject]@{ Success = $false; Output = "$text"; ExitCode = -1 }
             return
         }
-        if (((Get-Date) - $lastNote).TotalSeconds -ge 60) {
-            $lastNote = Get-Date
+        if (($now - $lastSweep).TotalSeconds -ge 15) {
+            $lastSweep = $now
+            if ($StopOthers) { foreach ($s in @(Stop-OpenClawCliProcesses)) { Write-Output "  Closed OpenClaw $s -- it would block the database migration." } }
+        }
+        if (($now - $lastNote).TotalSeconds -ge 60) {
+            $sec = ($now - $lastNote).TotalSeconds; $lastNote = $now
             $msg = "  ...still running ($([int]($el/60)) min)"
+            try { $used = Get-TreeUse $p.Id $start; $msg += ", $(Format-TreeUse $use $used $sec)"; $use = $used } catch {}
             if ($el -ge $softSec) { $msg += " -- longer than usual; OpenClaw is most likely still migrating its database, so this keeps waiting (up to $([int]($hardSec/60)) min) rather than interrupting it" }
             Write-Output $msg
         }
+        Update-PortClock
+        if (-not $got) { Start-Sleep -Milliseconds 300 }
     }
-    $null = Stop-ProcessTreeSince $p.Id $start
-    $out = $outTask.GetAwaiter().GetResult()
-    $err = $errTask.GetAwaiter().GetResult()
-    $script:PatientResult = [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = ($out + $err); ExitCode = $p.ExitCode }
+    $end = Get-Date
+    if (($end - $lastLine).TotalSeconds -ge 10) { [void]$quiet.Add([pscustomobject]@{ Sec = ($end - $lastLine).TotalSeconds; Label = '' }) }
+    $top = @($quiet | Sort-Object Sec -Descending | Select-Object -First 3 | ForEach-Object { (Format-Took $_.Sec) + $(if ($_.Label) { " before '$($_.Label)'" } else { ' at the end' }) })
+    if ($step) { $steps[$step] += ($end - $stepAt).TotalSeconds }
+    $long = @(Get-LongSteps $steps)
+    if ($long) { Write-Output "  openclaw $argsLine took $(Format-Took ($end - $start).TotalSeconds). The longest steps: $(@($long | ForEach-Object { "$($_.name) $(Format-Took $_.sec)" }) -join ', ')." }
+    elseif ($top) { Write-Output "  openclaw $argsLine took $(Format-Took ($end - $start).TotalSeconds). Longest without a word: $($top -join '; ')." }
+    $script:PatientResult = [PSCustomObject]@{ Success = ($p.ExitCode -eq 0); Output = "$text"; ExitCode = $p.ExitCode; Steps = $long }
+}
+
+# Starts the gateway's task, unless doctor --fix has the gateway running again already ($Since: when it was
+# stopped). A second one would only find the first and stop again. Windows doesn't prevent that when the task runs
+# a script that returns at once.
+function Start-GatewayTask([string]$TaskName, [datetime]$Since) {
+    if ((Test-GatewayPort) -or (Test-GatewayProcessAlive $Since)) { Write-Output "Doctor has already started the gateway again."; return }
+    Write-Output "Starting scheduled task '$TaskName'..."
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Write-Output "  Start-ScheduledTask reported: $($_.Exception.Message)" }
 }
 
 # Polls for the gateway port. Up to $softSec it behaves like the old fixed 5-minute wait; past that
@@ -4129,13 +4669,15 @@ function Invoke-OpenClawCommandPatient([string]$argsLine, [int]$softSec, [int]$h
 # $hardSec, and only gives up early if no gateway process exists at all. Result in $script:GatewayUp.
 function Wait-GatewayPort([int]$softSec, [int]$hardSec, [bool]$StopOthers) {
     $start = Get-Date
-    $lastNote = $start
+    $lastNote = $start; $lastSweep = $start.AddMinutes(-1)
     $script:GatewayUp = $false
     while ($true) {
-        if (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue) { $script:GatewayUp = $true; return }
+        Update-PortClock
+        if ($script:PortUpAt) { $script:GatewayUp = $true; return }
         $el = ((Get-Date) - $start).TotalSeconds
         if ($el -ge $hardSec) { return }
-        if ($StopOthers) {
+        if ($StopOthers -and ((Get-Date) - $lastSweep).TotalSeconds -ge 5) {
+            $lastSweep = Get-Date
             foreach ($s in @(Stop-OpenClawCliProcesses)) { Write-Output "  Closed OpenClaw $s -- it would block the gateway's startup migration." }
         }
         if ($el -ge $softSec) {
@@ -4146,10 +4688,270 @@ function Wait-GatewayPort([int]$softSec, [int]$hardSec, [bool]$StopOthers) {
             }
             Start-Sleep -Seconds 10
         } else {
-            Start-Sleep -Seconds 5
-            Write-Output "  ...still waiting ($([int]((Get-Date) - $start).TotalSeconds)s elapsed)"
+            Start-Sleep -Seconds 1
+            if (((Get-Date) - $lastNote).TotalSeconds -ge 15) { $lastNote = Get-Date; Write-Output "  ...still waiting ($([int]((Get-Date) - $start).TotalSeconds)s elapsed)" }
         }
     }
+}
+'@
+
+# --- What an upgrade did, for going back ------------------------------------------------------------
+# An upgrade can change OpenClaw's databases so that an older OpenClaw refuses them. Each database says
+# from which format on it can be read (its "reader floor": docs, reference/database-schemas/versioning),
+# and each release which formats it knows (package.json, openclaw.schemaVersions; npm shows it too). So
+# whether an older version can take over the data as it is, is known before anything is stopped. If it
+# can't, the backup made right before that upgrade goes back with it.
+# One line of JSON per upgrade or roll-back in ~\.openclaw\logs\upgrade-history.jsonl.
+$upgradeHistorySrc = @'
+function Invoke-NodeScript([string]$Js, [string[]]$NodeArgs) {
+    $ErrorActionPreference = 'Continue'
+    $f = Join-Path ([IO.Path]::GetTempPath()) "openclaw-tool-$([guid]::NewGuid().ToString('N')).js"
+    try { [IO.File]::WriteAllText($f, $Js); "$(& node.exe --no-warnings $f @NodeArgs 2>$null)" } catch { '' } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+# @{ state = 42; agent = 43 }: the format an OpenClaw must know to read the databases in $Dir. Safe while the
+# gateway runs: it never opens a database in a way that touches it or the files next to it.
+function Get-DatabaseFloors([string]$Dir = (Join-Path $env:USERPROFILE '.openclaw')) {
+    $r = @{}
+    $o = Invoke-NodeScript @"
+const { DatabaseSync } = require('node:sqlite'), { pathToFileURL } = require('url'), fs = require('fs'), path = require('path'), os = require('os');
+const dir = process.argv[2], r = {};
+const size = f => { try { return fs.statSync(f).size; } catch { return 0; } };
+function copy(from, to) {
+  const a = fs.openSync(from, 'r'), b = fs.openSync(to, 'w'), buf = Buffer.alloc(1 << 22);
+  try { for (let n; (n = fs.readSync(a, buf)); ) fs.writeSync(b, buf, 0, n); } finally { fs.closeSync(a); fs.closeSync(b); }
+}
+function read(name, options, floor, content) {
+  const d = new DatabaseSync(name, options), one = q => { try { return q && d.prepare(q).get(); } catch {} };
+  try {
+    let v = d.prepare('pragma user_version').get().user_version; const f = one(floor), c = one(content);
+    if (c && Number(c.v) > v) v = Number(c.v);
+    return f && f.v != null ? Number(f.v) : v;
+  } finally { d.close(); }
+}
+function look(key, file, ...queries) {
+  if (!size(file)) return;
+  let v, tmp;
+  // What a gateway that was ended had not yet moved from the journal into the database counts too. The
+  // journal is only read together with a copy: opening the original would change the files next to it.
+  if (size(file + '-wal') > 32 && size(file) + size(file + '-wal') < 1e9) try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'openclaw-tool-')); const t = path.join(tmp, 'copy');
+    copy(file, t); copy(file + '-wal', t + '-wal'); v = read(t, {}, ...queries);
+  } catch {} finally { if (tmp) try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); } catch {} }
+  if (!(v > 0)) try { const u = pathToFileURL(file); u.search = '?immutable=1'; v = read(u, { readOnly: true }, ...queries); } catch {}
+  if (v > 0 && !(r[key] >= v)) r[key] = v;
+}
+look('state', path.join(dir, 'state', 'openclaw.sqlite'), "select min_reader v from config_machine_state where state_key='state.schema.contentVersion'", "select value_json v from config_machine_state where state_key='state.schema.contentVersion'");
+let agents = []; try { agents = fs.readdirSync(path.join(dir, 'agents')); } catch {}
+for (const a of agents) look('agent', path.join(dir, 'agents', a, 'agent', 'openclaw-agent.sqlite'), "select min_reader v from schema_meta where meta_key='primary'");
+console.log(JSON.stringify(r));
+"@ @($Dir)
+    try { $j = $o | ConvertFrom-Json; foreach ($k in 'state', 'agent') { if ($j.$k) { $r[$k] = [int]$j.$k } } } catch {}
+    $r
+}
+# The formats the OpenClaw in $Dir knows; $null for one from before they were declared.
+function Get-SchemaSupport([string]$Dir) { try { $s = (Get-Content -LiteralPath "$Dir\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json).openclaw.schemaVersions; if ($s.state -or $s.agent) { return $s } } catch {}; $null }
+# Why an OpenClaw that knows $Support can't read databases with $Floors; '' if it can (or nothing says it can't).
+function Get-UnreadableReason($Support, $Floors) {
+    if (-not $Support -or -not $Floors) { return '' }
+    (@(foreach ($k in 'state', 'agent') { if ($Floors.$k -and $Support.$k -and [int]$Floors.$k -gt [int]$Support.$k) { "$(if ($k -eq 'agent') { "the agents' databases need" } else { 'the main database needs' }) format $($Floors.$k) now, and it knows up to $($Support.$k)" } }) -join '; ')
+}
+function Get-UpgradeHistoryFile { Join-Path $env:USERPROFILE '.openclaw\logs\upgrade-history.jsonl' }
+# Oldest first. A run writes its line twice: right after the switch, and complete at the end.
+function Read-UpgradeHistory {
+    $all = [ordered]@{}
+    try { foreach ($l in [IO.File]::ReadAllLines((Get-UpgradeHistoryFile))) { try { $e = $l | ConvertFrom-Json; if ($e.id) { $all["$($e.id)"] = $e } } catch {} } } catch {}
+    @($all.Values)
+}
+function Write-UpgradeHistory([hashtable]$Entry) {
+    try {
+        $f = Get-UpgradeHistoryFile; $d = Split-Path $f; if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        [IO.File]::AppendAllText($f, (ConvertTo-Json -InputObject $Entry -Depth 4 -Compress) + "`r`n")
+    } catch {}
+}
+# Before each change of its databases' format, OpenClaw saves a full copy next to them, and those stay. On the
+# PC this was written on they were 211 of the 320 MB in a backup. Its manual says to leave them out if there's
+# a separate backup from before each upgrade, and there is. Older versions don't know the option.
+function Get-BackupOptions { try { if (Select-String -LiteralPath "$env:APPDATA\npm\node_modules\openclaw\docs\cli\backup.md" -Pattern '--exclude-migration-backups' -SimpleMatch -Quiet -ErrorAction Stop) { return ' --exclude-migration-backups' } } catch {}; '' }
+# Which OpenClaw made a backup: in the list at its very end, so this unpacks all of it (a second or two).
+function Get-BackupVersion([string]$File) {
+    Invoke-NodeScript @"
+const fs = require('fs'), zlib = require('zlib'); let head = Buffer.alloc(0), skip = 0, size = 0, got = null;
+const s = fs.createReadStream(process.argv[2]).pipe(zlib.createGunzip());
+s.on('error', () => process.exit(1)).on('data', d => {
+  while (d.length) {
+    if (skip) { const n = Math.min(skip, d.length); if (got) got.push(d.subarray(0, n)); skip -= n; d = d.subarray(n);
+      if (!skip && got) { console.log(JSON.parse(Buffer.concat(got).toString('utf8', 0, size)).runtimeVersion || ''); process.exit(0); } continue; }
+    const n = Math.min(512 - head.length, d.length); head = Buffer.concat([head, d.subarray(0, n)]); d = d.subarray(n);
+    if (head.length < 512) continue;
+    const name = head.toString('latin1', 0, 100).replace(/\0.*/s, '');
+    size = head[124] & 0x80 ? Number(head.readBigUInt64BE(128)) : parseInt(head.toString('latin1', 124, 136).replace(/\0.*/s, '').trim() || '0', 8);
+    skip = Math.ceil(size / 512) * 512; got = /^[^/]+\/manifest\.json`$/.test(name) && size ? [] : null; head = Buffer.alloc(0);
+  }
+});
+"@ @($File)
+}
+function ConvertTo-Release([string]$s) { if ($s -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+# What going back to $To takes. Needed: 'no' (it can read the data as it is), 'yes' (it can't: $Why), or
+# 'unknown' (it doesn't say). Backup: from before the upgrade, or the newest that version or an older one made.
+function Get-RollbackPlan([string]$To, $Support = $null, [string]$BackupDir = (Join-Path $env:USERPROFILE 'OpenClawBackups')) {
+    $p = [pscustomobject]@{ To = $To; Needed = 'unknown'; Why = ''; Backup = ''; At = $null }
+    $e = @(Read-UpgradeHistory | Where-Object { "$($_.from)" -eq $To -and "$($_.to)" -ne $To })
+    $old = "$env:APPDATA\npm\.openclaw-previous\node_modules\openclaw"
+    try { if (-not $Support -and "$((Get-Content -LiteralPath "$old\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json).version)" -eq $To) { $Support = Get-SchemaSupport $old } } catch {}
+    if (-not $Support -and $e) { $Support = $e[-1].support }
+    $f = Get-DatabaseFloors
+    if ($Support -and $f.Count) { $p.Why = Get-UnreadableReason $Support $f; $p.Needed = $(if ($p.Why) { 'yes' } else { 'no' }) }
+    if ($p.Needed -eq 'no') { return $p }
+    $p.Backup = "$(@($e | ForEach-Object { "$($_.backup)" } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })[-1])"
+    if (-not $p.Backup) {
+        foreach ($b in @(Get-ChildItem -LiteralPath $BackupDir -Filter '*-openclaw-backup.tar.gz' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 8)) {
+            $v = ConvertTo-Release (Get-BackupVersion $b.FullName)
+            if ($v -and $v -le (ConvertTo-Release $To)) { $p.Backup = $b.FullName; break }
+        }
+    }
+    if ($p.Backup) { $p.At = (Get-Item -LiteralPath $p.Backup).LastWriteTime }
+    $p
+}
+# What restores and roll-backs set aside: folders next to .openclaw, each with a note of what it is (_about.json).
+# Needs: the OpenClaw version its data needs, if the installed one can't read it; Data: $false with only workspace files left.
+function Get-SetAside([string]$Name = '.openclaw-before-restore-*') {
+    foreach ($d in @(Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -Force -Filter $Name -ErrorAction SilentlyContinue)) {
+        if ($d.Name -notmatch '^\.openclaw-before-restore-(\d{4}-\d\d-\d\d)_(\d\d)(\d\d)(\d\d)$') { continue }
+        $at = [datetime]"$($Matches[1])T$($Matches[2]):$($Matches[3]):$($Matches[4])"; $a = $null
+        try { $a = Get-Content -LiteralPath "$($d.FullName)\_about.json" -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+        [pscustomobject]@{ Kind = 'aside'; Name = $d.Name; Path = $d.FullName; At = $at; Bytes = [double]$a.bytes; Version = "$($a.version)"; By = "$($a.by)"
+                           Workspace = @($a.workspace | Where-Object { $_ }); Added = @($a.added | Where-Object { $_ }); Data = (Test-Path -LiteralPath "$($d.FullName)\openclaw.json") -or (Test-Path -LiteralPath "$($d.FullName)\state") }
+    }
+}
+function Get-SetAsideNeeds($Aside, [string]$PackageDir = (Join-Path $env:APPDATA 'npm\node_modules\openclaw')) {
+    $why = Get-UnreadableReason (Get-SchemaSupport $PackageDir) (Get-DatabaseFloors $Aside.Path)
+    [pscustomobject]@{ Why = $why; Version = $(if ($why) { $Aside.Version } else { '' }) }
+}
+# How long the gateway was offline for the last upgrades; $null without any.
+function Get-UsualOffline([int]$Last = 5) {
+    $all = @(Read-UpgradeHistory | Where-Object { "$($_.kind)" -eq 'upgrade' -and [double]$_.offlineSec -gt 0 } | Select-Object -Last $Last | ForEach-Object { [double]$_.offlineSec })
+    if (-not $all) { return $null }
+    $s = @($all | Sort-Object)
+    [pscustomobject]@{ Count = $all.Count; Sec = $s[[int][math]::Floor(($s.Count - 1) / 2)]; Min = $s[0]; Max = $s[-1]; Last = $all[-1] }
+}
+'@
+. ([scriptblock]::Create($upgradeHistorySrc))
+
+# --- A new OpenClaw next to the current one ---------------------------------------------------------
+# npm install -g needs the gateway stopped and takes a minute and a half here (45,000 files). So npm
+# installs the new version into a folder of its own next to the current one while the gateway keeps
+# running; with the gateway stopped, the two folders only change places (0.3 seconds). The replaced
+# version is kept: going back to it needs no download. OpenClaw's own updater works in the same way.
+# <npm's global folder>\.openclaw-next          being installed (node_modules\openclaw, and npm's launchers)
+#                      \.openclaw-previous      the version it replaced, with kept.json
+#                      \.openclaw-previous-old  the one before that, until the new one is in place
+$packageSwapSrc = @'
+function Remove-Folder([string]$Path) { if ($Path -and (Test-Path -LiteralPath $Path)) { & cmd.exe /d /c rd /s /q "\\?\$Path" 2>$null | Out-Null } }
+# '' unless a whole OpenClaw is there.
+function Get-PackageVersion([string]$Dir) {
+    try { if (Test-Path -LiteralPath "$Dir\openclaw.mjs") { return "$((Get-Content -LiteralPath "$Dir\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } } catch {}
+    ''
+}
+# Where npm keeps the global OpenClaw. $null if it isn't an ordinary npm install (a linked source
+# folder, another package manager): that one is left to npm.
+function Get-OpenClawPackage {
+    $prefix = "$(& cmd.exe /d /c 'npm prefix -g 2>nul' | Select-Object -Last 1)".Trim()
+    if (-not $prefix -or -not (Test-Path -LiteralPath $prefix -PathType Container)) { return $null }
+    $dir = Join-Path $prefix 'node_modules\openclaw'
+    $i = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+    if (-not $i -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+    $v = Get-PackageVersion $dir
+    if (-not $v) { return $null }
+    [pscustomobject]@{ Prefix = $prefix; Dir = $dir; Version = $v; Next = "$prefix\.openclaw-next"; Previous = "$prefix\.openclaw-previous"; Older = "$prefix\.openclaw-previous-old" }
+}
+function Get-NodeMajor { "$(& node.exe --version 2>$null)" -replace '^v?(\d+).*$', '$1' }
+# Is $Version the one that was kept, whole, and from the same major Node.js (its compiled parts depend on that)?
+function Test-KeptPackage($Pkg, [string]$Version) {
+    try { $k = Get-Content -LiteralPath "$($Pkg.Previous)\kept.json" -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
+    "$($k.version)" -eq $Version -and "$($k.node)" -eq (Get-NodeMajor) -and (Get-PackageVersion "$($Pkg.Previous)\node_modules\openclaw") -eq $Version
+}
+function Start-PackageInstall($Pkg, [string]$Version) {
+    if ($Version -notmatch '^[\w.+-]+$') { throw "'$Version' isn't a version" }
+    Remove-Folder $Pkg.Next
+    New-Item -ItemType Directory -Force -Path $Pkg.Next | Out-Null
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = "/d /s /c `"npm install -g --prefix `"$($Pkg.Next)`" --allow-scripts=openclaw `"openclaw@$Version`" 2>&1`""
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    [pscustomobject]@{ P = $p; Started = (Get-Date); Out = $p.StandardOutput.ReadToEndAsync() }
+}
+# Waits for it, and starts the new version once: what can't run here is found out before anything is stopped.
+function Complete-PackageInstall($Pkg, $Install, [string]$Version, [int]$MaxMin = 30) {
+    $r = [pscustomobject]@{ Error = ''; Output = ''; Version = ''; Sec = 0 }
+    $left = [int][math]::Max(1000, ($Install.Started.AddMinutes($MaxMin) - (Get-Date)).TotalMilliseconds)
+    if (-not $Install.P.WaitForExit($left)) { $null = Stop-ProcessTreeSince $Install.P.Id $Install.Started; $r.Error = "npm wasn't done after $MaxMin minutes"; return $r }
+    $null = Stop-ProcessTreeSince $Install.P.Id $Install.Started
+    if ($Install.Out.Wait(5000)) { $r.Output = $Install.Out.Result }
+    $r.Sec = ($Install.P.ExitTime - $Install.Started).TotalSeconds
+    if ($Install.P.ExitCode -ne 0) { $r.Error = "npm couldn't download or install openclaw@$Version (exit $($Install.P.ExitCode))"; return $r }
+    $dir = "$($Pkg.Next)\node_modules\openclaw"; $r.Version = Get-PackageVersion $dir
+    if (-not $r.Version -or ($Version -match '^\d' -and $r.Version -ne $Version)) { $r.Error = "npm reported success, but openclaw@$Version isn't there"; return $r }
+    $said = "$(& node.exe "$dir\openclaw.mjs" --version 2>&1 | Out-String)".Trim()
+    if (-not $said.Contains($r.Version)) { $r.Error = "OpenClaw $($r.Version) doesn't start here: $(($said -split "`r?`n" | Select-Object -Last 3) -join ' ')" }
+    $r
+}
+# A folder can't be moved while a program uses something in it, or a virus scanner has just opened it.
+function Move-Folder([string]$From, [string]$To, [int]$Sec = 30) {
+    for ($end = (Get-Date).AddSeconds($Sec); ; ) {
+        try { [IO.Directory]::Move($From, $To); return }
+        catch { if ((Get-Date) -ge $end) { throw "$From can't be moved, something is using it ($($_.Exception.InnerException.Message.Trim()))" }; Start-Sleep -Milliseconds 500 }
+    }
+}
+function Copy-Launchers([string]$From, [string]$To) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $From -File -Force | Where-Object { $_.BaseName -eq 'openclaw' -and $_.Extension -in '', '.cmd', '.ps1' })) { Copy-Item -LiteralPath $f.FullName -Destination "$To\$($f.Name)" -Force -ErrorAction Stop }
+}
+# Puts what's in Next in place of the current version, which goes to Previous. Returns '' or what went
+# wrong, and then everything is where it was.
+function Switch-Package($Pkg, [int]$Sec = 30) {
+    $did = New-Object System.Collections.Generic.Stack[string]
+    try {
+        if (Test-Path -LiteralPath $Pkg.Previous) { Remove-Folder $Pkg.Older; Move-Folder $Pkg.Previous $Pkg.Older $Sec; $did.Push('older') }
+        New-Item -ItemType Directory -Force -Path "$($Pkg.Previous)\node_modules" | Out-Null; $did.Push('made')
+        Copy-Launchers $Pkg.Prefix $Pkg.Previous
+        Move-Folder $Pkg.Dir "$($Pkg.Previous)\node_modules\openclaw" $Sec; $did.Push('out')
+        Move-Folder "$($Pkg.Next)\node_modules\openclaw" $Pkg.Dir $Sec; $did.Push('in')
+        Copy-Launchers $Pkg.Next $Pkg.Prefix
+        ConvertTo-Json @{ version = $Pkg.Version; node = (Get-NodeMajor); at = (Get-Date).ToString('s') } | Set-Content -LiteralPath "$($Pkg.Previous)\kept.json" -Encoding ASCII
+        ''
+    } catch { $why = $_.Exception.Message; $bad = Undo-Switch $Pkg $did $Sec; "$why$(if ($bad) { ". Putting it back failed too: $bad" })" }
+}
+function Undo-Switch($Pkg, $Did, [int]$Sec = 30) {
+    try {
+        while ($Did.Count) {
+            switch ($Did.Pop()) {
+                'in'    { Move-Folder $Pkg.Dir "$($Pkg.Next)\node_modules\openclaw" $Sec }
+                'out'   { Move-Folder "$($Pkg.Previous)\node_modules\openclaw" $Pkg.Dir $Sec; Copy-Launchers $Pkg.Previous $Pkg.Prefix }
+                'made'  { Remove-Folder $Pkg.Previous }
+                'older' { Move-Folder $Pkg.Older $Pkg.Previous $Sec }
+            }
+        }
+        ''
+    } catch { $_.Exception.Message }
+}
+# After a switch that worked but shouldn't stay.
+function Undo-WholeSwitch($Pkg) {
+    $d = New-Object System.Collections.Generic.Stack[string]
+    foreach ($x in $(if (Test-Path -LiteralPath $Pkg.Older) { 'older' }), 'made', 'out', 'in') { if ($x) { $d.Push($x) } }
+    Undo-Switch $Pkg $d
+}
+# The kept version is asked for again: what's needed of it goes where npm would have put it.
+function Restore-KeptPackage($Pkg) { Remove-Folder $Pkg.Next; Move-Folder $Pkg.Previous $Pkg.Next }
+# With the new version running: the one before the kept one goes, and on a nearly full drive the kept one too.
+function Clear-PackageLeftovers($Pkg, [double]$MinFreeGB = 3) {
+    Remove-Folder $Pkg.Next
+    # A reinstall of the same version replaced it with itself; the one kept before is worth more.
+    if ((Get-PackageVersion $Pkg.Dir) -eq (Get-PackageVersion "$($Pkg.Previous)\node_modules\openclaw") -and (Test-Path -LiteralPath $Pkg.Older)) { Remove-Folder $Pkg.Previous; Move-Folder $Pkg.Older $Pkg.Previous }
+    Remove-Folder $Pkg.Older
+    $free = (New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($Pkg.Prefix))).AvailableFreeSpace / 1GB
+    if ($free -lt $MinFreeGB) { Remove-Folder $Pkg.Previous; return "OpenClaw $($Pkg.Version) isn't kept for a quick roll-back: only $('{0:N1}' -f $free) GB is free." }
+    $v = Get-PackageVersion "$($Pkg.Previous)\node_modules\openclaw"
+    if ($v) { "OpenClaw $v is kept, so rolling back to it needs no download (0.6 GB; Clear Cache removes it)." }
 }
 '@
 
@@ -4160,17 +4962,40 @@ function Wait-GatewayPort([int]$softSec, [int]$hardSec, [bool]$StopOthers) {
 # silently leaving every parameter unbound (confirmed live: ran with $TaskName empty).
 $upgradeScriptText = @'
 param($Version, $TaskName, $BackupDir, $StopOthers)
-'@ + $invokeOpenClawCommandSrc + @'
+'@ + $invokeOpenClawCommandSrc + $packageSwapSrc + $upgradeHistorySrc + $channelSrc + $pluginFitSrc + @'
 $StopOthers = [bool]$StopOthers
 
 function Out($m) { Write-Output $m }
+# Where the time went, for the summary at the end.
+$took = New-Object System.Collections.ArrayList; $script:stepAt = Get-Date; $begun = Get-Date
+function Complete-Step([string]$Name) { $n = Get-Date; [void]$took.Add([pscustomobject]@{ Name = $Name; Sec = ($n - $script:stepAt).TotalSeconds }); $script:stepAt = $n }
+function Get-StepSec([string]$Name) { $s = 0; foreach ($t in $took) { if ($t.Name -eq $Name) { $s += $t.Sec } }; [math]::Round($s) }
+# The install didn't work out: the version that was there before runs again.
+function Start-OldGateway {
+    Out "Starting the gateway again..."
+    try { if ((Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -eq 'Disabled') { Enable-ScheduledTask -TaskName $TaskName | Out-Null }; Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+    Wait-GatewayPort 300 2700 $StopOthers
+    Out $(if ($script:GatewayUp) { "  It's running again." } else { "  It didn't come up. The watchdog keeps trying." })
+}
 
 Out "Pausing the gateway watchdog task so it can't interrupt this run..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
+$weDisabledWatchdog = Suspend-GatewayWatchdog "the switch to $(if ($Version -match '^\d') { "OpenClaw $Version" } else { 'the latest OpenClaw' })"
 Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
 
 try {
 
+# What can be done while the gateway still runs: the download and install (into a folder of its own),
+# and at the same time the backup.
+$pkg = Get-OpenClawPackage; $install = $null; $how = 'npm'
+if (-not $pkg) { Out "OpenClaw wasn't installed here in the usual way (npm install -g), so npm replaces it in place, with the gateway stopped." }
+elseif (Test-KeptPackage $pkg $Version) { $how = 'kept'; Out "OpenClaw $Version is still on this PC from before: nothing to download." }
+else {
+    $free = (New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($pkg.Prefix))).AvailableFreeSpace / 1GB
+    if ($free -lt 2) { Out ("Only {0:N1} GB free, so npm replaces OpenClaw in place, with the gateway stopped." -f $free) }
+    else { $how = 'beside'; Out "Installing openclaw@$Version next to the current $($pkg.Version) with npm. The gateway keeps running meanwhile..."; $install = Start-PackageInstall $pkg $Version }
+}
+
+$chan = Start-ChannelStatus
 Out "Creating a full backup (config, credentials, sessions, workspaces)..."
 # If something non-directory is sitting at $BackupDir (confirmed to happen in practice: an
 # early manual `backup create --output <path>` run wrote a plain file there when the directory
@@ -4182,13 +5007,15 @@ if ((Test-Path $BackupDir) -and -not (Test-Path $BackupDir -PathType Container))
     Remove-Item $BackupDir -Force
 }
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
-$r = Invoke-OpenClawCommand "backup create --output `"$BackupDir`" --verify" 600
+$r = Invoke-OpenClawCommand "backup create --output `"$BackupDir`" --verify$(Get-BackupOptions)" 600
 $r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 if (-not $r.Success) {
     Out "WARNING: backup create did not report success (exit $($r.ExitCode)) -- continuing anyway, see above"
 } else {
     Out "  Backup OK -> $BackupDir"
 }
+# For the history: going back to this version may take the data from now.
+$archive = "$(@(Get-ChildItem -LiteralPath $BackupDir -Filter '*-openclaw-backup.tar.gz' -File -ErrorAction SilentlyContinue | Where-Object { $r.Success -and $_.LastWriteTime -ge $begun } | Sort-Object LastWriteTime | ForEach-Object { $_.FullName })[-1])"
 
 Out "Also snapshotting openclaw.json directly (belt and suspenders)..."
 $configPath = "$env:USERPROFILE\.openclaw\openclaw.json"
@@ -4197,11 +5024,39 @@ if (Test-Path $configPath) {
     Copy-Item $configPath $backupPath -Force
     Out "  -> $backupPath"
 }
+Write-ChannelsBefore (Complete-ChannelStatus $chan 30)
+Complete-Step 'backup'
+
+if ($install) {
+    if (-not $install.P.HasExited) { Out "Waiting for npm to finish..." }
+    $ready = Complete-PackageInstall $pkg $install $Version
+    $ready.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+    if ($ready.Error) {
+        Out "FAILED: $($ready.Error). Nothing was changed; the gateway wasn't touched."
+        Remove-Folder $pkg.Next
+        Out "__RESULT__:FAIL"
+        return
+    }
+    Out "  OpenClaw $($ready.Version) is ready ($(Format-Took $ready.Sec)), and it starts on this PC."
+    Complete-Step 'rest of the download and install'
+}
+# Can that version read the databases as they are now? If not, nothing is stopped for it.
+if ($how -ne 'npm') {
+    $why = Get-UnreadableReason (Get-SchemaSupport "$(if ($how -eq 'kept') { $pkg.Previous } else { $pkg.Next })\node_modules\openclaw") (Get-DatabaseFloors)
+    if ($why) {
+        Out "FAILED: OpenClaw $Version can't read today's data: $why. Rollback can bring back the data from before the upgrade together with it. Nothing was changed; the gateway wasn't touched."
+        if ($how -eq 'beside') { Remove-Folder $pkg.Next }
+        Out "__RESULT__:FAIL"
+        return
+    }
+}
 
 # Stop-ScheduledTask kills the process but doesn't go through OpenClaw's own graceful shutdown,
 # so its internal "state ownership" lease can stay marked held by the now-dead PID (confirmed
 # live: a later `plugins update` refused with "requires exclusive offline state ownership"
 # after a Stop-ScheduledTask-only stop). `gateway stop --force` is the real graceful stop.
+$gwPid = Get-GatewayListener
+$offlineFrom = Get-Date
 Out "Stopping the gateway (openclaw gateway stop --force)..."
 $stopR = Invoke-OpenClawCommand "gateway stop --force" 60
 $stopR.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
@@ -4211,14 +5066,8 @@ if (-not $stopR.Success) {
     catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
 }
 
-Out "Waiting for port 18789 to go quiet..."
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-    if (-not $conn) { break }
-    Start-Sleep -Seconds 2
-}
-Start-Sleep -Seconds 5
+Out "Waiting for port 18789 to go quiet and the gateway's process to end..."
+Wait-GatewayStopped $gwPid
 Out "  proceeding."
 
 # Old-version CLI/TUI processes keep their native modules loaded (npm then can't replace them:
@@ -4229,19 +5078,47 @@ if ($StopOthers) {
     $others = @(Get-OpenClawCliProcesses)
     if ($others.Count) { Out "  NOTE: $($others.Count) other OpenClaw process(es) still running ($(($others | ForEach-Object { "'$($_.Kind)' PID $($_.Id)" }) -join ', ')) -- they can stall the migration." }
 }
+Complete-Step 'stopping the gateway'
+$wasDir = $(if ($pkg) { $pkg.Dir } else { "$env:APPDATA\npm\node_modules\openclaw" }); $wasVersion = Get-PackageVersion $wasDir; $wasSupport = Get-SchemaSupport $wasDir
 
-Out "Installing openclaw@$Version (npm, this can take a minute or two)..."
-$npmOut = & npm install -g --allow-scripts=openclaw "openclaw@$Version" 2>&1
-$npmOut | ForEach-Object { Out "  $_" }
-if ($LASTEXITCODE -ne 0) {
-    Out "FAILED: npm install exited $LASTEXITCODE"
-    Out "Gateway was left stopped. Start it manually: Start-ScheduledTask -TaskName `"$TaskName`""
+if ($how -eq 'npm') {
+    Out "Installing openclaw@$Version (npm, this can take a minute or two)..."
+    $npmOut = & npm install -g --allow-scripts=openclaw "openclaw@$Version" 2>&1
+    $npmOut | ForEach-Object { Out "  $_" }
+    if ($LASTEXITCODE -ne 0) {
+        Out "FAILED: npm install exited $LASTEXITCODE"
+        Out "Gateway was left stopped. Start it manually: Start-ScheduledTask -TaskName `"$TaskName`""
+        Out "__RESULT__:FAIL"
+        return
+    }
+} else {
+    Out "Putting the new version in place of $($pkg.Version)..."
+    $why = ''
+    if ($how -eq 'kept') { try { Restore-KeptPackage $pkg } catch { $why = $_.Exception.Message } }
+    if (-not $why) { $why = Switch-Package $pkg; if ($why -and $how -eq 'kept') { try { Move-Folder $pkg.Next $pkg.Previous } catch {} } }
+    if ($why) {
+        Out "FAILED: $why. OpenClaw $($pkg.Version) is still in place."
+        if ($how -eq 'beside') { Remove-Folder $pkg.Next }
+        Start-OldGateway
+        Out "__RESULT__:FAIL"
+        return
+    }
+}
+
+$newVersion = "$((& openclaw --version) 2>&1 | Out-String)".Trim()
+if ($how -ne 'npm' -and -not $newVersion.Contains((Get-PackageVersion $pkg.Dir))) {
+    $why = Undo-WholeSwitch $pkg
+    Out "FAILED: the new version doesn't start: $newVersion. $(if ($why) { "Putting $($pkg.Version) back failed: $why" } else { "OpenClaw $($pkg.Version) is back in place." })"
+    Remove-Folder $pkg.Next
+    Start-OldGateway
     Out "__RESULT__:FAIL"
     return
 }
-
-$newVersion = (& openclaw --version) 2>&1 | Out-String
-Out "Installed: $($newVersion.Trim())"
+Out "Installed: $newVersion"
+Complete-Step 'putting it in place'
+$isVersion = $(if ($newVersion -match '\d+\.\d+\.\d+[\w.-]*') { $Matches[0] } else { $Version })
+$entry = @{ id = [guid]::NewGuid().ToString('N'); at = (Get-Date).ToString('s'); kind = $(if ((ConvertTo-Release $isVersion) -lt (ConvertTo-Release $wasVersion)) { 'rollback' } else { 'upgrade' }); from = $wasVersion; to = $isVersion; how = $how; data = $false; backup = $archive; support = $wasSupport }
+Write-UpgradeHistory $entry
 
 # Catches schema/plugin-migration mismatches (e.g. agent DB schema v27 vs v38 after a
 # version jump) before they can crash the gateway on startup -- exactly what happened
@@ -4254,10 +5131,13 @@ Out "Installed: $($newVersion.Trim())"
 Out "Running 'openclaw doctor --fix' to settle any pending migrations (this can take several minutes)..."
 Invoke-OpenClawCommandPatient "doctor --fix" 1200 3600 $StopOthers
 $drFix = $script:PatientResult
-$drFix.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 if (-not $drFix.Success) {
     Out "  (doctor --fix reported exit $($drFix.ExitCode) -- see above; continuing to start the gateway anyway)"
 }
+Complete-Step 'doctor --fix'
+$fits = @(Repair-Plugins $isVersion); if ($fits) { $fits | ForEach-Object { Out $_ }; Complete-Step 'matching plugins' }
+$why = Get-UnreadableReason $wasSupport (Get-DatabaseFloors)
+if ($why) { Out "  This changed the databases: OpenClaw $wasVersion can't read them any more. $(if ($archive) { "If you roll back to it, its data from just before this upgrade comes back too ($(Split-Path $archive -Leaf))." } else { 'And there is NO backup from just before this upgrade, so rolling back to it may not be possible.' })" }
 
 Out "Checking the Scheduled Task wasn't left disabled..."
 try {
@@ -4270,16 +5150,23 @@ try {
     Out "  Could not check/enable the task: $($_.Exception.Message)"
 }
 
-Out "Starting scheduled task '$TaskName'..."
-try { Start-ScheduledTask -TaskName $TaskName }
-catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+Start-GatewayTask $TaskName $offlineFrom
 Out "Polling port 18789 (cold starts on this machine have taken several minutes)..."
 
 Wait-GatewayPort 300 2700 $StopOthers
 $up = $script:GatewayUp
+Complete-Step 'starting the gateway'
 
+if ($pkg -and $how -ne 'npm') { $x = Clear-PackageLeftovers $pkg; if ($x) { Out $x } }
+$entry.up = [bool]$up; $entry.offlineSec = $(if ($up) { [math]::Round(($script:PortUpAt - $offlineFrom).TotalSeconds) } else { 0 }); $entry.totalSec = [math]::Round(((Get-Date) - $begun).TotalSeconds)
+$entry.steps = @{ stop = (Get-StepSec 'stopping the gateway'); switch = (Get-StepSec 'putting it in place'); doctor = (Get-StepSec 'doctor --fix'); start = (Get-StepSec 'starting the gateway') }; if ($drFix.Steps) { $entry.steps.doctorSteps = @($drFix.Steps) }
+Write-UpgradeHistory $entry
+Out "Where the time went: $((@($took | Where-Object { $_.Sec -ge 1 }) | ForEach-Object { "$($_.Name) $(Format-Took $_.Sec)" }) -join ', ')."
 if ($up) {
+    $off = Format-Took ($script:PortUpAt - $offlineFrom).TotalSeconds
+    Out "The gateway was offline for $off."
     Out "Gateway is listening on 18789. Upgrade complete."
+    Out "__OFFLINE__:$off"
     Out "__RESULT__:OK"
 } else {
     Out "Gateway did NOT come up (waited while a gateway process was alive, up to 45 minutes)."
@@ -4304,7 +5191,7 @@ param($TaskName)
 function Out($m) { Write-Output $m }
 
 Out "Pausing the gateway watchdog task so it can't interrupt this run..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
+$weDisabledWatchdog = Suspend-GatewayWatchdog 'the plugin update'
 Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
 
 try {
@@ -4314,6 +5201,7 @@ try {
 # Must be a graceful `gateway stop --force`, not just Stop-ScheduledTask: confirmed live that a
 # Stop-ScheduledTask-only stop still leaves plugins update refusing with the same ownership
 # error, because the task kill doesn't release OpenClaw's own internal lease cleanly.
+$gwPid = Get-GatewayListener
 Out "Stopping the gateway (openclaw gateway stop --force)..."
 $stopR = Invoke-OpenClawCommand "gateway stop --force" 60
 $stopR.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
@@ -4323,19 +5211,15 @@ if (-not $stopR.Success) {
     catch { Out "  (stop reported: $($_.Exception.Message) -- continuing)" }
 }
 
-Out "Waiting for port 18789 to go quiet..."
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    $conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-    if (-not $conn) { break }
-    Start-Sleep -Seconds 2
-}
-Start-Sleep -Seconds 5
+Out "Waiting for port 18789 to go quiet and the gateway's process to end..."
+Wait-GatewayStopped $gwPid
 Out "  proceeding."
 
-Out "Updating all tracked plugins and hook packs..."
-$r = Invoke-OpenClawCommand "plugins update --all --accept-capabilities --acknowledge-install-policy-warning" 300
-$r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
+# Each plugin takes one to two and a half minutes: OpenClaw goes through all of its code. The limit is for one
+# that hangs. It also writes a line for every place that it can't compile: hundreds, and nothing to act on.
+Out "Updating all tracked plugins and hook packs (one to two minutes for each)..."
+$r = Invoke-OpenClawCommand "plugins update --all --accept-capabilities --acknowledge-install-policy-warning" 1800
+$r.Output -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s*Plugin runtime compatibility:' } | ForEach-Object { Out "  $_" }
 
 Out "Starting scheduled task '$TaskName'..."
 Start-ScheduledTask -TaskName $TaskName
@@ -4382,7 +5266,7 @@ $StopOthers = [bool]$StopOthers
 function Out($m) { Write-Output $m }
 
 Out "Pausing the gateway watchdog task so it can't interrupt this run..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
+$weDisabledWatchdog = Suspend-GatewayWatchdog "the 'doctor --fix' run"
 Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
 
 try {
@@ -4393,7 +5277,6 @@ if ($StopOthers) {
 Out "Running 'openclaw doctor --fix' (this can take several minutes)..."
 Invoke-OpenClawCommandPatient "doctor --fix" 1200 3600 $StopOthers
 $r = $script:PatientResult
-$r.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
 
 Out "Checking the Scheduled Task wasn't left disabled..."
 try {
@@ -4408,8 +5291,7 @@ try {
     Out "  Could not check/enable the task: $($_.Exception.Message)"
 }
 
-$conn = Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue
-if (-not $conn) {
+if (-not (Test-GatewayPort)) {
     Out "Gateway isn't listening -- starting it."
     try { Start-ScheduledTask -TaskName $TaskName } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
 }
@@ -4448,7 +5330,7 @@ $restartScriptText = $invokeOpenClawCommandSrc + @'
 function Out($m) { Write-Output $m }
 
 Out "Pausing the gateway watchdog task so it can't interrupt this run..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
+$weDisabledWatchdog = Suspend-GatewayWatchdog 'the gateway restart'
 Out $(if ($weDisabledWatchdog) { "  paused." } else { "  already off, or couldn't be reached -- leaving as-is." })
 
 try {
@@ -4501,6 +5383,12 @@ $targets = @()
 $targets += Get-ChildItem "$env:USERPROFILE\.openclaw" -Filter "*.bak" -Recurse -File -ErrorAction SilentlyContinue
 $targets += Get-ChildItem "$env:APPDATA\npm\node_modules" -Filter ".openclaw.package-backup-*.databases" -Directory -ErrorAction SilentlyContinue
 $targets += Get-ChildItem "$env:APPDATA\npm" -Filter "openclaw-update-runtime-*" -Directory -ErrorAction SilentlyContinue
+# What OpenClaw's own updater left when it was interrupted: whole copies of old versions, 0.3 to 0.6 GB
+# each. Only those older than a week, so never one it's working with.
+$targets += Get-ChildItem "$env:APPDATA\npm\node_modules" -Directory -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\.openclaw\.(package-backup-[\d-]+|update-stage-\w+|shim-backup-\w+)$' -and $_.CreationTime -lt (Get-Date).AddDays(-7) -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) }
+# The version before the current one, which this tool keeps for a quick roll-back.
+$targets += Get-ChildItem "$env:APPDATA\npm" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -in '.openclaw-next', '.openclaw-previous', '.openclaw-previous-old' }
 
 if ($targets.Count -eq 0) {
     Out "  Nothing found to clean up."
@@ -4513,7 +5401,9 @@ if ($targets.Count -eq 0) {
     foreach ($t in $targets) { Out "    $($t.FullName)" }
     foreach ($t in $targets) {
         try {
-            Remove-Item $t.FullName -Recurse -Force -ErrorAction Stop
+            # rd: Remove-Item can't delete a folder with paths over 260 characters in it.
+            if ($t.PSIsContainer) { & cmd.exe /d /c rd /s /q "\\?\$($t.FullName)" 2>$null | Out-Null; if (Test-Path -LiteralPath $t.FullName) { throw 'something is using it' } }
+            else { Remove-Item -LiteralPath $t.FullName -Force -ErrorAction Stop }
         } catch {
             Out "  Could not remove $($t.FullName): $($_.Exception.Message)"
         }
@@ -4524,6 +5414,8 @@ if ($targets.Count -eq 0) {
 Out "__RESULT__:OK"
 '@
 
+# Always used as $script:timer: a window with a $timer of its own would otherwise get that one, also in a
+# button of the main window that it presses.
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 
@@ -4542,12 +5434,13 @@ function Disable-ActionButtons {
     $btnToggleWatchdog.Enabled = $false
 }
 function Enable-ActionButtons {
+    $has = -not $script:openClawMissing
     $btnUpgrade.Enabled = $true
-    $btnUpdatePlugins.Enabled = $true
-    $btnRunDoctor.Enabled = $true
-    $btnRestartGateway.Enabled = $true
-    $btnRollback.Enabled = $true
-    $btnOpenPortal.Enabled = $true
+    $btnUpdatePlugins.Enabled = $has
+    $btnRunDoctor.Enabled = $has
+    $btnRestartGateway.Enabled = $has
+    $btnRollback.Enabled = $has
+    $btnOpenPortal.Enabled = $has
     $btnClearCache.Enabled = $true
     $btnDiagnose.Enabled = $true
     $btnPluginTimes.Enabled = $true
@@ -4651,35 +5544,14 @@ function Format-NotesForDisplay([string]$Text) {
 }
 '@
 
-$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + $releaseNotesSrc + @'
+$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + $packageSwapSrc + $upgradeHistorySrc + $channelSrc + $pluginFitSrc + $releaseNotesSrc + @'
 
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 function Get-Json([string]$url) { Invoke-RestMethod -Uri $url -Headers @{ 'User-Agent' = 'OpenClawUpgradeTool' } -TimeoutSec 10 }
-function Get-PlainVersion([string]$v) { if ($v -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
-# Enough of npm's range syntax for plugin peerDependencies: >=, <=, >, <, =, ^, ~, x/*,
-# space-separated AND, || OR.
-function Test-VersionRange([string]$range, [version]$v) {
-    if (-not $range -or $range.Trim() -in @('*', 'x', 'latest')) { return $true }
-    foreach ($alt in ($range -split '\|\|')) {
-        $ok = $true
-        foreach ($c in ($alt.Trim() -split '\s+' | Where-Object { $_ })) {
-            if ($c -notmatch '^(>=|<=|>|<|=|\^|~)?v?(\d+)\.(\d+)\.(\d+)') { continue }
-            $op = $Matches[1]; $b = [version]"$($Matches[2]).$($Matches[3]).$($Matches[4])"
-            $pass = switch ($op) {
-                '>=' { $v -ge $b } '<=' { $v -le $b } '>' { $v -gt $b } '<' { $v -lt $b }
-                '^'  { $v -ge $b -and $v.Major -eq $b.Major }
-                '~'  { $v -ge $b -and $v.Major -eq $b.Major -and $v.Minor -eq $b.Minor }
-                default { $v -eq $b }
-            }
-            if (-not $pass) { $ok = $false; break }
-        }
-        if ($ok) { return $true }
-    }
-    $false
-}
 $warn = 0
 function Warn([string]$m) { $script:warn++; "  ! $m" }
+$chan = Start-ChannelStatus; $cron = Start-ChannelStatus -Ask 'cron list --all'
 $notesCache = @{}
 
 $installed = $null
@@ -4689,38 +5561,64 @@ if ($Target -eq 'latest') { try { $resolved = "$((Get-Json 'https://registry.npm
 "__TARGET__:$resolved|$installed"
 $tv = Get-PlainVersion $resolved
 $iv = Get-PlainVersion $installed
+$knows = $null   # the database formats the target reads and writes
 
 "CHECKS"
+if (Get-ManagedRelease) {
+    Warn "OpenClaw's own updater looks after this installation: the gateway runs a release in $(Get-ManagedRelease)."
+    "        Another one from npm, which is what this tool installs, wouldn't reach the gateway. So this can't work here."
+    "        Update OpenClaw in a terminal window instead:  openclaw update"
+    "__BLOCK__"
+}
 if (-not $resolved) {
     Warn "Couldn't reach npm to find the latest version -- the install step will probably fail too."
 } else {
-    try { $null = Get-Json "https://registry.npmjs.org/openclaw/$resolved"; "  ok  openclaw@$resolved is published on npm" }
-    catch { Warn "openclaw@$resolved wasn't found on npm ($($_.Exception.Message))" }
+    try { $knows = (Get-Json "https://registry.npmjs.org/openclaw/$resolved").openclaw.schemaVersions; "  ok  openclaw@$resolved is published on npm" }
+    catch { if ($_.Exception.Response) { Warn "openclaw@$resolved wasn't found on npm ($($_.Exception.Message))" } else { Warn "Couldn't ask npm about openclaw@$resolved ($($_.Exception.Message)) -- the install step will probably fail too." } }
 }
 if ($tv -and $iv) {
     if ($tv -gt $iv)     { "  ok  $installed -> $resolved is an upgrade" }
     elseif ($tv -eq $iv) { "  --  $resolved is already installed; this reinstalls it" }
-    else                 { Warn "$installed -> $resolved is a DOWNGRADE. OpenClaw may refuse to run on a database a newer version already migrated." }
+    else {
+        $back = Get-RollbackPlan $resolved $knows $BackupDir
+        if ($back.Needed -eq 'no') { "  ok  $installed -> $resolved is a downgrade, and $resolved can read today's data as it is" }
+        elseif ($back.Needed -eq 'yes' -and $back.Backup) {
+            Warn "$installed -> $resolved is a DOWNGRADE, and $resolved can't read today's data: $($back.Why)."
+            "        So OpenClaw's data goes back too, to the backup of $($back.At.ToString('ddd, MMM d, h:mm tt'))."
+            "__DATA__:$($back.Backup)"
+        } elseif ($back.Needed -eq 'yes') {
+            Warn "$installed -> $resolved is a DOWNGRADE, and $resolved can't read today's data: $($back.Why)."
+            "        There's no backup from OpenClaw $resolved or older in $BackupDir, so this can't work."
+            "__BLOCK__"
+        } else { Warn "$installed -> $resolved is a DOWNGRADE. $resolved doesn't say which databases it can read, so it may refuse to run on today's." }
+    }
+    # With the same formats, going back later is only a change of program.
+    if ($tv -gt $iv -and $knows) {
+        $has = Get-SchemaSupport "$env:APPDATA\npm\node_modules\openclaw"
+        if ($has -and ([int]$knows.state -gt [int]$has.state -or [int]$knows.agent -gt [int]$has.agent)) { "  --  this upgrade changes the databases (main $($has.state) -> $($knows.state), agents $($has.agent) -> $($knows.agent)); if $installed can't read them afterwards, rolling back takes the backup from this run along" }
+        elseif ($has) { "  ok  the databases keep their format, so rolling back to $installed later is quick" }
+        $late = @(Get-SetAside | Where-Object { $_.Data -and (ConvertTo-Release $_.Version) -gt $iv } | Sort-Object At)[-1]
+        if ($late) { "  --  OpenClaw $($late.Version)'s data was set aside on $($late.At.ToString('MMM d')). This upgrade goes on with today's; the Backups window can bring that one back" }
+        $use = Get-UsualOffline
+        if ($use) { "  --  offline time: $(Format-Took $use.Last) in the last upgrade$(if ($use.Count -gt 1) { ", $(Format-Took $use.Min) to $(Format-Took $use.Max) in the last $($use.Count)" })" }
+    }
 }
 
 # Plugins installed from npm (bundled ones ship inside openclaw itself and move with it).
-$plugins = @{}
-foreach ($d in @(Get-ChildItem "$env:USERPROFILE\.openclaw\npm\projects" -Directory -ErrorAction SilentlyContinue)) {
-    try { $deps = (Get-Content (Join-Path $d.FullName 'package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).dependencies } catch { continue }
-    foreach ($prop in @($deps.PSObject.Properties)) {
-        if ($prop.Name -notmatch 'openclaw') { continue }
-        $have = Get-PlainVersion "$($prop.Value)"
-        if (-not $plugins.ContainsKey($prop.Name) -or ($have -and $have -gt $plugins[$prop.Name])) { $plugins[$prop.Name] = $have }
-    }
-}
+$plugins = @(Get-OwnPlugins)
+$kept = Get-OpenClawPackage
+if ($kept -and $resolved -and (Test-KeptPackage $kept $resolved)) { "  ok  OpenClaw $resolved is still on this PC from before, so step 2 has nothing to download" }
 if ($plugins.Count -eq 0) { "  --  no npm-installed plugins (only bundled ones)" }
-foreach ($name in ($plugins.Keys | Sort-Object)) {
-    $enc = $name -replace '/', '%2f'
-    if (-not $tv) { "  --  plugin $name $($plugins[$name]) (couldn't check without a target version)"; continue }
+foreach ($plugin in $plugins) {
+    $name = $plugin.Package; $enc = $name -replace '/', '%2f'
+    if (-not $tv) { "  --  plugin $name $($plugin.Version) (couldn't check without a target version)"; continue }
+    $new = $(if ($iv -and $tv -lt $iv) { Get-Misfit $plugin $resolved })   # going back: the plugin can be too new
     try {
         $null = Get-Json "https://registry.npmjs.org/$enc/$resolved"
-        "  ok  plugin $name has a matching $resolved release (installed: $($plugins[$name]))"
+        if ($new) { "  ok  plugin $name $($plugin.Version) $new, so this run gets its $resolved release too (a few minutes more)" }
+        else { "  ok  plugin $name has a matching $resolved release (installed: $($plugin.Version))" }
     } catch {
+        if ($new) { Warn "plugin $name $($plugin.Version) $new, and there's no $resolved release of it: OpenClaw will leave it out"; continue }
         try {
             $latest = Get-Json "https://registry.npmjs.org/$enc/latest"
             $range = "$($latest.peerDependencies.openclaw)"
@@ -4760,10 +5658,29 @@ try {
     if ($t.State -eq 'Disabled') { "  --  task '$TaskName' is Disabled -- the run re-enables it before starting the gateway" }
     else { "  ok  task '$TaskName' exists ($($t.State))" }
 } catch { Warn "scheduled task '$TaskName' not found -- the gateway can't be restarted at the end" }
+# Windows restarts by itself for updates outside its active hours, so at night: when overnight upgrades run.
+if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { Warn "Windows is waiting to restart for an update, and may do that by itself in the middle of this run -- restart the PC first" }
 try {
     $w = Get-ScheduledTask -TaskName 'OpenClaw Gateway Watchdog' -ErrorAction Stop
     "  --  watchdog task: $($w.State)$(if ($w.State -ne 'Disabled') { ' (paused during the run, resumed after)' })"
 } catch {}
+
+$chan = Complete-ChannelStatus $chan 30
+if ($chan) {
+    $on = @($chan.Accounts | Where-Object { $_.Ok }); $busy = @($chan.Accounts | Where-Object { $_.Busy })
+    if ($on) { "  ok  connected: $(Join-Names $on.Name) (checked again afterwards)" }
+    foreach ($a in @($chan.Accounts | Where-Object { -not $_.Ok })) { "  --  $($a.Name) isn't connected, already before this run: $($a.Why)" }
+    if ($busy) { Warn "an agent is answering in $(Join-Names $busy.Name) right now -- this run can cut it off"; "__BUSY__:an agent is answering in $(Join-Names $busy.Name)" }
+}
+$cron = ConvertFrom-JobList (Read-StatusText $cron 30)
+if ($cron -and $cron.Jobs) {
+    $bad = @($cron.Jobs | Where-Object { $_.Trouble }); $busy = @($cron.Jobs | Where-Object { $_.Running } | ForEach-Object { "'$($_.Name)'" })
+    if ($bad) { foreach ($j in $bad) { "  --  scheduled job '$($j.Name)', already before this run: it $($j.Trouble)" } } else { "  ok  scheduled jobs: $($cron.Jobs.Count), none failing" }
+    if ($busy) { $m = "scheduled job$(if ($busy.Count -gt 1) { 's' }) running right now: $(Join-Names $busy)"; Warn "$m -- this run can cut $(if ($busy.Count -gt 1) { 'them' } else { 'it' }) off"; "__BUSY__:$m" }
+}
+
+$jam = Get-PcJam
+if ($jam) { Warn "this PC is overloaded right now: $($jam.Waiting) threads are waiting for a processor$(if ($jam.Top) { " (busiest: $(Join-Names $jam.Top))" }) -- everything takes longer, also the time the gateway is offline"; '__JAM__:1' }
 
 # Release risk: what's changed between the installed version and the target, and whether people
 # are already reporting problems with the target. Several bad upgrades here (schema migrations,
@@ -4875,6 +5792,7 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
     $txt.BackColor = [System.Drawing.Color]::White
     $txt.Font = New-Object System.Drawing.Font("Consolas", 9)
     $dlg.Controls.Add($txt)
+    $dlg.Add_Shown({ $txt.Select(0, 0) }.GetNewClosure())   # not all of it in blue
 
     $chk = New-Object System.Windows.Forms.CheckBox
     $chk.Location = New-Object System.Drawing.Point(15, 516)
@@ -4884,6 +5802,14 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
     $chk.Checked = $true
     $chk.Visible = $false
     $dlg.Controls.Add($chk)
+
+    # Only for a version that can't read today's data: ticking it is the go-ahead for that.
+    $chkData = New-Object System.Windows.Forms.CheckBox
+    $chkData.Location = New-Object System.Drawing.Point(15, 492)
+    $chkData.Size = New-Object System.Drawing.Size(675, 22)
+    $chkData.Anchor = "Bottom, Left, Right"
+    $chkData.Visible = $false
+    $dlg.Controls.Add($chkData)
 
     $btnGo = New-Object System.Windows.Forms.Button
     $btnGo.Location = New-Object System.Drawing.Point(480, 548)
@@ -4909,18 +5835,32 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
     $plan = @(
         "WHAT THIS RUN WILL DO",
         "  1. Pause the gateway watchdog so it can't restart the gateway mid-run",
-        "  2. Back up config, credentials, sessions and workspaces to $backupDir",
-        "     (openclaw backup create --verify), plus a copy of openclaw.json",
+        "  2. Install openclaw@<version> with npm next to the current version, and meanwhile back up",
+        "     config, credentials, sessions and workspaces to $backupDir",
         "  3. Stop the gateway (openclaw gateway stop --force) -- OpenClaw is offline from here",
         "  4. Close other OpenClaw programs, if the box below is ticked",
-        "  5. npm install -g openclaw@<version>",
+        "  5. Put the new version in place; the current one is kept for a quick roll-back",
         "  6. openclaw doctor --fix -- database migrations; usually minutes, stopped after 60",
         "  7. Start task '$TaskName' and wait for port 18789 (up to 45 min while a gateway is alive)",
         "  8. Resume the watchdog",
-        "")
-    $st = @{ Run = $null; Seen = 0; Lines = (New-Object System.Collections.Generic.List[string]); Resolved = $null; Strays = 0; Warn = -1; Started = (Get-Date) }
+        "", "")
+    $planData = @(
+        "WHAT THIS RUN WILL DO",
+        "  1. Check and unpack the backup, and get openclaw@<version> ready",
+        "  2. Pause the gateway watchdog so it can't restart the gateway mid-run",
+        "  3. Stop the gateway (openclaw gateway stop --force) -- OpenClaw is offline from here",
+        "  4. Close other OpenClaw programs, if the box below is ticked",
+        "  5. Put that version and its data in place. Today's settings, credentials, chats and agents",
+        "     move to a folder next to .openclaw. The agents' workspace files stay as they are",
+        "  6. openclaw doctor --fix, then start task '$TaskName' and wait for port 18789",
+        "  7. If the gateway doesn't come up: put today's version and data back",
+        "  8. Resume the watchdog",
+        "", "")
+    $st = @{ Plan = $plan; Data = ''; Block = $false; Run = $null; Seen = 0; Lines = (New-Object System.Collections.Generic.List[string]); Resolved = $null; Strays = 0; Warn = -1; Started = (Get-Date) }
     $st.Run = Start-BackgroundScript -ScriptText $preflightScriptText -ArgumentList @($Target, $backupDir, $TaskName)
     $txt.Text = ($plan -join $nl) + "CHECKS$nl  ...running (needs npm and GitHub; a few seconds)"
+    $ready = { $btnGo.Enabled = (-not $st.Block -and (-not $st.Data -or $chkData.Checked)) }.GetNewClosure()
+    $chkData.Add_CheckedChanged($ready)
 
     $tick = New-Object System.Windows.Forms.Timer
     $tick.Interval = 250
@@ -4935,15 +5875,19 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
                 if ($parts[0]) { $st.Resolved = $parts[0] }
                 $from = $(if ($parts[1]) { "$($parts[1]) -> " } else { "" })
                 $lblHead.Text = "$Action OpenClaw: $from$(if ($st.Resolved) { $st.Resolved } else { $Target })"
-                for ($i = 0; $i -lt $plan.Count; $i++) {
-                    if ($plan[$i] -like '  5. npm install*') { $plan[$i] = "  5. npm install -g openclaw@$(if ($st.Resolved) { $st.Resolved } else { $Target })" }
-                }
+                foreach ($p in $plan, $planData) { for ($i = 0; $i -lt $p.Count; $i++) { $p[$i] = $p[$i].Replace('openclaw@<version>', "openclaw@$(if ($st.Resolved) { $st.Resolved } else { $Target })") } }
             } elseif ($line -like '__STRAYS__:*') {
                 $st.Strays = [int]$line.Substring(11)
                 $chk.Visible = ($st.Strays -gt 0)
+            } elseif ($line -like '__DATA__:*') {
+                $st.Data = $line.Substring(9); $st.Plan = $planData
+                $chkData.Text = "Yes, also go back to OpenClaw's data of $((Get-Item -LiteralPath $st.Data).LastWriteTime.ToString('MMM d, h:mm tt')). Newer chats and settings are set aside."
+                $txt.Height -= 24; $chkData.Visible = $true
+            } elseif ($line -eq '__BLOCK__') { $st.Block = $true
+            } elseif ($line -like '__BUSY__:*' -or $line -like '__JAM__:*') { # for the overnight upgrade
             } elseif ($line -like '__WARN__:*') {
                 $st.Warn = [int]$line.Substring(9)
-                $btnGo.Enabled = $true
+                & $ready
             } elseif ($line -like '__PUBLISHED__:*') {
                 $released = [datetime]$line.Substring(14)
                 $st.Lines.Add("  (released $(Format-Minutes ((Get-Date).ToUniversalTime() - $released.ToUniversalTime()).TotalMinutes) ago)")
@@ -4953,11 +5897,11 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
         $done = $st.Run.Async.IsCompleted
         if ($changed -or $done) {
             $tail = $(if ($done) { "" } else { "$nl  ...still checking" })
-            $txt.Text = ($plan -join $nl) + ($st.Lines -join $nl) + $tail
+            $txt.Text = ($st.Plan -join $nl) + ($st.Lines -join $nl) + $tail
         }
         if ($done) {
             $tick.Stop()
-            $btnGo.Enabled = $true
+            & $ready
             if ($st.Warn -gt 0) {
                 $lblHead.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
                 $lblHead.Text += "  ($($st.Warn) warning$(if ($st.Warn -ne 1) { 's' }) -- see '!' lines)"
@@ -4966,12 +5910,13 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
                 $lblHead.Text += "  (all checks passed)"
             }
         } elseif (((Get-Date) - $st.Started).TotalSeconds -gt 30) {
-            $btnGo.Enabled = $true   # don't hold the run hostage to a slow network
+            & $ready   # don't hold the run hostage to a slow network
         }
       } catch { Log "PREFLIGHT TICK ERROR: $($_.Exception.Message)" }
     }.GetNewClosure())
     $tick.Start()
 
+    Limit-ToScreen $dlg
     $result = $dlg.ShowDialog($form)
     $tick.Stop(); $tick.Dispose()
     try {
@@ -4979,45 +5924,218 @@ function Show-PreflightDialog([string]$Target, [string]$Action) {
     } catch {}
     $dlg.Dispose()
     if ($result -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
-    Log "Pre-flight accepted: $Action to $(if ($st.Resolved) { $st.Resolved } else { $Target }), strays=$($st.Strays), warnings=$($st.Warn), stopOthers=$($chk.Checked)"
+    Log "Pre-flight accepted: $Action to $(if ($st.Resolved) { $st.Resolved } else { $Target }), strays=$($st.Strays), warnings=$($st.Warn), stopOthers=$($chk.Checked)$(if ($st.Data) { ", with the data of $(Split-Path $st.Data -Leaf)" })"
     [PSCustomObject]@{
         Target     = $(if ($st.Resolved) { $st.Resolved } else { $Target })
         StopOthers = ($st.Strays -gt 0 -and $chk.Checked)
+        DataFrom   = $st.Data
     }
 }
 
 # Upgrade and Rollback (by hand, overnight, or after a failed health check) all start here, so the
 # health check that follows knows what was installed before. $Auto = nobody is watching.
-$script:jobFrom = $null; $script:jobTarget = $null; $script:jobAuto = $false; $script:jobResult = $null
-function Start-OpenClawJob([string]$Kind, [string]$Target, [bool]$StopOthers, [bool]$Auto) {
+$script:jobFrom = $null; $script:jobTarget = $null; $script:jobAuto = $false; $script:jobResult = $null; $script:jobWhy = ''; $script:jobOffline = ''; $script:jobChannels = ''
+# $DataFrom: a backup whose data goes back together with the older version (Get-RollbackPlan).
+function Start-OpenClawJob([string]$Kind, [string]$Target, [bool]$StopOthers, [bool]$Auto, [string]$DataFrom = '') {
     Stop-HealthWatch 'another upgrade or rollback started'
     $script:jobFrom = "$(ConvertTo-PlainVersion $lblCurrent.Text)"
     $script:jobTarget = $Target
     $script:jobAuto = $Auto
-    $script:jobResult = $null
+    $script:jobResult = $null; $script:jobWhy = ''; $script:jobOffline = ''; $script:jobChannels = ''
     Disable-ActionButtons
     $txtLog.Clear()
     Set-Busy $true
     $script:jobKind = $Kind
     if ($Kind -eq 'rollback') {
         $lblStatus.Text = "Rolling back to $Target..."
-        Write-RunMarker "==== Rollback to $Target started$(if ($Auto) { ' (automatic)' }) ===="
+        Write-RunMarker "==== Rollback to $Target started$(if ($DataFrom) { ", with the data of $(Split-Path $DataFrom -Leaf)" })$(if ($Auto) { ' (automatic)' }) ===="
     } else {
         $lblStatus.Text = "Upgrading..."
-        Write-RunMarker "==== Upgrade Now started (target: $Target)$(if ($Auto) { ' (overnight, automatic)' }) ===="
+        Write-RunMarker "==== Upgrade Now started (target: $Target)$(if ($DataFrom) { ", with the data in $(Split-Path $DataFrom -Leaf)" })$(if ($Auto) { ' (overnight, automatic)' }) ===="
     }
-    $script:bgRun = Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Target, $TaskName, $backupDir, $StopOthers)
-    $timer.Start()
+    $script:bgRun = $(if ($DataFrom) { Start-BackgroundScript -ScriptText $restoreJobScriptText -ArgumentList @($DataFrom, (Get-BackupScript), $TaskName, $false, $StopOthers, $Target) }
+                      else { Start-BackgroundScript -ScriptText $upgradeScriptText -ArgumentList @($Target, $TaskName, $backupDir, $StopOthers) })
+    $script:timer.Start()
+}
+
+# --- What doctor --fix said ---------------------------------------------------------------------
+# Some twenty boxes, most of them for information, in the middle of a long log. These pick out the ones that ask
+# something of the user, put the usual ones in plain words, and know which ones the run before didn't have.
+$doctorNotesSrc = @'
+$doctorRules = @(
+    @{ Is = 'will lose access'; Short = "A scheduled job may do less from its next run on"
+       Means = "OpenClaw has tightened what scheduled jobs may do. The ones named below can't use what's listed there any more. That's fine, unless their work needs it: have a look at how their next run goes." }
+    @{ Is = 'scheduled tool authority: [1-9]'; Short = "A scheduled job has no record of which tools it may use"
+       Means = "It was made by an older OpenClaw. If it can't do its work any more, give it its tools with the command below, or delete it and have OpenClaw set it up again." }
+    @{ Is = 'plaintext secret'; Short = "A password or key can be read in OpenClaw's settings file"
+       Means = "Every program and agent that can read openclaw.json can read it too. OpenClaw can keep it somewhere safer: 'openclaw secrets configure' takes you through it." }
+    @{ Is = 'former onboarding defaults'; Short = "A model's answers may be cut shorter than they need to be"
+       Means = "Its settings still hold an older default for the longest answer. If you didn't choose that yourself, you can remove maxTokens from that model in OpenClaw's settings." }
+    @{ Is = 'skills? (is|are) not usable'; Short = "A skill can't be used on this PC"
+       Means = "Something it needs isn't installed or set up. That only matters if you use that skill." }
+    @{ Is = 'generate completion cache'; Short = "The Tab key may not complete openclaw's commands"
+       Means = "That only matters if you type openclaw commands yourself. The command below puts it right." }
+)
+# The boxes in these lines:  o  Title ---+  /  |  text  |  /  +---+  (or the same with real line-drawing characters).
+function Get-DoctorNotes([string[]]$Lines) {
+    $title = ''; $text = $null; $wide = 0
+    foreach ($l in @($Lines) + '+--+') {
+        if ($l.IndexOf('--') -ge 0 -or $l.IndexOf([char]0x2500) -ge 0) {
+            $starts = $l -match '^\s*[o\u25C7]\s+(\S.*?)\s+[-\u2500]{2,}[+\u256E]?\s*$'; $next = $(if ($starts) { $Matches[1] })
+            if ($starts -or $l -match '^\s*[+\u251C\u2570][-\u2500]+[+\u256F]\s*$') {
+                if ($null -ne $text -and $text.Count) { ConvertTo-DoctorNote $title $text $wide }
+                $wide = 0; $title = $next; $text = $(if ($starts) { ,(New-Object System.Collections.ArrayList) } else { $null })
+                continue
+            }
+        }
+        if ($null -eq $text) { continue }
+        $t = $l.Trim(); if (-not $t -or $t[0] -notin '|', [char]0x2502) { continue }
+        $t = $t.Substring(1); if ($t -and $t[$t.Length - 1] -in '|', [char]0x2502) { $t = $t.Substring(0, $t.Length - 1); $wide = [math]::Max($wide, $t.Length - 4) }
+        [void]$text.Add(($t -replace '^ {1,2}', '').TrimEnd())
+    }
+}
+function ConvertTo-DoctorNote([string]$Title, [string[]]$Lines, [int]$Wide) {
+    # A line that only ended because the next word didn't fit into the box goes on in the next one.
+    $out = New-Object System.Collections.ArrayList; $before = ''
+    foreach ($l in $Lines) {
+        $t = $l.Trim()
+        if ($before -and $t -and $t -notmatch '^- ' -and $before.Length + 1 + ($t -split ' ')[0].Length -gt $Wide) { $out[$out.Count - 1] += " $t" } elseif ($t) { [void]$out.Add($t) }
+        $before = $l
+    }
+    # How a plugin is built: hundreds of lines, for its author.
+    $say = @($out | Where-Object { $_ -notmatch '^Plugin runtime compatibility:' })
+    $all = $say -join "`r`n"; $rule = $null; $ask = $false; $short = ''
+    if ($say -and $Title -notmatch '^(Update history|Doctor changes|Plugin registry|Runtime capabilities.*|Database engines|Gateway service definition)$') {
+        foreach ($r in $doctorRules) { if ($all -match $r.Is) { $rule = $r; break } }
+        $hit = @($say | Where-Object { $_ -match '\bwarning\b|will lose|\bfailed\b|\bmanually\b|\bexpire[sd]?\b|\bunsupported\b|\bdeprecated\b|could ?n[o'']t|cannot|action required|needs? attention|\bmissing\b' -and $_ -notmatch 'tool authority: 0 enabled' })
+        $ask = [bool]$rule -or [bool]$hit -or $Title -eq 'Doctor warnings'
+        $short = $(if ($rule) { $rule.Short } elseif ($hit) { $hit[0] } else { $say[0] })
+    } elseif ($say) { $short = $say[0] } else { $all = 'About how plugins are built. Nothing to act on.'; $short = $all }
+    $short = ($short -replace '^- ', '' -replace '\s+', ' ').Trim(); if ($short.Length -gt 160) { $short = $short.Substring(0, 157) + '...' }
+    # Dates, versions and numbers change from run to run; that doesn't make it a new note.
+    $key = "$Title|$all".ToLower() -replace '[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d[\d.:,]*', '#' -replace '\s+', ' '
+    [pscustomobject]@{ Title = $Title; Ask = $ask; Short = $short; Means = $(if ($rule) { $rule.Means } else { '' }); Text = $all; Key = $key; New = $false; Hidden = $false; Order = $(if ($rule) { [array]::IndexOf($doctorRules, $rule) + 1 } elseif ($ask) { 0 } else { 99 }) }
+}
+# Notes the user doesn't want to be reminded of. Kept as a fingerprint of their text, so one that says something else
+# (another job, say) shows up again.
+function Get-NoteId([string]$Key) { $h = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($Key))) -replace '-', '').Substring(0, 24).ToLower() } finally { $h.Dispose() } }
+function Get-HiddenNotes([string]$RunsLog) { try { @((Get-Content -LiteralPath (Join-Path (Split-Path $RunsLog) 'doctor-notes-hidden.json') -Raw -ErrorAction Stop | ConvertFrom-Json) | ForEach-Object { "$_" }) } catch {} }
+function Set-HiddenNote([string]$RunsLog, [string]$Key, [bool]$Hide) {
+    $id = Get-NoteId $Key; $all = @(@(Get-HiddenNotes $RunsLog) | Where-Object { $_ -and $_ -ne $id }); if ($Hide) { $all += $id }
+    [IO.File]::WriteAllText((Join-Path (Split-Path $RunsLog) 'doctor-notes-hidden.json'), (ConvertTo-Json -InputObject @($all) -Compress))
+}
+# The last run in this tool's log with such boxes. Latest: no other run came after it.
+function Get-LastDoctorNotes([string]$RunsLog) {
+    $all = $null; try { $all = [IO.File]::ReadAllLines($RunsLog) } catch { return }
+    $end = $all.Count; $runs = 0; $last = $null
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        if ($all[$i].IndexOf('==== ') -lt 0 -or $all[$i] -notmatch '^\W?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  ==== (.+?) started\b(.*?)=*$') { continue }
+        $at = $Matches[1]; $what = $Matches[2]; $more = $Matches[3]; $runs++
+        $l = @(for ($n = $i + 1; $n -lt $end; $n++) { if ($all[$n].Length -gt 21) { $all[$n].Substring(21) } }); $end = $i
+        $notes = @(Get-DoctorNotes $l); if (-not $notes) { continue }
+        if ($last) { $had = @($notes | ForEach-Object { $_.Key }); foreach ($x in $last.Notes) { $x.New = $x.Key -notin $had }; break }
+        $to = $(if ("$what $more" -match '\d{4}\.\d+\.\d+[\w.-]*') { " to $($Matches[0])" })
+        $last = [pscustomobject]@{ At = [datetime]::ParseExact($at, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); Latest = ($runs -eq 1); Notes = $notes
+                                   What = $(if ($what -match '^Upgrade') { "the upgrade$to" } elseif ($what -match '^Rollback') { "the rollback$to" } elseif ($what -match '^Restore') { 'restoring a backup' } else { "'Run Doctor'" }) }
+    }
+    $hide = @(Get-HiddenNotes $RunsLog)
+    if ($last -and $hide) { foreach ($x in $last.Notes) { if ($x.Ask -and (Get-NoteId $x.Key) -in $hide) { $x.Hidden = $true; $x.Ask = $false; $x.New = $false } } }
+    if ($last) { $last.Notes = @($last.Notes | Sort-Object @{ e = { -not $_.Ask } }, @{ e = { -not $_.New } }, Order, Title); $last }
+}
+'@
+. ([scriptblock]::Create($doctorNotesSrc))
+
+# In the log, after a run: only what asks something of the user. Returns how many of those are new.
+function Write-DoctorNotes {
+    $d = Get-LastDoctorNotes $runLogFile; if (-not $d -or -not $d.Latest) { return 0 }
+    $ask = @($d.Notes | Where-Object { $_.Ask }); if (-not $ask) { return 0 }
+    $new = @($ask | Where-Object { $_.New }).Count
+    Append-Log "Doctor left $($ask.Count) note$(if ($ask.Count -gt 1) { 's' }) worth a look$(if ($new) { " ($new new since the last time)" }). In plain words, and what to do: Upgrade Results > Doctor's Notes."
+    foreach ($x in $ask) { Append-Log "  - $($x.Short)$(if ($x.New) { ' (new)' })" }
+    $new
+}
+
+function Show-DoctorNotes($Owner = $form) {
+    $d = Get-LastDoctorNotes $runLogFile; $st = @{ Notes = @(if ($d) { $d.Notes }) }
+    $top = { $n = $st.Notes.Count; $ask = @($st.Notes | Where-Object { $_.Ask }).Count; $hid = @($st.Notes | Where-Object { $_.Hidden }).Count
+        "What 'openclaw doctor --fix' said on $($d.At.ToString('dddd, MMM d, h:mm tt')), as part of $($d.What). $(if ($ask) { "$ask of its $n notes $(if ($ask -gt 1) { 'are' } else { 'is' }) worth a look." } elseif ($hid) { "You've hidden what was worth a look." } else { 'Nothing in it asks anything of you.' })" }.GetNewClosure()
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Upgrade Tool for OpenClaw - Doctor's notes"
+    $dlg.Size = New-Object System.Drawing.Size(800, 560); $dlg.MinimumSize = New-Object System.Drawing.Size(680, 440)
+    $dlg.StartPosition = "CenterParent"; $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9); $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+
+    $lblTop = New-Object System.Windows.Forms.Label
+    $lblTop.Location = New-Object System.Drawing.Point(15, 12); $lblTop.Size = New-Object System.Drawing.Size(755, 34); $lblTop.Anchor = "Top, Left, Right"
+    $lblTop.Text = $(if (-not $d) { "Nothing yet: this tool's log has no run of 'openclaw doctor --fix'. Each upgrade runs it, and what it had to say shows up here." }
+        else { & $top })
+    $dlg.Controls.Add($lblTop)
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point(15, 50); $lv.Size = New-Object System.Drawing.Size(755, 190); $lv.Anchor = "Top, Left, Right"
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false; $lv.ShowItemToolTips = $true
+    [void]$lv.Columns.Add("", 55); [void]$lv.Columns.Add("About", 150); [void]$lv.Columns.Add("In short", 525)
+    $dlg.Controls.Add($lv)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(15, 248); $txt.Size = New-Object System.Drawing.Size(755, 220); $txt.Anchor = "Top, Bottom, Left, Right"
+    $txt.Multiline = $true; $txt.ReadOnly = $true; $txt.ScrollBars = "Vertical"; $txt.BackColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($txt)
+
+    $chkAll = New-Object System.Windows.Forms.CheckBox
+    $chkAll.Location = New-Object System.Drawing.Point(17, 480); $chkAll.Size = New-Object System.Drawing.Size(230, 24); $chkAll.Anchor = "Left, Bottom"
+    $more = { $rest = @($st.Notes | Where-Object { -not $_.Ask }).Count; $chkAll.Text = "Also show $rest more note$(if ($rest -ne 1) { 's' })"; $chkAll.Visible = $rest -gt 0 }.GetNewClosure()
+    & $more; $chkAll.Checked = -not @($st.Notes | Where-Object { $_.Ask }).Count
+    $dlg.Controls.Add($chkAll)
+
+    $btnCopy = New-Object System.Windows.Forms.Button
+    $btnCopy.Location = New-Object System.Drawing.Point(572, 478); $btnCopy.Size = New-Object System.Drawing.Size(95, 30); $btnCopy.Anchor = "Right, Bottom"; $btnCopy.Text = "Copy"; $btnCopy.Enabled = [bool]$st.Notes.Count
+    $btnHide = New-Object System.Windows.Forms.Button
+    $btnHide.Location = New-Object System.Drawing.Point(439, 478); $btnHide.Size = New-Object System.Drawing.Size(125, 30); $btnHide.Anchor = "Right, Bottom"; $btnHide.Text = "Hide This Note"; $btnHide.Enabled = $false
+    $toolTip.SetToolTip($btnHide, "Dealt with, or doesn't matter to you: it isn't counted or mentioned any more. If doctor says something else about it one day, it shows up again.")
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Location = New-Object System.Drawing.Point(675, 478); $btnClose.Size = New-Object System.Drawing.Size(95, 30); $btnClose.Anchor = "Right, Bottom"; $btnClose.Text = "Close"; $btnClose.DialogResult = "Cancel"
+    $dlg.Controls.AddRange(@($btnHide, $btnCopy, $btnClose)); $dlg.CancelButton = $btnClose; Set-FlatButtonStyle $btnHide; Set-FlatButtonStyle $btnCopy; Set-FlatButtonStyle $btnClose
+
+    $say = { param($x) $(if ($x.Means) { "$($x.Title): $($x.Short)$(if ($x.New) { ' (new)' })`r`n`r`n$($x.Means)`r`n`r`nIn doctor's own words:" } else { "$($x.Title)$(if ($x.New) { ' (new)' }):" }) + "`r`n$($x.Text)" }
+    $fill = {
+        $lv.Items.Clear(); $txt.Text = ''
+        foreach ($x in $st.Notes) {
+            if (-not $x.Ask -and -not $chkAll.Checked) { continue }
+            $it = New-Object System.Windows.Forms.ListViewItem($(if ($x.New) { 'New' } elseif ($x.Hidden) { 'Hidden' } else { '' })); [void]$it.SubItems.Add($x.Title); [void]$it.SubItems.Add($x.Short)
+            $it.ForeColor = $(if (-not $x.Ask) { [System.Drawing.Color]::Gray } elseif ($x.New) { [System.Drawing.Color]::FromArgb(255, 200, 100, 0) } else { $colorText })
+            $it.ToolTipText = $x.Short; $it.Tag = $x; [void]$lv.Items.Add($it)
+        }
+        if ($lv.Items.Count) { $lv.Items[0].Selected = $true } else { $btnHide.Enabled = $false }
+    }.GetNewClosure()
+    $lv.Add_SelectedIndexChanged({
+        $x = $(if ($lv.SelectedItems.Count) { $lv.SelectedItems[0].Tag }); $btnHide.Enabled = [bool]($x -and ($x.Ask -or $x.Hidden)); $btnHide.Text = $(if ($x -and $x.Hidden) { 'Show It Again' } else { 'Hide This Note' })
+        if ($x) { $txt.Text = & $say $x }
+    }.GetNewClosure())
+    $btnHide.Add_Click({
+        $x = $(if ($lv.SelectedItems.Count) { $lv.SelectedItems[0].Tag }); if (-not $x) { return }
+        try { Set-HiddenNote $runLogFile $x.Key (-not $x.Hidden); Log "Doctor's notes: '$($x.Title)' $(if ($x.Hidden) { 'shown again' } else { 'hidden' })" } catch { Log "NOTES HIDE ERROR: $($_.Exception.Message)"; return }
+        $st.Notes = @((Get-LastDoctorNotes $runLogFile).Notes); $lblTop.Text = & $top; & $more; & $fill
+    }.GetNewClosure())
+    $chkAll.Add_CheckedChanged({ & $fill }.GetNewClosure())
+    $btnCopy.Add_Click({
+        try { Set-ClipboardText (Protect-ReportText ((@($lv.Items | ForEach-Object { & $say $_.Tag }) -join "`r`n`r`n---`r`n`r`n"))); $lblTop.Text = "Copied (your Windows user name is replaced with <user>)." }
+        catch { Log "NOTES COPY ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $dlg.Add_Shown({ & $fill }.GetNewClosure())
+    Limit-ToScreen $dlg
+    [void]$dlg.ShowDialog($Owner)
+    $dlg.Dispose()
 }
 
 # --- Diagnose & Fix ------------------------------------------------------------------------------
 # One window that checks for every trap this tool's own history ran into (README "lessons"), in
 # plain words, with a one-click fix where a safe one exists. The checks run in a Runspace and
-# stream their results, so the quick ones show at once and the three `openclaw` calls (~5 s each)
+# stream their results, so the quick ones show at once and the four `openclaw` calls (~5 s each)
 # fill in last. Nothing here changes anything until a Fix button is clicked and confirmed.
 # param() must stay the very first statement of the script text (see the README lesson), so it is
 # prepended here and the shared helper code follows it.
-$diagChecksSrc = "param(`$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + "`r`n" + $speedSrc + "`r`n" + @'
+$diagChecksSrc = "param(`$TaskName, `$RunsLog)`r`n" + $doctorNotesSrc + "`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + "`r`n" + $speedSrc + "`r`n" + $channelSrc + $pluginFitSrc + @'
 
 function New-DiagResult($id, $status, $title, $finding, $detail, $fix = '', $fixText = '', $fixArg = '') {
     [pscustomobject]@{ Kind = 'diag'; Id = $id; Status = $status; Title = $title; Finding = $finding
@@ -5044,7 +6162,7 @@ if ($shim) {
     if (Test-Path $pj) { try { $pkg = Get-Content $pj -Raw | ConvertFrom-Json; $engines = "$($pkg.engines.node)"; $pkgVer = "$($pkg.version)" } catch {} }
 }
 if (-not $node) {
-    New-DiagResult 'node' 'FAIL' 'Node.js' "Node.js isn't installed, or isn't on PATH." "OpenClaw runs on Node.js. Install the LTS version from nodejs.org, then close and reopen this tool so it sees the new PATH."
+    New-DiagResult 'node' 'FAIL' 'Node.js' "Node.js isn't installed, or isn't on PATH." "OpenClaw runs on Node.js. This tool can get the version that OpenClaw needs from nodejs.org, and puts it on your PATH." 'ui-install-openclaw' 'Install Node.js...'
 } else {
     $need = Get-PlainVer $engines; $have = Get-PlainVer $nodeVer
     if ($need -and $have -and $have -lt $need) {
@@ -5054,24 +6172,56 @@ if (-not $node) {
     }
 }
 if (-not $cmdHits -and -not $psHits) {
-    New-DiagResult 'cli' 'FAIL' 'openclaw command' "OpenClaw isn't installed: there's no openclaw command on PATH." "Install it with:  npm install -g openclaw@latest`r`nthen close and reopen this tool."
+    New-DiagResult 'cli' 'FAIL' 'openclaw command' "OpenClaw isn't installed: there's no openclaw command on PATH." "This tool can install it from npm, and then opens OpenClaw's own setup. By hand:  npm install -g openclaw@latest" 'ui-install-openclaw' 'Install OpenClaw...'
 } elseif (-not $shim) {
     New-DiagResult 'cli' 'FAIL' 'openclaw command' "openclaw is only a PowerShell script here (.ps1), so cmd.exe can't run it." ("Found: " + ($psHits -join ', ') + "`r`n`r`nThis tool, the watchdog and OpenClaw's own gateway task start OpenClaw through cmd.exe, which can't run .ps1 files and quietly picks up a different program instead. Reinstalling with npm (npm install -g openclaw@latest) creates the openclaw.cmd launcher next to it.")
 } else {
     New-DiagResult 'cli' 'OK' 'openclaw command' ("Found" + $(if ($pkgVer) { ", version $pkgVer" })) "cmd.exe runs: $shim"
 }
 
+# --- A run of this tool that was cut off --------------------------------------------------------
+# The watchdog writes it down, and it goes away once such a run has gone through (Clear-CutOff).
+$cut = $null; try { $cut = Get-Content -LiteralPath (Join-Path $oc 'upgrade-tool-cut-off.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+if ($cut -and $cut.what -and ((Get-Date) - [datetime]$cut.at).TotalDays -lt 14) {
+    $what = "$($cut.what)"; $f = "$($what.Substring(0, 1).ToUpper())$($what.Substring(1)) of $(([datetime]$cut.at).ToString('MMM d, h:mm tt')) didn't finish."
+    $d = "The PC restarted, or this tool was closed, in the middle of it."
+    if ($what -like 'the restore*') { New-DiagResult 'cutoff' 'WARN' 'Cut-off run' $f "$d If something is missing now: what was there before is set aside, and the Backups window can put it back. Or restore the backup once more." 'ui-backups' 'Open Backups' }
+    elseif ($what -like 'the installation*') { New-DiagResult 'cutoff' 'WARN' 'Cut-off run' $f "$d Nothing is half there: OpenClaw is only put in place once it's complete. Do it once more." 'ui-install-openclaw' 'Install OpenClaw...' }
+    elseif ($what -like 'the Node.js*') { New-DiagResult 'cutoff' 'WARN' 'Cut-off run' $f "$d If the gateway doesn't run (below), do the Node.js update once more." 'ui-node' 'Open the Node.js update' }
+    else { New-DiagResult 'cutoff' 'WARN' 'Cut-off run' $f "$d OpenClaw's data may not be fully converted. 'openclaw doctor --fix' checks that and finishes it. The gateway is offline meanwhile, usually for several minutes." 'ui-doctor' 'Run doctor --fix' }
+}
+
 # --- Gateway task, port, lock and process -----------------------------------------------------
 $gt = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 $up = Test-Port 18789
 if (-not $gt) {
-    New-DiagResult 'gwtask' 'FAIL' 'Gateway task' "There's no '$TaskName' scheduled task." "On Windows the OpenClaw gateway runs as a scheduled task. Create it with:  openclaw gateway install"
+    New-DiagResult 'gwtask' 'FAIL' 'Gateway task' "There's no '$TaskName' scheduled task." "On Windows the OpenClaw gateway runs as a scheduled task, which OpenClaw makes itself (openclaw gateway install). The window behind the button shows what is still missing." 'ui-install-openclaw' 'Set It Up...'
 } elseif ("$($gt.State)" -eq 'Disabled') {
     New-DiagResult 'gwtask' 'FAIL' 'Gateway task' "The gateway task is disabled, so nothing will start the gateway." "openclaw doctor --fix disables this task while it repairs, and sometimes doesn't turn it back on (a known OpenClaw bug, worse if doctor gets interrupted). The fix enables the task and starts it." 'enable-gwtask' 'Enable the task and start the gateway'
 } else {
     $gi = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
     New-DiagResult 'gwtask' 'OK' 'Gateway task' "Enabled ($($gt.State))" ("Last run: $(if ($gi) { $gi.LastRunTime } else { '?' }), result 0x{0:X}" -f $(if ($gi) { [int64]$gi.LastTaskResult } else { 0 }))
 }
+$gn = Get-GatewayNodePath; $anew = "This writes that file anew, with the Node.js that runs OpenClaw's commands (in a terminal window, as administrator):  openclaw gateway install --force"
+if ($gn -and -not (Test-Path -LiteralPath $gn)) {
+    New-DiagResult 'gwnode' 'FAIL' 'Gateway start' "The gateway can't start: the Node.js that it's set to use is gone." "Its start file (~\.openclaw\gateway.cmd) names $gn.$(if ($gn -match '\\fnm_multishells\\') { ' That is a folder which fnm, a manager of Node.js versions, makes for one terminal window and removes with it.' })`r`n`r`n$anew"
+} elseif ($gn -match '\\fnm_multishells\\|\\bun-node-') {
+    New-DiagResult 'gwnode' 'WARN' 'Gateway start' "The gateway is set to use a Node.js that won't stay." "Its start file (~\.openclaw\gateway.cmd) names $gn. $(if ($gn -match '\\bun-node-') { "That is Bun's stand-in for Node.js, in a temporary folder." } else { 'That is a folder which fnm, a manager of Node.js versions, makes for one terminal window and removes with it.' }) Once it's gone, the gateway doesn't start any more.`r`n`r`n$anew"
+}
+# Of another OpenClaw that was here before, say. One whose program is still there can be meant: a gateway of its own for another profile.
+foreach ($t in @(Get-ScheduledTask -TaskName "$TaskName*" -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -ne $TaskName -and $_.TaskName -notlike '*Watchdog*' -and "$($_.State)" -ne 'Disabled' })) {
+    $gone = @([regex]::Matches([Environment]::ExpandEnvironmentVariables("$(@($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ')"), '(?i)[a-z]:\\[^"<>|*?\r\n]+?\.(?:cmd|bat|vbs|ps1|mjs|js|exe)\b') | ForEach-Object { $_.Value } | Where-Object { -not (Test-Path -LiteralPath $_) })[0]
+    if ($gone) { New-DiagResult 'gwleft' 'WARN' 'Leftover task' "A second gateway task, '$($t.TaskName)', starts a program that's gone." "It points to $gone. It's probably from an OpenClaw that was set up differently before, and does nothing but fail.`r`n`r`nTo remove it, in a PowerShell window as administrator:  Unregister-ScheduledTask -TaskName '$($t.TaskName)' -TaskPath '$($t.TaskPath)'" }
+}
+if (Get-ManagedRelease) {
+    New-DiagResult 'managed' 'INFO' 'Updates' "OpenClaw's own updater looks after this installation." "The gateway runs a release in $(Get-ManagedRelease). Another version from npm, which is what Upgrade and Rollback here install, wouldn't reach it, so they don't start. Update OpenClaw in a terminal window with:  openclaw update`r`n`r`nThe rest of this tool works as usual."
+}
+# Smart App Control, or rules for programs that a company sets, let in only files they know.
+try {
+    $kept = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3077; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 200 -ErrorAction Stop | Where-Object { $_.Message -match '\\node\.exe\b' } |
+        ForEach-Object { $at = $_.TimeCreated; [regex]::Matches($_.Message, '(?i)\\Device\\HarddiskVolume\d+(\\[^\r\n"<>|*?]+?\.(?:node|dll|exe))\b') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -match 'openclaw' } | ForEach-Object { [pscustomobject]@{ File = $_; At = $at } } } | Sort-Object File -Unique)
+    if ($kept) { New-DiagResult 'blocked' 'WARN' 'Blocked files' "Windows has blocked $(if ($kept.Count -eq 1) { "a file of OpenClaw's: $(Split-Path $kept[0].File -Leaf)" } else { "$($kept.Count) files of OpenClaw's" })." "Smart App Control, or this PC's rules for programs, don't know $(if ($kept.Count -eq 1) { 'it' } else { 'them' }), so what needs $(if ($kept.Count -eq 1) { 'it' } else { 'them' }) in OpenClaw doesn't work. That can pass by itself within days, once Microsoft knows the file. Windows Security > App & browser control shows whether Smart App Control is on.`r`n`r`n$(@($kept | Select-Object -First 10 | ForEach-Object { "$($_.At.ToString('MMM d, h:mm tt'))  $($_.File)" }) -join "`r`n")" }
+} catch {}
 if ($gt) {
     $pr = Get-GatewaySpeedState $TaskName
     if ($pr.Low) {
@@ -5083,7 +6233,7 @@ if ($gt) {
 if ($up) {
     New-DiagResult 'gateway' 'OK' 'Gateway' 'Up, answering on 127.0.0.1:18789' 'The gateway accepts connections.'
 } else {
-    $listen = @(Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)[0]
+    $listen = $(try { @(Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction Stop)[0] } catch {})
     $owner = $(if ($listen) { Get-Process -Id $listen.OwningProcess -ErrorAction SilentlyContinue })
     $alive = Test-GatewayProcessAlive
     if ($owner -and $owner.ProcessName -ne 'node') {
@@ -5095,7 +6245,7 @@ if ($up) {
         if ($h.State -eq 'blocker') {
             New-DiagResult 'gateway' 'FAIL' 'Gateway' "Down: an OpenClaw '$($h.Kind)' command (PID $($h.Pid)) holds the gateway lock, so the gateway can't start." ("While the gateway is down, some OpenClaw commands run OpenClaw locally and take its state lock. Started by: $(if ($h.Launcher) { $h.Launcher } else { 'unknown' }). The fix stops that command (and only it), then starts the gateway.") 'stop-blocker' "Stop the '$($h.Kind)' command and start the gateway" $h.Pid
         } elseif ($h.State -eq 'stale') {
-            New-DiagResult 'gateway' 'FAIL' 'Gateway' 'Down, and its lock was left behind by a process that no longer exists.' "Stopping the gateway with Task Scheduler (or a crash) skips OpenClaw's own shutdown, so its state lock can stay marked as held. The fix runs 'openclaw gateway stop --force' to release it properly, then starts the gateway task." 'release-lock' 'Release the lock and start the gateway'
+            New-DiagResult 'gateway' 'FAIL' 'Gateway' 'Down, and its lock was left behind by a process that no longer exists.' "$(if ($h.NowIs) { "Windows has given that process's number ($($h.Pid)) to another program since: $($h.NowIs). OpenClaw takes that one for a running gateway, and doesn't start. " })Stopping the gateway with Task Scheduler (or a crash) skips OpenClaw's own shutdown, so its state lock can stay marked as held. The fix runs 'openclaw gateway stop --force' to release it properly, then starts the gateway task." 'release-lock' 'Release the lock and start the gateway'
         } elseif ($gt -and "$($gt.State)" -ne 'Disabled') {
             New-DiagResult 'gateway' 'FAIL' 'Gateway' 'Down, and nothing is starting it.' 'No gateway process is running and nothing holds its lock. The fix starts the gateway task.' 'start-gateway' 'Start the gateway'
         } else {
@@ -5119,6 +6269,8 @@ if (-not $wt) {
     $seen = @(Get-Item -LiteralPath (Join-Path $oc 'watchdog-state.json'), (Join-Path $oc 'logs\stall-history.csv') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)[-1]
     $age = $(if ($seen) { ((Get-Date) - $seen.LastWriteTime).TotalMinutes } else { -1 })
     $res = $(if ($wi) { [int64]$wi.LastTaskResult } else { 0 })
+    # Windows skipped a start, because the run before it was still going.
+    $skipped = ('{0:X}' -f $res) -like '*800710E0'; if ($skipped) { $res = 0 }
     if ($res -eq 0x41306) {
         New-DiagResult 'watchdog' 'WARN' 'Watchdog' 'Its last run hung and was stopped after 10 minutes.' "Last run: $($wi.LastRunTime). The next run clears up what's left of it. Once is nothing to worry about; if it keeps happening, look at the log in $oc\logs (View Live Log)."
     } elseif ($res -ne 0 -and $res -ne 0x41301 -and $res -ne 0x41303) {
@@ -5126,7 +6278,7 @@ if (-not $wt) {
     } elseif ($age -gt 20) {
         New-DiagResult 'watchdog' 'WARN' 'Watchdog' ("Enabled, but it hasn't run for {0:N0} minutes." -f $age) "It normally runs every 5 minutes. Normal right after the PC wakes from sleep; otherwise check Task Scheduler for 'OpenClaw Gateway Watchdog'."
     } else {
-        New-DiagResult 'watchdog' 'OK' 'Watchdog' 'On, checking every 5 minutes' "Last run: $(if ($wi) { $wi.LastRunTime } else { '?' })"
+        New-DiagResult 'watchdog' 'OK' 'Watchdog' 'On, checking every 5 minutes' "Last run: $(if ($wi) { $wi.LastRunTime } else { '?' })$(if ($skipped) { ' (skipped: the one before was still going, because the PC is very busy)' })"
     }
 }
 
@@ -5211,17 +6363,57 @@ if ($lastStart -and $lastStart.seconds) {
     }
 }
 
-# --- The three `openclaw` calls (slowest, so last) --------------------------------------------
+$said = $(if ($RunsLog) { Get-LastDoctorNotes $RunsLog }); $ask = @(if ($said) { $said.Notes | Where-Object { $_.Ask } })
+if ($ask) {
+    $new = @($ask | Where-Object { $_.New }).Count
+    New-DiagResult 'notes' 'INFO' "Doctor's notes" "$($ask.Count) note$(if ($ask.Count -gt 1) { 's' }) worth a look from $($said.What)$(if ($new) { ", $new new" })" "On $($said.At.ToString('MMM d, h:mm tt')), 'openclaw doctor --fix' said:`r`n$(@($ask | ForEach-Object { "- $($_.Short)$(if ($_.New) { ' (new)' })" }) -join "`r`n")" 'ui-notes' "Doctor's Notes"
+}
+
+$jam = Get-PcJam
+if ($jam) { New-DiagResult 'jam' 'WARN' 'PC load' "This PC is overloaded right now: $($jam.Waiting) threads are waiting for a processor." "$(if ($jam.Top) { "Busiest: $(Join-Names $jam.Top). " })Programs in the background share a few slow cores, so this happens even when most of the processor looks free.`r`n`r`nUntil it's over, OpenClaw answers slowly, an upgrade can take several times as long, and even these checks take minutes. Nothing to repair: wait for the other work to finish, or do it at another time." }
+
+# --- The `openclaw` calls (slowest, so last) ---------------------------------------------
 if ($shim) {
+    $chan = Start-ChannelStatus; $cron = Start-ChannelStatus -Ask 'cron list --all'; $own = @(); $odd = @(); $ocVersion = ''
+    $psi = New-Object System.Diagnostics.ProcessStartInfo 'cmd.exe', '/d /c openclaw plugins list --json 2>nul'
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $list = $null; try { $list = [System.Diagnostics.Process]::Start($psi); $listOut = $list.StandardOutput.ReadToEndAsync() } catch {}
     $v = Invoke-OpenClawCommand '--version' 40
     if ($v.Success -and $v.Output -match 'OpenClaw\s+(\S+)') {
-        New-DiagResult 'runs' 'OK' 'OpenClaw runs' "OpenClaw $($Matches[1]) starts and answers" 'openclaw --version worked.'
+        $ocVersion = $Matches[1]
+        New-DiagResult 'runs' 'OK' 'OpenClaw runs' "OpenClaw $ocVersion starts and answers" 'openclaw --version worked.'
+        $off = @(); try { $off = @(([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\openclaw.json") | ConvertFrom-Json).plugins.entries.PSObject.Properties | Where-Object { $_.Value.enabled -eq $false } | ForEach-Object { $_.Name }) } catch {}
+        $own = @(Get-OwnPlugins | Where-Object { $_.Id -notin $off }); $odd = @($own | Where-Object { Get-Misfit $_ $ocVersion })
+        if ($odd) { New-DiagResult 'plugins' 'WARN' 'Plugins' "OpenClaw leaves out $(Join-Names $odd.Name): too new for it" ((@($odd | ForEach-Object { "$($_.Name) $($_.Version) $(Get-Misfit $_ $ocVersion). Installed: OpenClaw $ocVersion." }) -join "`r`n") + "`r`n`r`nThis happens when OpenClaw goes back to an older version and its plugins don't. 'Update Plugins' gets the releases that go with OpenClaw $ocVersion. The gateway is offline meanwhile, usually for a few minutes.") 'ui-plugins' 'Update Plugins' }
     } else {
         New-DiagResult 'runs' 'FAIL' 'OpenClaw runs' "openclaw --version failed (exit $($v.ExitCode))." (($v.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 12) -join "`r`n")
+    }
+    $bad = @(); $said = $false
+    if ($list) {
+        try { $said = $listOut.Wait(60000) -and "$($listOut.Result)".Contains('"plugins"') } catch {}
+        if ($said) { $bad = @(Get-PluginTrouble $listOut.Result) } elseif (-not $list.HasExited) { try { & taskkill.exe /T /F /PID $list.Id 2>$null | Out-Null } catch {} }
+    }
+    if ($odd) { }   # said above, and it's the reason
+    elseif ($bad) { New-DiagResult 'plugins' 'WARN' 'Plugins' "OpenClaw can't load $(Join-Names $bad.Name)." ((@($bad | ForEach-Object { "$($_.Name): $($_.Why)" }) -join "`r`n") + "`r`n`r`nSo what it does is missing, also if the gateway runs fine otherwise. 'openclaw doctor --fix' repairs most of these. The gateway is offline meanwhile, usually for several minutes.") 'ui-doctor' 'Run doctor --fix' }
+    elseif ($said) { New-DiagResult 'plugins' 'OK' 'Plugins' "All plugins that are on can be loaded" $(if ($own) { "Not part of OpenClaw itself: $(Join-Names @($own | ForEach-Object { "$($_.Name) $($_.Version)" })). They fit OpenClaw $ocVersion." } else { "OpenClaw's own list has no errors." }) }
+    $chan = Complete-ChannelStatus $chan 40
+    if ($chan -and @($chan.Accounts).Count) {
+        $off = @($chan.Accounts | Where-Object { -not $_.Ok }); $on = @($chan.Accounts | Where-Object { $_.Ok })
+        if ($off) { New-DiagResult 'channels' 'WARN' 'Channels' "$(Join-Names $off.Name) $(if ($off.Count -gt 1) { "aren't" } else { "isn't" }) connected." ((@($off | ForEach-Object { "$($_.Name): $($_.Why)" }) -join "`r`n") + "`r`n`r`nThe gateway runs, but messages there get no answer. For a full check with the service itself:  openclaw channels status --probe`r`nOften helps: Restart Gateway, or Update Plugins if the channel's plugin is older than OpenClaw. A token that was changed or withdrawn has to be set again:  openclaw configure") }
+        else { New-DiagResult 'channels' 'OK' 'Channels' "$(Join-Names $on.Name) connected" "As the gateway records it. For a check with the service itself:  openclaw channels status --probe" }
+    }
+    $cron = ConvertFrom-JobList (Read-StatusText $cron 40)
+    if ($cron -and $cron.Jobs) {
+        $bad = @($cron.Jobs | Where-Object { $_.Trouble }); $n = $cron.Jobs.Count
+        if ($bad) {
+            New-DiagResult 'jobs' 'WARN' 'Scheduled jobs' "$(Join-Names @($bad | ForEach-Object { "'$($_.Name)'" })) $(if ($bad.Count -eq 1) { "$($bad[0].Trouble)." } else { 'are in trouble.' })" ((@($bad | ForEach-Object { "'$($_.Name)' $($_.Trouble).`r`n   its last runs:  openclaw automations runs $($_.Id)`r`n   try it now:  openclaw automations run $($_.Id) --wait" }) -join "`r`n`r`n") + "`r`n`r`nThese are the jobs OpenClaw runs by itself. The Portal shows them under Automations. A job that has to be allowed again: ask its agent, in the chat it was made in, to save the job's tools once more.")
+        } else { New-DiagResult 'jobs' 'OK' 'Scheduled jobs' "$n scheduled job$(if ($n -ne 1) { 's' }), none failing" "$(Join-Names @($cron.Jobs | ForEach-Object { "'$($_.Name)'" })). As OpenClaw records $(if ($n -ne 1) { 'their' } else { 'its' }) last runs." }
     }
     $cv = Invoke-OpenClawCommand 'config validate' 60
     if ($cv.Success) {
         New-DiagResult 'config' 'OK' 'Config' 'openclaw.json is valid' 'openclaw config validate found no problems.'
+    } elseif ($cv.Output -match 'GatewayLockNamespaceError|cannot verify Gateway ownership|^TIMED OUT') {
+        New-DiagResult 'config' 'WARN' 'Config' "OpenClaw couldn't check openclaw.json this time." "That doesn't mean that something is wrong with it. $(if ($cv.Output -match '^TIMED OUT') { "The check took too long, as it can on a busy PC." } else { "OpenClaw first wants to know which gateway the file belongs to, and couldn't find out (its issue #232206)." }) Try again later:  openclaw config validate"
     } else {
         New-DiagResult 'config' 'FAIL' 'Config' 'openclaw config validate found problems.' ((($cv.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 15) -join "`r`n") + "`r`n`r`nRun Doctor on the main window can repair many of these.")
     }
@@ -5340,7 +6532,7 @@ function Show-DiagnoseDialog {
     $dlg.CancelButton = $btnClose
     foreach ($b in @($btnAgain, $btnCopy, $btnClose)) { Set-FlatButtonStyle $b }
 
-    $st = @{ Run = $null; Results = (New-Object System.Collections.ArrayList); Fixing = $false }
+    $st = @{ Run = $null; Results = (New-Object System.Collections.ArrayList); Fixing = $false; Then = '' }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 250
 
@@ -5352,7 +6544,7 @@ function Show-DiagnoseDialog {
         $n = @{ FAIL = 0; WARN = 0; INFO = 0 }
         foreach ($r in $st.Results) { if ($n.ContainsKey($r.Status)) { $n[$r.Status]++ } }
         $busy = [bool]$st.Run
-        $lblTop.Text = $(if ($busy) { "Checking... ($($st.Results.Count) done; the OpenClaw checks take about 15 seconds)" }
+        $lblTop.Text = $(if ($busy) { "Checking... ($($st.Results.Count) done; OpenClaw's own checks take 15 seconds, or longer on a busy PC)" }
                          elseif ($n.FAIL) { "$($n.FAIL) problem(s), $($n.WARN) warning(s). Select one to see what it means and how to fix it." }
                          elseif ($n.WARN) { "No problems, $($n.WARN) warning(s). Select one for details." }
                          else { "All good." + $(if ($n.INFO) { " $($n.INFO) tip(s) below." }) })
@@ -5372,7 +6564,7 @@ function Show-DiagnoseDialog {
         if ($st.Run) { return }
         $lv.Items.Clear(); $st.Results.Clear(); $txt.Text = ''
         $btnFix.Enabled = $false; $btnAgain.Enabled = $false
-        $st.Run = Start-BackgroundScript -ScriptText $diagChecksSrc -ArgumentList @($TaskName)
+        $st.Run = Start-BackgroundScript -ScriptText $diagChecksSrc -ArgumentList @($TaskName, $runLogFile)
         & $updateTop
         $timer.Start()
     }.GetNewClosure()
@@ -5405,7 +6597,8 @@ function Show-DiagnoseDialog {
             $st.Run = $null
             $btnAgain.Enabled = $true
             Log "Diagnose: $(($st.Results | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ' ')"
-            if ($lv.Items.Count -gt 0 -and $lv.SelectedItems.Count -eq 0) { $lv.Items[0].Selected = $true }
+            # A row picked while the checks still ran has its Fix button off: on now.
+            if ($lv.SelectedItems.Count -gt 0) { & $showSel } elseif ($lv.Items.Count -gt 0) { $lv.Items[0].Selected = $true }
         }
         & $updateTop
       } catch { Log "DIAG TIMER ERROR: $($_.Exception.Message)"; $timer.Stop(); $st.Run = $null; $btnAgain.Enabled = $true }
@@ -5432,6 +6625,10 @@ function Show-DiagnoseDialog {
             'ui-freezes' { Show-FreezeCauses; return }
             'gateway-speed' { if (Request-GatewaySpeed 'Full' $dlg) { & $start }; return }
             'ui-node' { Show-NodeUpdate; return }
+            'ui-install-openclaw' { $st.Then = 'install'; $dlg.Close(); return }
+            'ui-notes' { Show-DoctorNotes $dlg; return }
+            'ui-doctor' { $st.Then = 'doctor'; $dlg.Close(); return }
+            'ui-plugins' { $st.Then = 'plugins'; $dlg.Close(); return }
             'ui-backups' { Show-Backups; if (-not $script:bgRun) { & $start }; return }
             'ui-install-watchdog' {
                 if (-not (Get-WatchdogSourceDir)) {
@@ -5478,8 +6675,18 @@ function Show-DiagnoseDialog {
 
     $dlg.Add_Shown({ try { & $start } catch { Log "DIAG START ERROR: $($_.Exception.Message)" } }.GetNewClosure())
     $dlg.Add_FormClosed({ $timer.Stop(); if ($st.Run) { try { $st.Run.PS.Stop(); $st.Run.PS.Dispose() } catch {} } }.GetNewClosure())
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
+    if ($st.Then -eq 'doctor') { $btnRunDoctor.PerformClick() } elseif ($st.Then -eq 'plugins') { $btnUpdatePlugins.PerformClick() } elseif ($st.Then -eq 'install') { Show-InstallOpenClaw }
+}
+# What the watchdog wrote down about a run that was cut off is settled once this kind of run went through.
+function Clear-CutOff([string]$Kind) {
+    try {
+        $f = "$env:USERPROFILE\.openclaw\upgrade-tool-cut-off.json"; if (-not (Test-Path -LiteralPath $f)) { return }
+        $w = "$((Get-Content -LiteralPath $f -Raw | ConvertFrom-Json).what)"
+        if ($Kind -in 'upgrade', 'rollback', 'restore' -or ($Kind -eq 'doctor' -and $w -notlike 'the restore*') -or ($Kind -eq 'plugins' -and $w -like 'the plugin update*') -or ($Kind -eq 'node' -and $w -like 'the Node.js*') -or ($Kind -eq 'install' -and $w -like 'the installation*')) { Remove-Item -LiteralPath $f -Force; Log "Settled: $w was cut off before" }
+    } catch { Log "CUT-OFF NOTE ERROR: $($_.Exception.Message)" }
 }
 
 # --- Report for upstream ---------------------------------------------------------------------------
@@ -5502,8 +6709,9 @@ function Protect-ReportText([string]$t) {
 function Get-UpstreamReport([string]$OpenClawVersion) {
     $oc = Join-Path $env:USERPROFILE '.openclaw'
     $L = New-Object System.Collections.Generic.List[string]
-    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-    $cpu = @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)[0]
+    # Only these fields: with all of them, Windows first measures the processor's load, for more than a second.
+    $os = Get-CimInstance Win32_OperatingSystem -Property Caption, BuildNumber, TotalVisibleMemorySize -ErrorAction SilentlyContinue
+    $cpu = @(Get-CimInstance Win32_Processor -Property Name, NumberOfCores, NumberOfLogicalProcessors -ErrorAction SilentlyContinue)[0]
     $nodeV = try { "$(& node --version 2>$null)".Trim() } catch { '?' }
     $L.Add('## Environment')
     $L.Add("- OpenClaw: $OpenClawVersion")
@@ -5577,7 +6785,7 @@ function Show-UpstreamReport {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "Report for OpenClaw upstream"
     $dlg.Size = New-Object System.Drawing.Size(860, 680)
-    $dlg.MinimumSize = New-Object System.Drawing.Size(640, 420)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(820, 420)
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $dlg.BackColor = $colorBg
@@ -5598,6 +6806,7 @@ function Show-UpstreamReport {
     $txt.Font = New-Object System.Drawing.Font("Consolas", 9)
     $txt.Text = $text
     $dlg.Controls.Add($txt)
+    $dlg.Add_Shown({ $txt.Select(0, 0) }.GetNewClosure())   # not all of it in blue
 
     $btnCopyR = New-Object System.Windows.Forms.Button
     $btnCopyR.Location = New-Object System.Drawing.Point(15, 596)
@@ -5632,6 +6841,7 @@ function Show-UpstreamReport {
     # Opens the issue list, not a pre-filled new issue: the text goes in by paste, never in a URL.
     $btnIssues.Add_Click({ Start-Process 'https://github.com/openclaw/openclaw/issues?q=is%3Aissue+is%3Aopen+windows' })
     $btnWatchR.Add_Click({ try { Show-WatchedIssues } catch { Log "ISSUES ERROR: $($_.Exception.Message)" } })
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -5647,8 +6857,9 @@ function Show-UpstreamReport {
 #   nvm/fnm/volta/scoop/choco -- a version manager owns it; the tool shows its command instead.
 # Which version: the newest release in the major you're on (same ABI, so OpenClaw's native modules
 # keep working), plus the newest LTS major if OpenClaw's own "engines" allows it.
+# $Engines: what an OpenClaw that isn't installed yet needs. $PathFirst: the Node.js that npm runs on, not the gateway's.
 $nodeInfoSrc = @'
-param($Fetch)
+param($Fetch, $Engines = '', $PathFirst = $false)
 function Get-V([string]$s) { if ($s -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
 function Test-Engines([string]$range, [version]$v) {
     if (-not $range) { return $true }
@@ -5667,11 +6878,12 @@ function Test-Engines([string]$range, [version]$v) {
 }
 $info = [ordered]@{ Kind = 'none'; Version = $null; NodeExe = $null; NodeDir = $null; GatewayNode = $null; PathNode = $null
                     Engines = ''; OpenClaw = ''; Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' })
-                    Manager = ''; Candidates = @(); Error = ''; Fetched = $false }
+                    Manager = ''; Candidates = @(); Error = ''; Fetched = $false; Fits = $false; HasNpm = $false }
 try {
     $pkg = Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json
     $info.Engines = "$($pkg.engines.node)"; $info.OpenClaw = "$($pkg.version)"
 } catch {}
+if (-not $info.Engines) { $info.Engines = "$Engines" }
 # The gateway's node is the one that matters; gateway.cmd names it (or relies on PATH).
 $gw = Join-Path $env:USERPROFILE '.openclaw\gateway.cmd'
 if (Test-Path -LiteralPath $gw -PathType Leaf) {
@@ -5680,11 +6892,12 @@ if (Test-Path -LiteralPath $gw -PathType Leaf) {
 }
 $w = @(& where.exe node.exe 2>$null)
 if ($w.Count) { $info.PathNode = "$($w[0])" }
-$info.NodeExe = if ($info.GatewayNode -and (Test-Path -LiteralPath $info.GatewayNode)) { $info.GatewayNode } else { $info.PathNode }
+$info.NodeExe = if ($PathFirst -and $info.PathNode) { $info.PathNode } elseif ($info.GatewayNode -and (Test-Path -LiteralPath $info.GatewayNode)) { $info.GatewayNode } else { $info.PathNode }
 if ($info.NodeExe) {
     $info.NodeDir = Split-Path $info.NodeExe
     try { $info.Version = "$(& $info.NodeExe -v 2>$null)".Trim().TrimStart('v') } catch {}
-    $d = $info.NodeDir
+    $info.Fits = [bool]($info.Version -and (Test-Engines $info.Engines (Get-V $info.Version)))
+    $d = $info.NodeDir; $info.HasNpm = Test-Path -LiteralPath "$d\npm.cmd"
     $info.Kind = if (($env:NVM_SYMLINK -and $d -ieq $env:NVM_SYMLINK.TrimEnd('\')) -or ($env:NVM_HOME -and $d -like "$($env:NVM_HOME.TrimEnd('\'))*")) { 'nvm' }
                  elseif ($d -match '(?i)\\fnm(_multishells)?\\') { 'fnm' }
                  elseif ($d -match '(?i)\\volta\\') { 'volta' }
@@ -5693,21 +6906,23 @@ if ($info.NodeExe) {
                  elseif ($d -ieq "$env:ProgramFiles\nodejs") { 'msi' }
                  else { 'portable' }
 }
-if ($Fetch -and $info.Version) {
+if ($Fetch -and ($info.Version -or $info.Engines)) {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $idx = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -TimeoutSec 20 -UseBasicParsing
         $info.Fetched = $true
-        $cur = Get-V $info.Version
+        $cur = Get-V "$($info.Version)"
         $want = if ($info.Kind -eq 'msi') { "win-$($info.Arch)-msi" } else { "win-$($info.Arch)-zip" }
         $rel = @($idx | Where-Object { @($_.files) -contains $want } | ForEach-Object { [pscustomobject]@{ V = (Get-V $_.version); Date = "$($_.date)"; Lts = $(if ($_.lts) { "$($_.lts)" } else { '' }) } } | Where-Object { $_.V })
-        $same = $rel | Where-Object { $_.V.Major -eq $cur.Major -and $_.V -gt $cur } | Sort-Object V -Descending | Select-Object -First 1
-        $lts = $rel | Where-Object { $_.Lts -and $_.V.Major -gt $cur.Major -and (Test-Engines $info.Engines $_.V) } | Sort-Object V -Descending | Select-Object -First 1
+        $same = $rel | Where-Object { $cur -and $_.V.Major -eq $cur.Major -and $_.V -gt $cur } | Sort-Object V -Descending | Select-Object -First 1
+        # A newer major than yours; if yours doesn't fit OpenClaw at all, whichever does.
+        $lts = $rel | Where-Object { $_.Lts -and (-not $cur -or -not $info.Fits -or $_.V.Major -gt $cur.Major) -and (Test-Engines $info.Engines $_.V) } | Sort-Object V -Descending | Select-Object -First 1
+        if ($same -and $lts -and $same.V -eq $lts.V) { $lts = $null }
         $c = @()
-        if ($same) { $c += [pscustomobject]@{ Version = "$($same.V)"; Date = $same.Date; Lts = $same.Lts; Kind = 'same'; Note = "newest Node $($cur.Major).x" } }
-        if ($lts) { $c += [pscustomobject]@{ Version = "$($lts.V)"; Date = $lts.Date; Lts = $lts.Lts; Kind = 'major'; Note = "newer major (LTS '$($lts.Lts)'), allowed by OpenClaw's requirements" } }
+        if ($same) { $c += [pscustomobject]@{ Version = "$($same.V)"; Date = $same.Date; Lts = $same.Lts; Kind = 'same'; Note = "newest Node $($cur.Major).x"; Fits = (Test-Engines $info.Engines $same.V) } }
+        if ($lts) { $c += [pscustomobject]@{ Version = "$($lts.V)"; Date = $lts.Date; Lts = $lts.Lts; Kind = 'major'; Note = "$(if ($cur -and $lts.V -gt $cur) { 'newer major ' })(LTS '$($lts.Lts)'), allowed by OpenClaw's requirements"; Fits = $true } }
         $info.Candidates = $c
-        if (-not (Test-Engines $info.Engines $cur)) { $info.Error = "Node $($info.Version) is outside what OpenClaw $($info.OpenClaw) supports ($($info.Engines))." }
+        if ($cur -and -not $info.Fits) { $info.Error = "Node $($info.Version) is outside what OpenClaw $($info.OpenClaw) supports ($($info.Engines))." }
     } catch { $info.Error = "Couldn't reach nodejs.org: $($_.Exception.Message)" }
 }
 $info.Manager = switch ($info.Kind) {
@@ -5716,63 +6931,63 @@ $info.Manager = switch ($info.Kind) {
 [pscustomobject]$info
 '@
 
+# Downloads Node.js from nodejs.org and checks it against the checksum published there. A 'portable' one is unpacked
+# into $Parent\node-<version>, and used as it is if it's there already; an 'msi' stays a file. $script:NodeNew is then
+# the new node.exe, or the installer. Throws when anything is off; nothing has been changed then.
+$nodeFetchSrc = @'
+function Get-NodeFiles([string]$Version, [string]$Kind, [string]$Arch, [string]$Parent) {
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "'$Version' isn't a version of Node.js" }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $base = "https://nodejs.org/dist/v$Version"; $file = $(if ($Kind -eq 'msi') { "node-v$Version-$Arch.msi" } else { "node-v$Version-win-$Arch.zip" })
+    if ($Kind -ne 'msi') { $dir = Join-Path $Parent "node-$Version"; $exe = Join-Path $dir 'node.exe' }
+    if ($Kind -ne 'msi' -and (Test-Path -LiteralPath $exe) -and "$(& $exe -v 2>&1)".Trim() -eq "v$Version") { Out "Node $Version is already in $dir -- no download needed."; $script:NodeNew = $exe; return }
+    $work = Join-Path $env:TEMP "openclaw-node-v$Version"; New-Item -ItemType Directory -Force -Path $work | Out-Null; $dl = Join-Path $work $file
+    Out "Downloading $file from nodejs.org..."
+    try {
+        Invoke-WebRequest -Uri "$base/$file" -OutFile $dl -UseBasicParsing -TimeoutSec 600
+        $sums = Invoke-RestMethod -Uri "$base/SHASUMS256.txt" -UseBasicParsing -TimeoutSec 60
+    } catch { throw "Node.js couldn't be downloaded: $($_.Exception.Message)" }
+    $expected = ("$sums" -split "`n" | Where-Object { $_ -match "\s$([regex]::Escape($file))\s*$" } | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
+    $actual = (Get-FileHash -LiteralPath $dl -Algorithm SHA256).Hash
+    if (-not $expected -or $actual -ne $expected.ToUpper()) { Remove-Item -LiteralPath $dl -Force; throw "the download's SHA-256 doesn't match nodejs.org's published checksum (expected $expected, got $actual)" }
+    Out ("  {0:N1} MB, SHA-256 matches nodejs.org's SHASUMS256.txt." -f ((Get-Item -LiteralPath $dl).Length / 1MB))
+    if ($Kind -eq 'msi') { $script:NodeNew = $dl; return }
+    if (Test-Path -LiteralPath $dir) { throw "$dir is there already, but its node.exe isn't Node $Version. Move that folder away first" }
+    Out "Unpacking to $dir..."
+    $tmp = "$dir.unpacking"
+    try {
+        New-Item -ItemType Directory -Force -Path $Parent | Out-Null
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($dl, $tmp)
+        [IO.Directory]::Move((Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1).FullName, $dir)
+        Remove-Item -LiteralPath $tmp -Recurse -Force; Remove-Item -LiteralPath $dl -Force
+    } catch { throw "unpacking Node.js failed: $($_.Exception.Message)" }
+    $got = "$(& $exe -v 2>&1)".Trim()
+    if ($got -ne "v$Version") { throw "the new node.exe says '$got' instead of v$Version" }
+    Out "  $exe runs: $got"
+    $script:NodeNew = $exe
+}
+function Install-NodeMsi([string]$File) {
+    $log = Join-Path (Split-Path $File) 'msiexec.log'
+    Out "Running the Node.js installer silently (msiexec /qn)..."
+    $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$File`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
+    if ($p.ExitCode -eq 3010) { Out "  Installed; Windows wants a restart to finish replacing files that were in use." }
+    elseif ($p.ExitCode -ne 0) { throw "msiexec exited $($p.ExitCode) (log: $log)" }
+}
+'@
+
 # The update itself, run like an upgrade (output streams into the main window's log).
-$nodeJobScriptText = "param(`$Version, `$Kind, `$NodeDir, `$Arch, `$TaskName)`r`n" + $invokeOpenClawCommandSrc + @'
+$nodeJobScriptText = "param(`$Version, `$Kind, `$NodeDir, `$Arch, `$TaskName)`r`n" + $invokeOpenClawCommandSrc + "`r`n" + $nodeFetchSrc + @'
 function Out($m) { Write-Output $m }
 $ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$base = "https://nodejs.org/dist/v$Version"
-$file = if ($Kind -eq 'msi') { "node-v$Version-$Arch.msi" } else { "node-v$Version-win-$Arch.zip" }
-$work = Join-Path $env:TEMP "openclaw-node-v$Version"
-New-Item -ItemType Directory -Force -Path $work | Out-Null
-$dl = Join-Path $work $file
-$ready = $false
-if ($Kind -eq 'portable') {
-    $pre = Join-Path (Join-Path (Split-Path $NodeDir) "node-$Version") 'node.exe'
-    if ((Test-Path -LiteralPath $pre) -and "$(& $pre -v 2>&1)".Trim() -eq "v$Version") { $ready = $true }
-}
-
-if ($ready) { Out "Node $Version is already unpacked next to the current one -- no download needed." }
-else {
-Out "Downloading $file from nodejs.org..."
-try {
-    Invoke-WebRequest -Uri "$base/$file" -OutFile $dl -UseBasicParsing -TimeoutSec 600
-    $sums = (Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -UseBasicParsing -TimeoutSec 60).Content
-} catch { Out "FAILED: download: $($_.Exception.Message)"; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
-$expected = ($sums -split "`n" | Where-Object { $_ -match "\s$([regex]::Escape($file))\s*$" } | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
-$actual = (Get-FileHash -LiteralPath $dl -Algorithm SHA256).Hash
-if (-not $expected -or $actual -ne $expected.ToUpper()) {
-    Out "FAILED: the download's SHA-256 doesn't match nodejs.org's published checksum (expected $expected, got $actual)."
-    Out "Nothing was changed."; Out "__RESULT__:FAIL"; return
-}
-Out ("  {0:N1} MB, SHA-256 matches nodejs.org's SHASUMS256.txt." -f ((Get-Item -LiteralPath $dl).Length / 1MB))
-}
-
+try { Get-NodeFiles $Version $Kind $Arch (Split-Path $NodeDir) }
+catch { Out "FAILED: $($_.Exception.Message)"; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
 $newDir = $NodeDir; $newExe = Join-Path $NodeDir 'node.exe'
-if ($Kind -eq 'portable') {
-    $parent = Split-Path $NodeDir
-    $newDir = Join-Path $parent "node-$Version"
-    $newExe = Join-Path $newDir 'node.exe'
-    if (Test-Path -LiteralPath $newExe) {
-        Out "  $newDir already exists -- using it."
-    } else {
-        Out "Unpacking to $newDir..."
-        try {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $tmp = Join-Path $work 'x'
-            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-            [System.IO.Compression.ZipFile]::ExtractToDirectory($dl, $tmp)
-            $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
-            Move-Item -LiteralPath $inner.FullName -Destination $newDir
-        } catch { Out "FAILED: unpacking: $($_.Exception.Message)"; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
-    }
-    $got = "$(& $newExe -v 2>&1)".Trim()
-    if ($got -ne "v$Version") { Out "FAILED: the new node.exe reports '$got', not v$Version."; Out "Nothing was changed."; Out "__RESULT__:FAIL"; return }
-    Out "  $newExe runs: $got"
-}
+if ($Kind -eq 'portable') { $newExe = $script:NodeNew; $newDir = Split-Path $newExe }
 
 Out "Pausing the gateway watchdog task so it can't interrupt this run..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
+$weDisabledWatchdog = Suspend-GatewayWatchdog 'the Node.js update'
 $gwCmd = Join-Path $env:USERPROFILE '.openclaw\gateway.cmd'
 $gwBackup = $null; $pathBackup = $null; $switched = $false
 try {
@@ -5784,15 +6999,11 @@ try {
         try { Stop-ScheduledTask -TaskName $TaskName } catch {}
     }
     $deadline = (Get-Date).AddSeconds(60)
-    while ((Get-Date) -lt $deadline -and (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 2 }
+    while ((Get-Date) -lt $deadline -and (Test-GatewayPort)) { Start-Sleep -Milliseconds 500 }
     Start-Sleep -Seconds 3
 
     if ($Kind -eq 'msi') {
-        $log = Join-Path $work 'msiexec.log'
-        Out "Running the Node.js installer silently (msiexec /qn)..."
-        $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$dl`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
-        if ($p.ExitCode -eq 3010) { Out "  Installed; Windows wants a restart to finish replacing files that were in use." }
-        elseif ($p.ExitCode -ne 0) { Out "FAILED: msiexec exited $($p.ExitCode) (log: $log). Node wasn't changed; starting the gateway again."; throw 'msi' }
+        try { Install-NodeMsi $script:NodeNew } catch { Out "FAILED: $($_.Exception.Message). Node wasn't changed; starting the gateway again."; throw 'msi' }
         $got = "$(& $newExe -v 2>&1)".Trim()
         Out "  $newExe now reports $got"
         $switched = $true
@@ -5955,7 +7166,7 @@ function Show-NodeUpdate {
                    volta = 'managed by Volta'; scoop = 'installed with Scoop'; choco = 'installed with Chocolatey' }
     $show = {
         $i = $st.Info
-        if (-not $i -or -not $i.Version) { $lblNow.Text = "Node.js wasn't found (not in gateway.cmd, not on PATH). Install the LTS version from nodejs.org."; return }
+        if (-not $i -or -not $i.Version) { $lblNow.Text = "Node.js wasn't found (not in gateway.cmd, not on PATH). This tool can install it: Diagnose & Fix, the Node.js row."; return }
         $lblNow.Text = "Installed: Node $($i.Version) at $($i.NodeDir), $($kindText[$i.Kind]).`r`n" +
                        $(if ($i.Engines) { "OpenClaw $($i.OpenClaw) supports Node $($i.Engines)." } else { '' }) +
                        $(if ($i.Error) { "`r`n$($i.Error)" } else { '' })
@@ -5965,7 +7176,7 @@ function Show-NodeUpdate {
             if ($k -lt $c.Count) { $rbs[$k].Text = "Node $($c[$k].Version) -- $($c[$k].Note), released $($c[$k].Date)"; $rbs[$k].Tag = $c[$k]; $rbs[$k].Visible = $true }
             else { $rbs[$k].Visible = $false }
         }
-        if ($c.Count) { $rb1.Checked = $true } else { $grp.Text = "Up to date"; $rb1.Text = $(if ($i.Fetched) { "Node $($i.Version) is the newest $(([version]$i.Version).Major).x release." } else { "Couldn't check nodejs.org." }); $rb1.Visible = $true; $rb1.Enabled = $false }
+        if ($c.Count) { $rb1.Checked = $true } else { if ($i.Fetched) { $grp.Text = "Up to date" }; $rb1.Text = $(if ($i.Fetched) { "Node $($i.Version) is the newest $(([version]$i.Version).Major).x release." } else { "Couldn't check nodejs.org." }); $rb1.Visible = $true; $rb1.Enabled = $false }
         if ($i.Manager) {
             $cmd = $(if ($c.Count) { $i.Manager -f $c[0].Version } else { $i.Manager -f $i.Version })
             $lblHow.Text = "Node here is $($kindText[$i.Kind]), so update it with that tool rather than from here:`r`n`r`n    $cmd`r`n`r`nThen restart the gateway (Restart Gateway on the main window)."
@@ -6015,6 +7226,7 @@ function Show-NodeUpdate {
     }.GetNewClosure())
     $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
 
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $ver = "$($dlg.Tag)"; $info = $st.Info
     $dlg.Dispose()
@@ -6031,6 +7243,296 @@ function Start-NodeJob([string]$Version, $Info) {
     Write-RunMarker "==== Node.js update started: $($Info.Version) -> $Version ($($Info.Kind), $($Info.NodeDir)) ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $nodeJobScriptText -ArgumentList @($Version, $Info.Kind, $Info.NodeDir, $Info.Arch, $TaskName)
     $script:timer.Start()
+}
+
+# ---- Installing OpenClaw (v1.23.0) ---------------------------------------------------------------
+# On a PC without OpenClaw the main button says Install OpenClaw. The window behind it goes through what an OpenClaw
+# needs, one step after the other: Node.js, the npm package, OpenClaw's own setup, the gateway's background task, and
+# this tool's Quick setup. The tool does the first two (a job in the main window). OpenClaw's setup asks for accounts
+# and permissions, so it runs in a window of its own and only the user answers it: nothing here presses on for them.
+$installCheckSrc = "param(`$NodeInfoSrc, `$Target)`r`n" + $openClawProcSrc + "`r`n" + $openClawFindSrc + @'
+$c = [ordered]@{ Found = (Find-OpenClaw); Latest = ''; Engines = ''; Error = ''; Node = $null; FreeGB = $null; OtherUser = '' }
+if ($c.Found.State -eq 'none') {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $m = Invoke-RestMethod -Uri "https://registry.npmjs.org/openclaw/$Target" -TimeoutSec 20 -UseBasicParsing; $c.Latest = "$($m.version)"; $c.Engines = "$($m.engines.node)"
+    } catch { $c.Error = "npm's website can't be reached ($($_.Exception.Message.Trim()))" }
+}
+if ($c.Found.State -ne 'elsewhere') { $c.Node = & ([scriptblock]::Create($NodeInfoSrc)) $true $c.Engines $true | Select-Object -Last 1 }
+try { $c.FreeGB = [math]::Round((New-Object IO.DriveInfo ($env:APPDATA.Substring(0, 1))).AvailableFreeSpace / 1GB, 1) } catch {}
+# Started with another account's password at the UAC prompt, everything would end up in that account's profile.
+try {
+    $e = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$((Get-Process -Id $PID).SessionId)" -ErrorAction Stop)[0]
+    if ($e -and "$((Invoke-CimMethod -InputObject $e -MethodName GetOwnerSid).Sid)" -notin '', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { $c.OtherUser = "$((Invoke-CimMethod -InputObject $e -MethodName GetOwner).User)" }
+} catch {}
+[pscustomobject]$c
+'@
+
+# What there is and what comes next. $Now: Config, Task, Up, Watchdog. State of a step: done, next, later or stop.
+function Get-InstallSteps($Check, $Now) {
+    $f = $Check.Found; $n = $Check.Node; $here = $f.State -eq 'here'
+    $r = [pscustomobject]@{ Steps = @(); Do = ''; Button = ''; Stop = ''; Node = $null }
+    $which = "OpenClaw$(if ($here -and $f.Version) { " $($f.Version)" } elseif ($Check.Latest) { " $($Check.Latest)" })"
+    $new = @(@($n.Candidates) | Where-Object { $_.Fits })[0]
+    $folder = $(if ($n.Version -and $n.NodeDir) { Split-Path $n.NodeDir } else { "$env:LOCALAPPDATA\Programs\nodejs" })
+    $nodeOk = $false; $nodeText = 'What OpenClaw runs on.'; $nodeStop = ''
+    if (-not $n) { }
+    elseif ($n.Version -and $n.Fits -and $n.PathNode) { $nodeOk = $true; $r.Node = @{ Do = 'use'; Dir = $n.NodeDir }; $nodeText = "Node.js $($n.Version) is here$(if ($n.Engines) { ', and OpenClaw works with it' })." }
+    elseif ($n.Version -and $n.Fits -and $n.HasNpm) { $r.Node = @{ Do = 'path'; Dir = $n.NodeDir }; $nodeText = "Node.js $($n.Version) is in $($n.NodeDir), but that folder isn't on your PATH. It's added there." }
+    elseif ($n.Version -and $n.Manager) {
+        $nodeText = "Node.js $($n.Version) doesn't fit OpenClaw, which needs $($n.Engines). It's looked after by $($n.Kind), so it has to be updated with that: $($n.Manager -f $(if ($new) { $new.Version } else { 'lts' }))"
+        $nodeStop = "First update Node.js with $($n.Kind), then click Check Again."
+    }
+    elseif (-not $new) { $nodeText = 'OpenClaw runs on Node.js, which this PC doesn''t have in a version that fits.'; $nodeStop = "nodejs.org can't be reached to get it. Check the internet connection, then click Check Again." }
+    elseif ($n.Version -and $n.Kind -eq 'msi') { $r.Node = @{ Do = 'msi'; Dir = $n.NodeDir; Version = $new.Version; Arch = $n.Arch }; $nodeText = "Node.js $($n.Version) doesn't fit OpenClaw, which needs $($n.Engines). It's updated to $($new.Version) with the installer from nodejs.org." }
+    else {
+        $r.Node = @{ Do = 'install'; Dir = $folder; Version = $new.Version; Arch = $n.Arch }
+        $nodeText = $(if ($n.Version) { "Node.js $($n.Version) doesn't fit OpenClaw, which needs $($n.Engines). $($new.Version) goes next to it and is used instead; the old folder stays." }
+                      else { "OpenClaw runs on it. Node.js $($new.Version) comes from nodejs.org (about 35 MB, its checksum is compared) and goes in $folder." })
+    }
+    $setUp = $Now.Config -or $Now.Task -or $Now.Up
+    $gw = $(if ($Now.Up -and $Now.Task) { "It's running, and starts with Windows." }
+            elseif ($Now.Up) { "It's running, but without a background task: only until its window is closed or the PC restarts." }
+            elseif ($Now.Task) { "Its background task is there, but the gateway isn't answering. Just started, it can take several minutes." }
+            else { "The part of OpenClaw that does the work. It runs as a background task that starts with Windows; OpenClaw's setup makes it." })
+    $all = @(
+        @('Node.js', $nodeOk, $nodeText),
+        @('OpenClaw', $here, $(if ($here) { "$which is installed." } else { "$which comes from npm: a few minutes, about 0.6 GB. It's started once to see that it works here, and only then put in place.$(if ($f.Data) { ' The data you have from before stays as it is.' })" })),
+        @("OpenClaw's own setup", ($here -and $setUp), $(if ($here -and $setUp) { 'It has been set up.' } elseif ($f.Data) { "There are settings from before, so there's nothing to ask." } else { "It asks which AI to use, how to sign in to it, and what it may do. That happens in OpenClaw's own window: only you can answer that, and this tool doesn't see it." })),
+        @("OpenClaw's gateway", ($here -and $Now.Up -and $Now.Task), $gw),
+        @('Keep it running', [bool]$Now.Watchdog, $(if ($Now.Watchdog) { 'The watchdog is on. Quick setup in the tray menu has the rest.' } else { "Quick setup: the watchdog that restarts the gateway when it's down, weekly backups, alerts on your phone." })))
+    $r.Stop = $(if ($f.State -eq 'elsewhere') { $f.Why } elseif ($Check.OtherUser) { "This tool runs as $env:USERNAME, but $($Check.OtherUser) is signed in to Windows. OpenClaw would be installed for $env:USERNAME. Start the tool from an account that is an administrator itself." }
+                elseif (-not $here -and $Check.Error) { "$($Check.Error). Check the internet connection, then click Check Again." } elseif (-not $nodeOk -and $nodeStop) { $nodeStop }
+                elseif (-not $here -and $null -ne $Check.FreeGB -and $Check.FreeGB -lt 2) { "Only $($Check.FreeGB) GB is free on drive $($env:APPDATA.Substring(0, 2)). OpenClaw needs about 2 GB while it's being installed." })
+    $do = 'install', 'install', 'onboard', $(if ($Now.Task) { 'start' } else { 'gateway' }), 'quick'; $at = -1
+    for ($i = 0; $i -lt 5; $i++) {
+        $s = $(if ($all[$i][1]) { 'done' } elseif ($r.Stop) { 'stop' } elseif ($at -lt 0) { $at = $i; $r.Do = $do[$i]; 'next' } else { 'later' })
+        $r.Steps += [pscustomobject]@{ Title = $all[$i][0]; State = $s; Text = $all[$i][2] }
+    }
+    $r.Button = switch ($r.Do) {
+        'install' { "Install $(@($(if (-not $nodeOk) { 'Node.js' }), $(if (-not $here) { 'OpenClaw' }) | Where-Object { $_ }) -join ' and ')" }
+        'onboard' { "Open OpenClaw's Setup" } 'gateway' { 'Set Up the Gateway' } 'start' { 'Start the Gateway' } 'quick' { 'Quick Setup...' } default { '' }
+    }
+    $r
+}
+
+# Steps 1 and 2, run like an upgrade. OpenClaw is installed into a folder of its own first (as for an upgrade) and moved
+# into place when it has been seen to start, so a failed or cut-off installation leaves nothing half there.
+$installScriptText = "param(`$Version, `$Node)`r`n" + $invokeOpenClawCommandSrc + "`r`n" + $packageSwapSrc + "`r`n" + $nodeFetchSrc + "`r`n" + $openClawFindSrc + @'
+# The user's own PATH, as it is written (%VARIABLES% and all).
+function Get-UserPath {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+    try { [pscustomobject]@{ Raw = "$($k.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"; Kind = $(try { $k.GetValueKind('Path') } catch { 'ExpandString' }) } } finally { $k.Close() }
+}
+function Set-UserPath($Path) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    try { $k.SetValue('Path', $Path.Raw, $Path.Kind) } finally { $k.Close() }
+    # Tell Windows (and new programs) PATH changed: setting a user variable broadcasts it.
+    [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', '1', 'User'); [Environment]::SetEnvironmentVariable('OpenClawUpgradeToolPing', $null, 'User')
+}
+# Puts a folder on the user's PATH (in the place of $Instead, or $First of all), and on this program's.
+function Add-ToPath([string]$Dir, [string]$Instead = '', [switch]$First) {
+    $same = { param($a, $b) $b -and [Environment]::ExpandEnvironmentVariables("$a").TrimEnd('\') -ieq $b.TrimEnd('\') }
+    $p = Get-UserPath; $parts = @($p.Raw -split ';' | Where-Object { $_ })
+    if (-not @($parts | Where-Object { & $same $_ $Dir })) {
+        $out = @($parts | ForEach-Object { if (& $same $_ $Instead) { $Dir } else { $_ } })
+        if ($out -notcontains $Dir) { $out = $(if ($First) { @($Dir) + $out } else { $out + @($Dir) }) }
+        $p.Raw = $out -join ';'; Set-UserPath $p
+        Out "  Your PATH has $Dir now (for programs that are started from now on)."
+    }
+    $mine = @($env:PATH -split ';' | Where-Object { $_ -and -not (& $same $_ $Dir) }); $env:PATH = $(if ($First) { @($Dir) + $mine } else { $mine + @($Dir) }) -join ';'
+}
+function Out($m) { Write-Output $m }
+$ProgressPreference = 'SilentlyContinue'
+$paused = Suspend-GatewayWatchdog 'the installation of OpenClaw'
+try {
+    # --- Node.js
+    if ($Node.Do -eq 'msi') { Get-NodeFiles $Node.Version 'msi' $Node.Arch ''; Install-NodeMsi $script:NodeNew; $dir = $Node.Dir }
+    elseif ($Node.Do -eq 'install') { Get-NodeFiles $Node.Version 'portable' $Node.Arch $Node.Dir; $dir = Split-Path $script:NodeNew }
+    else { $dir = $Node.Dir }
+    if ($Node.Do -ne 'use') {
+        $old = @(Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { Split-Path $_.Source })[0]
+        Add-ToPath $dir $old -First
+        # The PATH of the PC comes before the user's own.
+        if ($old -and $old -ine $dir -and @("$([Environment]::GetEnvironmentVariable('Path', 'Machine'))" -split ';' | Where-Object { $_.TrimEnd('\') -ieq $old }).Count) { Out "  Careful: $old is on the PATH of the whole PC, which comes first, so a new terminal still finds the old Node.js. Take that folder off the system PATH, or uninstall that Node.js." }
+    }
+    $has = "$(& cmd.exe /d /c 'node --version 2>&1' | Select-Object -Last 1)".Trim(); $npm = "$(& cmd.exe /d /c 'npm --version 2>nul' | Select-Object -Last 1)".Trim()
+    if ($has -notmatch '^v\d') { throw "Node.js doesn't run: $has" }
+    if ($npm -notmatch '^\d') { throw "Node.js $has is here, but npm, which belongs to it, isn't" }
+    if ($Node.Version -and $has -ne "v$($Node.Version)") { throw "Node.js $($Node.Version) is in place, but $has still comes first on this PC" }
+    Out "Node.js $has, with npm $npm"
+    # A Node.js without an installer has npm put programs in its own folder, where the next Node.js update would lose them.
+    $prefix = "$(& cmd.exe /d /c 'npm prefix -g 2>nul' | Select-Object -Last 1)".Trim()
+    if ($Node.Do -eq 'install' -and $prefix -ieq $dir) {
+        $prefix = Join-Path $env:APPDATA 'npm'
+        & cmd.exe /d /c "npm config set prefix `"$prefix`" --location=user 2>&1" | ForEach-Object { Out "  $_" }
+        Out "  npm puts programs in $prefix from now on, like after Node's own installer."
+    }
+    if (-not $prefix) { throw "npm doesn't say where it puts programs (npm prefix -g)" }
+
+    # --- OpenClaw
+    if ((Find-OpenClaw).State -eq 'here') { Out "OpenClaw is here already." }
+    else {
+        New-Item -ItemType Directory -Force -Path "$prefix\node_modules" | Out-Null
+        $pkg = [pscustomobject]@{ Prefix = $prefix; Dir = "$prefix\node_modules\openclaw"; Version = ''; Next = "$prefix\.openclaw-next" }
+        if (Get-PackageVersion $pkg.Dir) { Out "OpenClaw $(Get-PackageVersion $pkg.Dir) is in $prefix already; that folder just isn't on your PATH." }
+        else {
+            Out "Getting OpenClaw $Version from npm (a few minutes)..."
+            $i = Start-PackageInstall $pkg $Version
+            while (-not $i.P.WaitForExit(30000) -and ((Get-Date) - $i.Started).TotalMinutes -lt 30) { Out "  npm is still at it, after $(Format-Took ((Get-Date) - $i.Started).TotalSeconds)" }
+            $r = Complete-PackageInstall $pkg $i $Version
+            if ($r.Error) {
+                @($r.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 15) | ForEach-Object { Out "  $_" }
+                Remove-Folder $pkg.Next
+                throw "$($r.Error)$(if ($r.Output -match 'spawn git|ENOENT.*\bgit\b') { '. It needs Git for Windows for this: install that from git-scm.com, then try again' })"
+            }
+            Out "  Done in $(Format-Took $r.Sec), and it starts: OpenClaw $($r.Version)"
+            if (Test-Path -LiteralPath $pkg.Dir) {
+                $aside = "$prefix\.openclaw-incomplete-$(Get-Date -Format 'yyyyMMdd-HHmmss')"; Move-Folder $pkg.Dir $aside
+                Out "  An incomplete OpenClaw was there. It's in $aside now, and can be deleted."
+            }
+            Move-Folder "$($pkg.Next)\node_modules\openclaw" $pkg.Dir; Copy-Launchers $pkg.Next $prefix; Remove-Folder $pkg.Next
+        }
+        Add-ToPath $prefix
+    }
+    $v = Invoke-OpenClawCommand '--version' 120
+    $said = "$(@($v.Output -split "`r?`n" | Where-Object { $_.Trim() })[0])".Trim()
+    if ($said -notmatch '\d+\.\d+\.\d+') { throw "OpenClaw is in place, but 'openclaw --version' says: $said" }
+    Out "Installed: $($said -replace '^(?=\d)', 'OpenClaw ')"
+    # Windows' own setting for scripts stops openclaw.ps1, which is what PowerShell picks.
+    $policy = @('MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine' | ForEach-Object { "$(Get-ExecutionPolicy -Scope $_)" } | Where-Object { $_ -ne 'Undefined' })[0]
+    if ($policy -in $null, 'Restricted', 'AllSigned') { Out "In a PowerShell window, type openclaw.cmd instead of openclaw: Windows doesn't let PowerShell run scripts here. A Command Prompt takes both." }
+    Out "__RESULT__:OK"
+} catch {
+    Out "FAILED: $($_.Exception.Message)"
+    Out "__RESULT__:FAIL"
+} finally {
+    if ($paused) { Resume-GatewayWatchdog }
+}
+'@
+
+function Start-InstallJob($Check, $Plan) {
+    Disable-ActionButtons
+    $txtLog.Clear()
+    Set-Busy $true
+    $lblStatus.Text = "Installing OpenClaw..."
+    $lblStatus.ForeColor = $colorText
+    $script:jobKind = "install"
+    Write-RunMarker "==== OpenClaw installation started: $(if ($Check.Found.State -eq 'here') { 'Node.js only' } else { $Check.Latest }), Node.js: $($Plan.Node.Do) $($Plan.Node.Version) ===="
+    $script:bgRun = Start-BackgroundScript -ScriptText $installScriptText -ArgumentList @($Check.Latest, $Plan.Node)
+    $script:timer.Start()
+}
+# OpenClaw's own commands, in a window the user sees and answers. It stays open, so that a message can be read.
+function Start-OpenClawConsole([string]$Title, [string]$Command) {
+    Log "Opened for the user: $Command"
+    Start-Process cmd.exe -ArgumentList '/d', '/k', "title $Title & $Command" -WorkingDirectory $env:USERPROFILE
+}
+function Get-InstallNow {
+    [pscustomobject]@{ Config = [bool]((Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.openclaw\openclaw.json')) -or $env:OPENCLAW_CONFIG_PATH -or $env:OPENCLAW_STATE_DIR)
+                       Task = [bool](Get-TaskQuick $TaskName); Up = [bool](Test-GatewayPort); Watchdog = ((Get-WatchdogSetupState) -eq 'on') }
+}
+
+function Show-InstallOpenClaw {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Install OpenClaw"
+    $dlg.Size = New-Object System.Drawing.Size(620, 612)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+    $gray = [System.Drawing.Color]::DimGray
+    $mk = {
+        param($type, $x, $y, $w, $h, $text)
+        $c = New-Object "System.Windows.Forms.$type"
+        $c.Location = New-Object System.Drawing.Point($x, $y); $c.Size = New-Object System.Drawing.Size($w, $h); $c.Text = $text
+        $dlg.Controls.Add($c); $c
+    }
+    $lblHead = & $mk Label 15 12 575 26 "Install OpenClaw"
+    $lblHead.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $lblTop = & $mk Label 15 40 575 36 "Checking what this PC has already..."
+    $lblTop.ForeColor = $gray
+    $bold = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold); $mark = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $rows = @(for ($i = 0; $i -lt 5; $i++) {
+        $y = 84 + 70 * $i
+        $a = & $mk Label 15 $y 26 24 ''; $a.Font = $mark
+        $b = & $mk Label 45 ($y + 2) 545 18 ''; $b.Font = $bold
+        $c = & $mk Label 45 ($y + 21) 545 48 ''; $c.ForeColor = $gray
+        @{ Mark = $a; Title = $b; Text = $c }
+    })
+    $lblNote = & $mk Label 15 438 575 66 ''
+    $lblNote.ForeColor = $gray
+    $lnkOther = & $mk LinkLabel 15 506 575 18 "Other ways: OpenClaw's page about Windows (this tool can't look after its Windows Hub app)"
+    $btnGo = & $mk Button 15 532 250 30 'Install'
+    $btnCheck = & $mk Button 375 532 110 30 'Check Again'
+    $btnClose = & $mk Button 495 532 95 30 'Close'
+    Set-FlatButtonStyle $btnGo $true; Set-FlatButtonStyle $btnCheck; Set-FlatButtonStyle $btnClose
+    $btnGo.Enabled = $false; $btnCheck.Enabled = $false
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnClose
+    $lnkOther.Add_LinkClicked({ Start-Process 'https://docs.openclaw.ai/platforms/windows' })
+
+    $st = @{ Run = $null; Check = $null; Plan = $null; Shown = ''; Quiet = [datetime]::MinValue; Then = '' }
+    $show = {
+        $p = Get-InstallSteps $st.Check (Get-InstallNow); $st.Plan = $p
+        $key = (ConvertTo-Json -InputObject $p -Depth 4 -Compress); $btnGo.Enabled = $p.Do -and (Get-Date) -gt $st.Quiet
+        if ($key -eq $st.Shown) { return }; $st.Shown = $key
+        for ($i = 0; $i -lt 5; $i++) {
+            $s = $p.Steps[$i]; $rows[$i].Title.Text = $s.Title; $rows[$i].Text.Text = $s.Text
+            $rows[$i].Mark.Text = $(switch ($s.State) { 'done' { [string][char]0x2713 } 'next' { [string][char]0x25BA } default { [string][char]0x25CB } })
+            $rows[$i].Mark.ForeColor = $(switch ($s.State) { 'done' { [System.Drawing.Color]::DarkGreen } 'next' { [System.Drawing.Color]::DarkOrange } default { $gray } })
+            $rows[$i].Title.ForeColor = $(if ($s.State -in 'done', 'next') { $colorText } else { $gray })
+        }
+        $lblTop.ForeColor = $(if ($p.Stop) { [System.Drawing.Color]::DarkRed } else { $gray })
+        $lblTop.Text = $(if ($p.Stop) { $p.Stop } elseif (-not $p.Do) { "Everything is in place." } elseif ($p.Do -eq 'install') { "What this PC still needs, one step after the other. Nothing is changed before you click." } else { "The program is installed. This window follows along: a step gets its tick as soon as it's done." })
+        $lblNote.Text = $(if ($p.Do -eq 'install') { "It all goes in your own profile, and the folders are added to your PATH. npm runs with this tool's administrator rights, as it does for an upgrade. To take OpenClaw off again: npm uninstall -g openclaw" }
+                          elseif ($p.Do -in 'onboard', 'gateway') { "It opens in a black window with administrator rights: OpenClaw needs those for a gateway that starts with Windows. Read what it says about security before you agree to anything. Come back here when it's done." } else { '' })
+        $btnGo.Text = $(if ($p.Button) { $p.Button } else { 'Nothing left to do' })
+    }.GetNewClosure()
+    $check = {
+        if ($st.Run) { return }
+        $btnGo.Enabled = $false; $btnCheck.Enabled = $false; $lblTop.ForeColor = $gray; $lblTop.Text = "Checking what this PC has already..."; $st.Shown = ''
+        $st.Run = Start-BackgroundScript -ScriptText $installCheckSrc -ArgumentList @($nodeInfoSrc, $Version)
+    }.GetNewClosure()
+    $dlgTimer = New-Object System.Windows.Forms.Timer
+    $dlgTimer.Interval = 400; $st.Tick = 0
+    $dlgTimer.Add_Tick({
+      try {
+        if ($st.Run) {
+            if (-not $st.Run.Async.IsCompleted) { return }
+            $run = $st.Run; $st.Run = $null
+            try { $run.PS.EndInvoke($run.Async) | Out-Null } catch { Log "INSTALL CHECK ERROR: $($_.Exception.Message)" }
+            $st.Check = @($run.Output | Where-Object { $_ -isnot [string] }) | Select-Object -Last 1
+            $run.PS.Dispose(); $btnCheck.Enabled = $true
+            if (-not $st.Check) { $lblTop.ForeColor = [System.Drawing.Color]::DarkRed; $lblTop.Text = "The check didn't work (see upgrade-gui.log). Click Check Again."; return }
+            Log "Install check: OpenClaw $($st.Check.Found.State) $($st.Check.Found.Version), newest $($st.Check.Latest), Node.js $($st.Check.Node.Version) $($st.Check.Node.Kind) fits=$($st.Check.Node.Fits), $($st.Check.FreeGB) GB free $($st.Check.Error)"
+            & $show
+        } elseif ($st.Check -and ++$st.Tick % 5 -eq 0) { & $show }
+      } catch { Log "INSTALL WINDOW ERROR: $($_.Exception.Message)"; $st.Run = $null; $btnCheck.Enabled = $true }
+    }.GetNewClosure())
+    $btnCheck.Add_Click({ try { & $check } catch { Log "INSTALL CHECK ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $btnGo.Add_Click({
+      try {
+        $p = $st.Plan; if (-not $p) { return }
+        if ($p.Do -in 'install', 'quick') { $st.Then = $p.Do; $dlg.Close(); return }
+        # Not twice by a double click: two setups at once would get in each other's way.
+        $st.Quiet = (Get-Date).AddSeconds(15); $btnGo.Enabled = $false
+        switch ($p.Do) {
+            'onboard' { Start-OpenClawConsole 'OpenClaw setup' 'openclaw onboard --install-daemon' }
+            'gateway' { Start-OpenClawConsole 'OpenClaw gateway' 'openclaw gateway install && openclaw gateway start' }
+            'start'   { $st.Quiet = (Get-Date).AddMinutes(5); Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; Log "Install window: gateway task started" }
+        }
+      } catch { Log "INSTALL CLICK ERROR: $($_.Exception.Message)"; $lblTop.ForeColor = [System.Drawing.Color]::DarkRed; $lblTop.Text = "That didn't work: $($_.Exception.Message)" }
+    }.GetNewClosure())
+    $dlg.Add_Shown({ try { & $check; $dlgTimer.Start() } catch { Log "INSTALL WINDOW START ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
+    Limit-ToScreen $dlg
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+    if ($st.Then -eq 'install') { Start-InstallJob $st.Check $st.Plan; return }
+    Start-VersionCheck
+    if ($st.Then -eq 'quick') { Show-QuickSetup }
 }
 
 # ---- Watched OpenClaw issues (v1.15.0) ----------------------------------------------------------
@@ -6415,6 +7917,7 @@ function Show-WatchedIssues {
 
     & $fill
     & $show
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -6432,7 +7935,8 @@ function Get-WatchdogSourceDir {
 }
 # 'on', 'off' (task turned off), 'missing' (can be installed from here) or 'unavailable'.
 function Get-WatchdogSetupState {
-    try { $t = Get-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop; return $(if ($t.State -eq 'Disabled') { 'off' } else { 'on' }) } catch {}
+    $t = Get-TaskQuick $watchdogTaskName
+    if ($t) { return $(if ($t.State -eq 'Disabled') { 'off' } else { 'on' }) }
     $(if (Get-WatchdogSourceDir) { 'missing' } else { 'unavailable' })
 }
 # A watchdog task from before v1.17.1 starts through a VBScript launcher, with a 3-day time limit. It's
@@ -6440,6 +7944,8 @@ function Get-WatchdogSetupState {
 # state stay. Same action as install-watchdog-task.ps1 -- keep the two in step.
 function Update-WatchdogTaskAction {
     try {
+        $q = Get-TaskQuick $watchdogTaskName
+        if (-not $q -or $q.Execute -notmatch 'wscript') { return }
         $t = Get-ScheduledTask -TaskName $watchdogTaskName -ErrorAction Stop
         if ("$($t.Actions[0].Execute)" -notmatch 'wscript' -or "$($t.Actions[0].Arguments)" -notmatch '^\s*"?([^"]+\\gateway-watchdog)\.vbs"?\s*$') { return }
         $ps1 = "$($Matches[1]).ps1"
@@ -6497,9 +8003,9 @@ function Show-QuickSetup {
     # Your OpenClaw
     $g0 = & $mk GroupBox $dlg 12 78 580 70 "Your OpenClaw"
     $gwTaskOk = $false
-    try { $gwTaskOk = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop) } catch {}
+    $gwTaskOk = [bool](Get-TaskQuick $TaskName)
     $ok = [string][char]0x2713
-    $l01 = & $mk Label $g0 12 20 555 20 $(if ($gwTaskOk) { "$ok  Gateway task '$TaskName' found" } else { "!  No '$TaskName' task: set up OpenClaw's gateway service first (openclaw gateway install)" })
+    $l01 = & $mk Label $g0 12 20 555 20 $(if ($gwTaskOk) { "$ok  Gateway task '$TaskName' found" } else { "!  No '$TaskName' task yet: $(if ($script:openClawMissing) { 'Install OpenClaw' } else { 'Diagnose && Fix' }) in the main window sets that up" })
     $l01.ForeColor = $(if ($gwTaskOk) { [System.Drawing.Color]::DarkGreen } else { [System.Drawing.Color]::DarkOrange })
     $l02 = & $mk Label $g0 12 42 555 20 $(if ($script:gatewayUp) { "$ok  Gateway answering on port 18789" } else { "!  Gateway not answering right now (it may still be starting)" })
     $l02.ForeColor = $(if ($script:gatewayUp) { [System.Drawing.Color]::DarkGreen } else { [System.Drawing.Color]::DarkOrange })
@@ -6526,7 +8032,7 @@ function Show-QuickSetup {
     for ($h = 0; $h -lt 24; $h++) { [void]$cmbHour.Items.Add((Get-Date -Hour $h -Minute 0).ToString('h tt')) }
     $cmbHour.SelectedIndex = [int]$script:cfg.autoUpgradeHour
     $chkAuto.Checked = [bool]$script:cfg.autoUpgrade
-    $lblAuto = & $mk Label $g1 365 113 205 32 "after a day's wait and the pre-flight check; rolls back if unhealthy"
+    $lblAuto = & $mk Label $g1 365 113 205 30 "after a day's wait and the pre-flight check; rolls back if unhealthy"
     $lblAuto.ForeColor = $gray; $lblAuto.Font = $small
     $bkCfg = Get-BackupSettings
     $chkBackup = & $mk CheckBox $g1 12 144 555 22 "Back up OpenClaw every week, and test that each backup can be restored"
@@ -6595,6 +8101,7 @@ function Show-QuickSetup {
         $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
     }.GetNewClosure())
 
+    Limit-ToScreen $dlg
     $result = $dlg.ShowDialog($form)
     $applied = ($result -eq [System.Windows.Forms.DialogResult]::OK)
     $done = New-Object System.Collections.Generic.List[string]
@@ -6712,14 +8219,17 @@ if ($OutFile) { if (Test-Path -LiteralPath $OutFile) { "__JSON__:" + [IO.File]::
 
 # Puts a backup back. The current state isn't deleted but moved to ~\.openclaw-before-restore-<time>,
 # entry by entry (the folder itself can't be renamed: this tool or the watchdog may be running from
-# it), and moved back if the gateway doesn't come up.
-$restoreJobScriptText = "param(`$Archive, `$Script, `$TaskName, `$Workspace, `$StopOthers)`r`n" + $invokeOpenClawCommandSrc + @'
+# it), and moved back if the gateway doesn't come up. With $ToVersion, OpenClaw itself goes back to that
+# version too (a roll-back whose version can't read today's data), and both are undone together.
+$restoreJobScriptText = "param(`$Archive, `$Script, `$TaskName, `$Workspace, `$StopOthers, `$ToVersion)`r`n" + $invokeOpenClawCommandSrc + $packageSwapSrc + $upgradeHistorySrc + $channelSrc + $pluginFitSrc + @'
 function Out($m) { Write-Output $m }
 $oc = Join-Path $env:USERPROFILE '.openclaw'
 $stamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $stage = Join-Path $env:USERPROFILE "OpenClawRestore-$stamp"
 $aside = Join-Path $env:USERPROFILE ".openclaw-before-restore-$stamp"
-$undone = Join-Path $stage '_undone'
+# $Archive can also be a folder that an earlier run set aside: its entries go back, and again on failure.
+$folder = Test-Path -LiteralPath $Archive -PathType Container
+$undone = if ($folder) { $Archive } else { Join-Path $stage '_undone' }
 # This PC's own files, kept as they are if they exist: the gateway's launcher (it names this PC's
 # Node.js), the watchdog and this tool, their settings and logs, installed plugin packages, and
 # what OpenClaw rebuilds by itself.
@@ -6745,26 +8255,53 @@ function Undo-Restore {
 }
 $fail = { param($why) Out "FAILED: $why"; Out 'Nothing was changed.'; Remove-Tree $stage; Out '__RESULT__:FAIL' }
 
-Out "Checking and unpacking $(Split-Path $Archive -Leaf)..."
-$json = Join-Path ([IO.Path]::GetTempPath()) "openclaw-restore-$stamp.json"
-$psi = New-Object System.Diagnostics.ProcessStartInfo "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" -Unpack `"$Archive`" -To `"$stage`" -Out `"$json`""
-$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-$p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
-$u = $null
-if (Test-Path -LiteralPath $json) { $u = [IO.File]::ReadAllText($json) | ConvertFrom-Json; Remove-Item -LiteralPath $json -Force }
-if (-not $u -or -not $u.ok) { & $fail "this backup can't be restored: $(if ($u) { $u.error } else { 'it could not be read' })"; return }
-Out "  $($u.files) files, $($u.databasesChecked) databases checked. Made by OpenClaw $($u.version)."
-if ("$($u.stateSource)".TrimEnd('\') -ne $oc) { & $fail "this backup is from another PC or Windows user ($($u.stateSource)), and its settings name those folders. OpenClaw's guide covers that move: docs.openclaw.ai/install/migrating"; return }
 $installed = ''
 try { $installed = "$((Get-Content (Join-Path $env:APPDATA 'npm\node_modules\openclaw\package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } catch {}
-if ((Get-Ver $installed) -and (Get-Ver $u.version) -and (Get-Ver $u.version) -gt (Get-Ver $installed)) { & $fail "the backup is from OpenClaw $($u.version), newer than the $installed installed here, which can't read its databases. Upgrade OpenClaw first."; return }
+$was = $null
+if ($folder) {
+    $was = @(Get-SetAside (Split-Path $Archive -Leaf) | Where-Object { $_.Path -eq $Archive.TrimEnd('\') })[0]
+    if (-not $was) { & $fail "$Archive isn't a folder that this tool set aside"; return }
+    Out "Putting back what was set aside on $($was.At.ToString('MMM d, h:mm tt'))$(if ($was.Version) { ", from OpenClaw $($was.Version)" })."
+    $u = [pscustomobject]@{ version = $was.Version; stateDir = $was.Path; stateSource = $oc; assets = @(); links = @(); workspaceDirs = @($was.Workspace | ForEach-Object { Join-Path $oc $_ }) }
+    if (-not $ToVersion) { $n = Get-SetAsideNeeds $was; if ($n.Why) { & $fail "OpenClaw $installed can't read it: $($n.Why)."; return } }
+} else {
+    Out "Checking and unpacking $(Split-Path $Archive -Leaf)..."
+    $json = Join-Path ([IO.Path]::GetTempPath()) "openclaw-restore-$stamp.json"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" -Unpack `"$Archive`" -To `"$stage`" -Out `"$json`""
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
+    $u = $null
+    if (Test-Path -LiteralPath $json) { $u = [IO.File]::ReadAllText($json) | ConvertFrom-Json; Remove-Item -LiteralPath $json -Force }
+    if (-not $u -or -not $u.ok) { & $fail "this backup can't be restored: $(if ($u) { $u.error } else { 'it could not be read' })"; return }
+    Out "  $($u.files) files, $($u.databasesChecked) databases checked. Made by OpenClaw $($u.version)."
+}
+if ("$($u.stateSource)".TrimEnd('\') -ne $oc) { & $fail "this backup is from another PC or Windows user ($($u.stateSource)), and its settings name those folders. OpenClaw's guide covers that move: docs.openclaw.ai/install/migrating"; return }
+if ($ToVersion) {
+    if ((Get-Ver $u.version) -and (Get-Ver $u.version) -gt (Get-Ver $ToVersion)) { & $fail "the backup is from OpenClaw $($u.version), newer than $ToVersion, which may not be able to read it."; return }
+} elseif (-not $folder -and (Get-Ver $installed) -and (Get-Ver $u.version) -and (Get-Ver $u.version) -gt (Get-Ver $installed)) { & $fail "the backup is from OpenClaw $($u.version), newer than the $installed installed here, which can't read its databases. Upgrade OpenClaw first."; return }
 # Settings, agents or workspaces configured outside .openclaw are in the backup, but not put back.
 $outside = @($u.assets | Where-Object { $_.kind -notin 'state', 'managed skill' -and -not "$($_.source)\".StartsWith("$oc\", [StringComparison]::OrdinalIgnoreCase) })
 $skipWs = @(); if (-not $Workspace) { $skipWs = @($u.workspaceDirs | Where-Object { "$_\".StartsWith("$oc\", [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$_".Substring($oc.Length + 1).Split('\')[0] } | Select-Object -Unique) }
 
+$pkg = $null; $how = ''; $switched = $false; $begun = Get-Date; $chan = $(if ($ToVersion) { Start-ChannelStatus })
+if ($ToVersion) {
+    $pkg = Get-OpenClawPackage
+    if (-not $pkg) { & $fail "OpenClaw wasn't installed here in the usual way (npm install -g), so its version can't be changed together with its data"; return }
+    if (Test-KeptPackage $pkg $ToVersion) { $how = 'kept'; Out "OpenClaw $ToVersion is still on this PC from before: nothing to download." }
+    else {
+        $how = 'beside'; Out "Installing openclaw@$ToVersion next to the current $($pkg.Version) with npm. The gateway isn't touched meanwhile..."
+        $ready = Complete-PackageInstall $pkg (Start-PackageInstall $pkg $ToVersion) $ToVersion
+        if ($ready.Error) { $ready.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }; Remove-Folder $pkg.Next; & $fail "$($ready.Error)."; return }
+        Out "  OpenClaw $($ready.Version) is ready ($(Format-Took $ready.Sec)), and it starts on this PC."
+    }
+    $why = Get-UnreadableReason (Get-SchemaSupport "$(if ($how -eq 'kept') { $pkg.Previous } else { $pkg.Next })\node_modules\openclaw") (Get-DatabaseFloors $u.stateDir)
+    if ($why) { if ($how -eq 'beside') { Remove-Folder $pkg.Next }; & $fail "OpenClaw $ToVersion can't read $(if ($folder) { 'that data' } else { 'this backup' }) either: $why."; return }
+}
+
+Write-ChannelsBefore (Complete-ChannelStatus $chan 30)
 Out "Pausing the gateway watchdog task so it can't interrupt this run..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
-$swapped = $false
+$weDisabledWatchdog = Suspend-GatewayWatchdog 'the restore of a backup'
+$swapped = $false; $offlineFrom = Get-Date
 try {
     Out 'Stopping the gateway (openclaw gateway stop --force)...'
     $stopR = Invoke-OpenClawCommand 'gateway stop --force' 60
@@ -6774,24 +8311,45 @@ try {
         try { Stop-ScheduledTask -TaskName $TaskName } catch {}
     }
     $deadline = (Get-Date).AddSeconds(60)
-    while ((Get-Date) -lt $deadline -and (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 2 }
-    if (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue) { throw "the gateway didn't stop" }
+    while ((Get-Date) -lt $deadline -and (Test-GatewayPort)) { Start-Sleep -Milliseconds 500 }
+    if (Test-GatewayPort) { throw "the gateway didn't stop" }
     if ($StopOthers) { foreach ($s in @(Stop-OpenClawCliProcesses)) { Out "  Closed OpenClaw $s." } }
     Start-Sleep -Seconds 3
 
-    Out "Moving the current state to $aside and the backup into place..."
+    if ($pkg) {
+        Out "Putting OpenClaw $ToVersion in place of $($pkg.Version)..."
+        $wasSupport = Get-SchemaSupport $pkg.Dir
+        if ($how -eq 'kept') { Restore-KeptPackage $pkg }
+        $why = Switch-Package $pkg
+        if ($why) { throw $why }
+        $switched = $true
+        $said = "$((& openclaw --version) 2>&1 | Out-String)".Trim()
+        if (-not $said.Contains($ToVersion)) { throw "OpenClaw $ToVersion doesn't start: $said" }
+    }
+    Out "Moving the current state to $aside and the $(if ($folder) { 'earlier one' } else { 'backup' }) into place..."
     New-Item -ItemType Directory -Force -Path $aside | Out-Null
     $kept = @()
-    $entries = @(Get-ChildItem -LiteralPath $u.stateDir -Force | ForEach-Object { $_.Name })
+    $entries = @(Get-ChildItem -LiteralPath $u.stateDir -Force | ForEach-Object { $_.Name } | Where-Object { $_ -ne '_about.json' })
+    $has = { param($n) $x = Join-Path $oc $n; [IO.File]::Exists($x) -or [IO.Directory]::Exists($x) }
+    # Written first: a PC that goes down half-way leaves a folder this tool can still put back.
+    $about = [ordered]@{ version = $(if ($pkg) { $pkg.Version } else { $installed }); by = $(if ($pkg) { 'rollback' } else { 'restore' }); to = "$ToVersion"; bytes = 0
+                         workspace = @(@($u.workspaceDirs | Where-Object { "$_\".StartsWith("$oc\", [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$_".Substring($oc.Length + 1).Split('\')[0] } | Select-Object -Unique))
+                         added = @(@($entries | Where-Object { $_ -notin $skipWs -and -not (& $has $_) })) }
+    $note = { [IO.File]::WriteAllText("$aside\_about.json", (ConvertTo-Json -InputObject $about -Depth 3)) }; & $note
+    # What only came in with the earlier restore goes out again.
+    foreach ($name in @($was.Added | Where-Object { $_ -and $_ -notin $entries -and $_ -notmatch $keep -and (& $has $_) })) {
+        $d = [pscustomobject]@{ Name = $name; Aside = $false; Restored = $false }; [void]$done.Add($d); $swapped = $true
+        Move-Entry (Join-Path $oc $name) (Join-Path $aside $name); $d.Aside = $true
+    }
     foreach ($name in $entries) {
-        $live = Join-Path $oc $name; $exists = [IO.File]::Exists($live) -or [IO.Directory]::Exists($live)
+        $live = Join-Path $oc $name; $exists = & $has $name
         if ($exists -and ($name -match $keep -or $name -in $skipWs)) { $kept += $name; continue }
         $d = [pscustomobject]@{ Name = $name; Aside = $false; Restored = $false }
         [void]$done.Add($d); $swapped = $true
         if ($exists) { Move-Entry $live (Join-Path $aside $name); $d.Aside = $true }
         Move-Entry (Join-Path $u.stateDir $name) $live; $d.Restored = $true
     }
-    Out "  Restored $($done.Count) items; kept this PC's own: $($kept -join ', ')"
+    Out "  Restored $(@($done | Where-Object { $_.Restored }).Count) items; kept this PC's own: $($kept -join ', ')"
     # Links to folders outside .openclaw (skills, mostly), as junctions: those need no special rights.
     $made = 0; $lost = @(); $prefix = "$(@($u.assets | Where-Object { $_.kind -eq 'state' })[0].path)/"
     foreach ($l in @($u.links | Where-Object { $_ })) {
@@ -6814,30 +8372,49 @@ try {
     Out "Running 'openclaw doctor --fix' to bring the restored state up to date (this can take several minutes)..."
     Invoke-OpenClawCommandPatient 'doctor --fix' 1200 3600 $StopOthers
     $dr = $script:PatientResult
-    $dr.Output -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Out "  $_" }
     if (-not $dr.Success) { Out "  (doctor --fix reported exit $($dr.ExitCode) -- see above; starting the gateway anyway)" }
+    Repair-Plugins $(if ($ToVersion) { $ToVersion } else { $installed }) | ForEach-Object { Out $_ }
     try { if ((Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -eq 'Disabled') { Out '  Doctor left the gateway task disabled -- turning it back on.'; Enable-ScheduledTask -TaskName $TaskName | Out-Null } } catch { Out "  Could not check the task: $($_.Exception.Message)" }
-    Out "Starting the gateway ('$TaskName' task)..."
-    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Out "  Start-ScheduledTask reported: $($_.Exception.Message)" }
+    Start-GatewayTask $TaskName $offlineFrom
     Out 'Waiting for the gateway to listen on port 18789 (start-ups can take 10-20 minutes)...'
     Wait-GatewayPort 300 2700 $StopOthers
     if (-not $script:GatewayUp) { throw "the gateway didn't come up with the restored state" }
-    Out 'The gateway is up, with the restored state.'
-    Out "What was there before is in $aside. Delete that folder once you're happy (it holds your credentials and chats)."
+    $off = Format-Took ($script:PortUpAt - $offlineFrom).TotalSeconds
+    Out "The gateway is up, with the restored state$(if ($pkg) { " and OpenClaw $ToVersion" }). It was offline for $off."
+    if ($pkg) {
+        $x = Clear-PackageLeftovers $pkg; if ($x) { Out $x }
+        Write-UpgradeHistory @{ id = [guid]::NewGuid().ToString('N'); at = (Get-Date).ToString('s'); kind = $(if ((Get-Ver $ToVersion) -gt (Get-Ver $pkg.Version)) { 'upgrade' } else { 'rollback' }); from = $pkg.Version; to = $ToVersion; how = $how; data = $true; backup = $(if ($folder) { '' } else { $Archive }); aside = $aside; support = $wasSupport
+                                up = $true; offlineSec = [math]::Round(($script:PortUpAt - $offlineFrom).TotalSeconds); totalSec = [math]::Round(((Get-Date) - $begun).TotalSeconds) }
+    }
+    Out "__OFFLINE__:$off"
+    $size = Invoke-NodeScript @"
+const fs = require('fs'), path = require('path'); let n = 0;
+(function walk(d) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isSymbolicLink()) continue; if (e.isDirectory()) walk(p); else try { n += fs.lstatSync(p).size; } catch {} } })(process.argv[2]);
+console.log(n);
+"@ @($aside)
+    if ($size -match '^\d+$') { $about.bytes = [double]$size; try { & $note } catch {} }
+    Out "What was there before is in $aside. The Backups window can put it back, or delete it once you're happy (it holds your credentials and chats)."
+    if ($folder) {
+        $rest = @(Get-ChildItem -LiteralPath $Archive -Force | Where-Object { $_.Name -ne '_about.json' } | ForEach-Object { $_.Name })
+        if ($rest.Count) { Out "Not put back, and still in ${Archive}: $($rest -join ', ')." } else { Remove-Tree $Archive }
+    }
     if ($outside.Count) { Out "NOT put back, because these are kept outside .openclaw: $(@($outside | ForEach-Object { "$($_.source)" }) -join ', '). Their backed-up copies are in $stage." }
     else { Remove-Tree $stage }
     Out '__RESULT__:OK'
 } catch {
     Out "FAILED: $($_.Exception.Message)"
     $script:undoFailed = $false
-    if ($swapped) {
-        Out 'Putting the previous state back...'
+    if ($swapped -or $switched) {
+        Out "Putting $(if ($switched) { "OpenClaw $($pkg.Version) and " })the previous state back..."
         try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
         $null = Invoke-OpenClawCommand 'gateway stop --force' 60
         Start-Sleep -Seconds 3
         Undo-Restore
+        if ($switched) { $why = Undo-WholeSwitch $pkg; if ($why) { Out "  COULDN'T PUT OpenClaw $($pkg.Version) BACK: $why"; $script:undoFailed = $true } }
         if ($script:undoFailed) { Out "Some of it couldn't be put back -- see above. The rest is." } else { Out '  Everything is as it was before.'; Remove-Tree $aside }
     } else { Out 'Nothing was changed.'; Remove-Tree $aside }
+    # The version that didn't get to run: a kept one stays kept, a downloaded one goes.
+    if ($how -eq 'kept' -and (Test-Path -LiteralPath $pkg.Next) -and -not (Test-Path -LiteralPath $pkg.Previous)) { try { Move-Folder $pkg.Next $pkg.Previous } catch {} } elseif ($how -eq 'beside') { Remove-Folder $pkg.Next }
     if (-not $script:undoFailed) { Remove-Tree $stage }
     try { if ((Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -eq 'Disabled') { Enable-ScheduledTask -TaskName $TaskName | Out-Null } } catch {}
     Out 'Starting the gateway again...'
@@ -6848,9 +8425,11 @@ try {
 }
 '@
 
-function Start-RestoreJob([string]$Archive, [bool]$Workspace) {
+# With $ToVersion (data that the installed OpenClaw can't read), that version comes back too, and is watched like after an upgrade.
+function Start-RestoreJob([string]$Archive, [bool]$Workspace, [string]$ToVersion = '') {
     $stopOthers = Confirm-OtherOpenClawProcesses "a restore"
     if ($null -eq $stopOthers) { return }
+    if ($ToVersion) { Start-OpenClawJob 'upgrade' $ToVersion $stopOthers $false $Archive; return }
     Disable-ActionButtons
     $txtLog.Clear()
     Set-Busy $true
@@ -6864,7 +8443,7 @@ function Start-RestoreJob([string]$Archive, [bool]$Workspace) {
 
 # What a restore does, before anything happens. Returns $null (cancelled) or whether to include the
 # agent's workspace files.
-function Confirm-Restore($Owner, $Backup) {
+function Confirm-Restore($Owner, $Backup, $Need = $null) {
     $d = New-Object System.Windows.Forms.Form
     $d.Text = "Restore OpenClaw"
     $d.ClientSize = New-Object System.Drawing.Size(520, 382)
@@ -6875,12 +8454,19 @@ function Confirm-Restore($Owner, $Backup) {
     $h = New-Object System.Windows.Forms.Label; $h.Location = New-Object System.Drawing.Point(18, 14); $h.Size = New-Object System.Drawing.Size(484, 24)
     $h.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold); $h.Text = "Go back to $($at.ToString('dddd, MMM d, h:mm tt'))?"
     $t = New-Object System.Windows.Forms.Label; $t.Location = New-Object System.Drawing.Point(18, 46); $t.Size = New-Object System.Drawing.Size(484, 238)
-    $t.Text = "OpenClaw's settings, credentials, chats and agents go back to how they were then ($(Format-Ago $at)). Anything newer is no longer in OpenClaw, but it isn't deleted: it's moved to a folder next to .openclaw.`r`n`r`n" +
+    $t.Text = "OpenClaw's settings, credentials, chats and agents go back to how they were then ($(Format-Ago $at)). Anything newer is no longer in OpenClaw, but it isn't deleted: it's set aside, and this window can bring it back.`r`n`r`n" +
               "The gateway is offline meanwhile, usually 10 to 20 minutes. If it doesn't come back up, everything is put back as it is now.`r`n`r`n" +
               "Afterwards, some channels (WhatsApp above all) may need linking again, and approvals that were waiting then are waiting again. OpenClaw's version, this PC's Node.js, the watchdog and the logs stay as they are." +
               $(if ($Backup.Tested -eq $false) { "`r`n`r`nThis backup FAILED its restore test: $($Backup.Detail)." } elseif ($null -eq $Backup.Tested) { "`r`n`r`nThis backup hasn't been tested yet. It's checked first; if it's damaged, nothing changes." })
     $c = New-Object System.Windows.Forms.CheckBox; $c.Location = New-Object System.Drawing.Point(20, 292); $c.Size = New-Object System.Drawing.Size(482, 22)
     $c.Text = "Also put back the agent's workspace files (untick to keep today's)"; $c.Checked = $true
+    if ("$($Backup.Kind)" -eq 'aside') {
+        $ver = "$($Need.Version)"; $h.Text = "Bring back what was set aside on $($at.ToString('MMM d, h:mm tt'))?"
+        $t.Text = "OpenClaw's settings, credentials, chats and agents go back to how they were until then ($(Format-Ago $at))$(if ($ver) { ", and OpenClaw itself to $ver. The one installed now can't read that data" }). What's there today isn't deleted: it's set aside in turn, and this window can bring it back.`r`n`r`n" +
+                  "The gateway is offline meanwhile, usually 10 to 20 minutes. If it doesn't come back up, everything is put back as it is now.`r`n`r`n" +
+                  "Afterwards, some channels (WhatsApp above all) may need linking again, and approvals that were waiting then are waiting again. This PC's Node.js, the watchdog and the logs stay as they are."
+        $c.Visible = -not $ver -and [bool]@($Backup.Workspace | Where-Object { Test-Path -LiteralPath "$($Backup.Path)\$_" }).Count; $c.Checked = $c.Visible
+    }
     $ok = New-Object System.Windows.Forms.Button; $ok.Location = New-Object System.Drawing.Point(306, 336); $ok.Size = New-Object System.Drawing.Size(95, 30); $ok.Text = "Restore"; $ok.DialogResult = "OK"
     $no = New-Object System.Windows.Forms.Button; $no.Location = New-Object System.Drawing.Point(407, 336); $no.Size = New-Object System.Drawing.Size(95, 30); $no.Text = "Cancel"; $no.DialogResult = "Cancel"
     $d.Controls.AddRange(@($h, $t, $c, $ok, $no)); Set-FlatButtonStyle $ok $true; Set-FlatButtonStyle $no
@@ -6889,6 +8475,20 @@ function Confirm-Restore($Owner, $Backup) {
     $d.Dispose()
     $res
 }
+
+# Deletes folders that a restore or roll-back set aside, and nothing else.
+$removeAsideSrc = @'
+param($Paths)
+$gone = 0
+foreach ($p in $Paths) {
+    if ((Split-Path $p) -ne $env:USERPROFILE -or (Split-Path $p -Leaf) -notmatch '^\.openclaw-before-restore-\d{4}-\d\d-\d\d_\d{6}$') { continue }
+    & cmd.exe /d /c rd /s /q "\\?\$p" 2>$null | Out-Null
+    if (Test-Path -LiteralPath $p) { "Couldn't delete all of ${p}: something in it is in use."; '__BACKUP__:fail'; return }
+    $gone++
+}
+"Deleted $gone of $(@($Paths).Count)."
+'__BACKUP__:gone'
+'@
 
 function Show-Backups {
     $script0 = Get-BackupScript
@@ -6960,7 +8560,9 @@ function Show-Backups {
     $buttons = {
         $busy = [bool]$st.Run -and $st.What -ne 'list'; $sel = $lv.SelectedItems.Count
         $btnNow.Enabled = -not $busy -and [bool]$script0
-        foreach ($b in @($btnTest, $btnRestore)) { $b.Enabled = -not $busy -and $sel -eq 1 -and [bool]$script0 }
+        $aside = $sel -eq 1 -and "$($lv.SelectedItems[0].Tag.Kind)" -eq 'aside'
+        $btnTest.Enabled = -not $busy -and $sel -eq 1 -and -not $aside -and [bool]$script0
+        $btnRestore.Enabled = -not $busy -and $sel -eq 1 -and ($aside -or [bool]$script0)
         $btnDelete.Enabled = -not $busy -and $sel -gt 0
     }.GetNewClosure()
     $lv.Add_SelectedIndexChanged($buttons)
@@ -6976,8 +8578,14 @@ function Show-Backups {
         param($j)
         $keepSel = @($lv.SelectedItems | ForEach-Object { $_.Tag.Name })
         $lv.BeginUpdate(); $lv.Items.Clear()
-        foreach ($b in @($j.backups | Where-Object { $_ })) {
+        foreach ($b in @(@($j.backups | Where-Object { $_ }) + @(Get-SetAside | Where-Object { $_ }) | Sort-Object { [datetime]$_.At } -Descending)) {
             $t = [datetime]$b.At
+            if ("$($b.Kind)" -eq 'aside') {
+                $it = New-Object System.Windows.Forms.ListViewItem("$($t.ToString('ddd MMM d, h:mm tt')) ($(Format-Ago $t))"); $it.Tag = $b; $it.ForeColor = $gray
+                foreach ($x in $(if ($b.Bytes) { "{0:N0} MB" -f ($b.Bytes / 1MB) } else { '' }), 'yes, set aside', $(if (-not $b.Data) { 'workspace files that were set aside' } elseif ($b.Version) { "OpenClaw $($b.Version)'s data until then" } else { "OpenClaw's data until then" })) { [void]$it.SubItems.Add($x) }
+                [void]$lv.Items.Add($it); if ($b.Name -in $keepSel) { $it.Selected = $true }
+                continue
+            }
             $it = New-Object System.Windows.Forms.ListViewItem("$($t.ToString('ddd MMM d, h:mm tt')) ($(Format-Ago $t))")
             [void]$it.SubItems.Add(("{0:N0} MB" -f ($b.Bytes / 1MB)))
             [void]$it.SubItems.Add($(if ($b.Tested -eq $true) { 'yes, tested' } elseif ($b.Tested -eq $false) { 'NO, test failed' } else { 'not tested yet' }))
@@ -6991,9 +8599,11 @@ function Show-Backups {
         if ($lv.Items.Count -and -not $lv.SelectedItems.Count) { $lv.Items[0].Selected = $true }
         if (-not $st.Msg) {
             $s = Get-BackupStatus
-            if (-not $lv.Items.Count) { $lblRun.Text = "No backups yet."; $lblRun.ForeColor = $amber }
+            $old = @($lv.Items | Where-Object { "$($_.Tag.Kind)" -eq 'aside' -and ([datetime]$_.Tag.At) -lt (Get-Date).AddDays(-14) })
+            if (-not @($j.backups | Where-Object { $_ }).Count) { $lblRun.Text = "No backups yet."; $lblRun.ForeColor = $amber }
             elseif ($s -and "$($s.error)") { $lblRun.Text = "The last backup failed: $($s.error)"; $lblRun.ForeColor = [System.Drawing.Color]::DarkRed }
             elseif ("$($cfg.copyTo)" -and $j.secondReachable -eq $false) { $lblRun.Text = "Can't reach the second folder right now ($($cfg.copyTo))."; $lblRun.ForeColor = $amber }
+            elseif ($old) { $lblRun.Text = "What was set aside on $(([datetime]$old[-1].Tag.At).ToString('MMM d')) is still here, with the credentials and chats of then. If all is well, you can delete it."; $lblRun.ForeColor = $gray }
             else { $lblRun.Text = "" }
         }
         & $buttons
@@ -7018,6 +8628,7 @@ function Show-Backups {
             switch ("$($st.Result)") {
                 'ok' { & $say $(if ($st.What -eq 'test') { $st.Last } else { "Backed up$(if ($now.test) { ', and it can be restored' }).$(if ("$($now.copyTo)") { ' The second copy is made too.' })" }) ([System.Drawing.Color]::DarkGreen) }
                 'copyfail' { & $say "Backed up, but the second copy failed: $((Get-BackupStatus).copyError)." $amber }
+                'gone' { & $say $st.Last ([System.Drawing.Color]::DarkGreen) }
                 'busy' { & $say 'Another backup is running already (the watchdog may have started it). Try again in a few minutes.' $amber }
                 'fail' { & $say $st.Last ([System.Drawing.Color]::DarkRed) }
                 default { & $say "It stopped unexpectedly. The log is .openclaw\logs\backup.log." ([System.Drawing.Color]::DarkRed) }
@@ -7080,16 +8691,25 @@ function Show-Backups {
     $btnRestore.Add_Click({
         try {
             $b = $lv.SelectedItems[0].Tag
-            $ws = Confirm-Restore $dlg $b
+            $need = $(if ("$($b.Kind)" -eq 'aside') { Get-SetAsideNeeds $b } else { $null })
+            if ($need -and $need.Why -and -not $need.Version) { [void][System.Windows.Forms.MessageBox]::Show($dlg, "The installed OpenClaw can't read that data: $($need.Why).`n`nUpgrade OpenClaw first.", "Backups", "OK", "Warning"); return }
+            $ws = Confirm-Restore $dlg $b $need
             if ($null -eq $ws) { return }
-            $st.Restore = @{ Path = $b.Path; Workspace = $ws }
+            $st.Restore = @{ Path = $b.Path; Workspace = $ws; Version = "$($need.Version)" }
             $dlg.Close()
         } catch { Log "RESTORE CLICK ERROR: $($_.Exception.Message)" }
     }.GetNewClosure())
     $btnDelete.Add_Click({
         try {
             $sel = @($lv.SelectedItems | ForEach-Object { $_.Tag }); $all = ($sel.Count -eq $lv.Items.Count)
-            $second = @($sel | Where-Object { "$($_.Where)" -eq 'both' }).Count
+            $second = @($sel | Where-Object { "$($_.Where)" -eq 'both' }).Count; $asides = @($sel | Where-Object { "$($_.Kind)" -eq 'aside' })
+            if ($asides.Count -and $asides.Count -lt $sel.Count) { [void][System.Windows.Forms.MessageBox]::Show($dlg, "Select either backups or what was set aside, not both.", "Backups", "OK", "Information"); return }
+            if ($asides.Count) {
+                $a = [System.Windows.Forms.MessageBox]::Show($dlg, "Delete what was set aside on $(@($asides | ForEach-Object { ([datetime]$_.At).ToString('MMM d, h:mm tt') }) -join ' and on ')? That's OpenClaw's data as it was until then: settings, credentials and chats. Newer ones aren't in it. This can't be undone.", "Backups", "YesNo", "Warning", "Button2")
+                if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                & $say 'Deleting...' $colorText; $st.What = 'delete'; $st.Next = 0; $st.Result = ''; $st.Json = ''
+                $st.Run = Start-BackgroundScript -ScriptText $removeAsideSrc -ArgumentList @(, @($asides | ForEach-Object { $_.Path })); & $buttons; $dlgTimer.Start(); return
+            }
             $q = "Delete $(if ($sel.Count -eq 1) { "the backup from $(([datetime]$sel[0].At).ToString('MMM d, h:mm tt'))" } else { "these $($sel.Count) backups" })? This can't be undone.$(if ($second) { "`n`nThe copies in the second folder stay." })$(if ($all) { "`n`nThese are all the backups listed." })"
             $a = [System.Windows.Forms.MessageBox]::Show($dlg, $q, "Backups", "YesNo", "Warning", "Button2")
             if ($a -ne [System.Windows.Forms.DialogResult]::Yes) { return }
@@ -7107,10 +8727,11 @@ function Show-Backups {
     }.GetNewClosure())
     $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
     & $buttons
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
     Update-BackupStats
-    if ($st.Restore) { Start-RestoreJob $st.Restore.Path $st.Restore.Workspace }
+    if ($st.Restore) { Start-RestoreJob $st.Restore.Path $st.Restore.Workspace $st.Restore.Version }
 }
 $btnBackups.Add_Click({ try { Show-Backups } catch { Log "BACKUPS ERROR: $($_.Exception.Message)" } })
 $miBackups = New-Object System.Windows.Forms.ToolStripMenuItem("Backups...")
@@ -7137,7 +8758,7 @@ function Show-UpgradeImpact {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = "Upgrade Tool for OpenClaw - Upgrade results"
     $dlg.Size = New-Object System.Drawing.Size(820, 640)
-    $dlg.MinimumSize = New-Object System.Drawing.Size(660, 500)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(760, 500)
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $dlg.BackColor = $colorBg
@@ -7172,7 +8793,7 @@ function Show-UpgradeImpact {
     $grid.Location = New-Object System.Drawing.Point(15, 322)
     $grid.Size = New-Object System.Drawing.Size(775, 180)
     $grid.Anchor = "Top, Bottom, Left, Right"
-    $grid.View = "Details"; $grid.FullRowSelect = $true; $grid.GridLines = $true
+    $grid.View = "Details"; $grid.FullRowSelect = $true; $grid.GridLines = $true; $grid.ShowItemToolTips = $true
     [void]$grid.Columns.Add("Measure", 140)
     [void]$grid.Columns.Add("Before", 150)
     [void]$grid.Columns.Add("Since the change", 150)
@@ -7181,21 +8802,28 @@ function Show-UpgradeImpact {
 
     $lblNote = New-Object System.Windows.Forms.Label
     $lblNote.Location = New-Object System.Drawing.Point(15, 510)
-    $lblNote.Size = New-Object System.Drawing.Size(670, 80)
+    $lblNote.Size = New-Object System.Drawing.Size(650, 80)
     $lblNote.Anchor = "Left, Right, Bottom"
     $lblNote.ForeColor = [System.Drawing.Color]::DimGray
-    $lblNote.Text = "Start-up time is the median start-up. Frozen time is how many seconds per hour the gateway's main thread was stalled. Errors come from OpenClaw's own log, whole days only. A change under 15% counts as about the same, and under 2 days after a change is too early to tell. Start-up, frozen-time and error numbers only exist from upgrade tool v1.10-v1.11 on. The watchdog also sends this as a notification 3 days after each change, or as soon as another change replaces it (after at least a day)."
+    $lblNote.Text = "Start-up time is the median start-up. Frozen time is how many seconds per hour the gateway's main thread was stalled. Errors come from OpenClaw's own log, whole days only. A change under 15% counts as about the same, and under 2 days after a change is too early to tell. 'PC not busy' leaves out the times other programs used 40% or more of the processor; a change that a busier PC can explain doesn't count. The watchdog also notifies you 3 days after each change."
     $dlg.Controls.Add($lblNote)
 
     $btnClose = New-Object System.Windows.Forms.Button
-    $btnClose.Location = New-Object System.Drawing.Point(695, 560)
-    $btnClose.Size = New-Object System.Drawing.Size(95, 30)
+    $btnNotes = New-Object System.Windows.Forms.Button
+    $btnNotes.Location = New-Object System.Drawing.Point(675, 522)
+    $btnNotes.Size = New-Object System.Drawing.Size(115, 30)
+    $btnNotes.Anchor = "Right, Bottom"
+    $btnNotes.Text = "Doctor's Notes"
+    $btnNotes.Add_Click({ try { Show-DoctorNotes $dlg } catch { Log "NOTES ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $dlg.Controls.Add($btnNotes)
+    $btnClose.Location = New-Object System.Drawing.Point(675, 560)
+    $btnClose.Size = New-Object System.Drawing.Size(115, 30)
     $btnClose.Anchor = "Right, Bottom"
     $btnClose.Text = "Close"
     $btnClose.DialogResult = "Cancel"
     $dlg.Controls.Add($btnClose)
     $dlg.CancelButton = $btnClose
-    Set-FlatButtonStyle $btnClose
+    Set-FlatButtonStyle $btnNotes; Set-FlatButtonStyle $btnClose
 
     $green = [System.Drawing.Color]::DarkGreen; $red = [System.Drawing.Color]::DarkRed
     $amber = [System.Drawing.Color]::FromArgb(255, 200, 100, 0); $gray = [System.Drawing.Color]::Gray
@@ -7209,6 +8837,8 @@ function Show-UpgradeImpact {
         $b = $r.Before; $a = $r.After
         $lblRange.Text = ("Before: {0} to {1} ({2} days, {3} start-up(s)).  Since: {4} to {5} ({6} days, {7} start-up(s))." -f
             (& $fmtT $b.From), (& $fmtT $b.To), $b.Days, $b.Startups, (& $fmtT $a.From), (& $fmtT $a.To), $a.Days, $a.Startups)
+        $x = @(Read-UpgradeHistory | Where-Object { $_.offlineSec -and "$($_.to)" -eq "$($r.Version)" -and [math]::Abs(([datetime]$_.at - [datetime]$r.At).TotalHours) -lt 3 })[-1]
+        if ($x) { $lblRange.Text += "`r`nThe gateway was offline for $(Format-Took $x.offlineSec) for it$(if ($x.steps) { " (doctor --fix $(Format-Took $x.steps.doctor), start-up $(Format-Took $x.steps.start))" }).$(if ($x.steps.doctorSteps) { " Most of doctor's time: $(@($x.steps.doctorSteps | Select-Object -First 2 | ForEach-Object { "$($_.name) $(Format-Took $_.sec)" }) -join ', ')." })" }
         if ($r.Both) { $lblRange.Text += "`r`nMore than one thing changed within a day, so any of them could be the reason." }
         foreach ($row in $r.Rows) {
             $it = New-Object System.Windows.Forms.ListViewItem("$($row.Name)")
@@ -7216,6 +8846,12 @@ function Show-UpgradeImpact {
             [void]$it.SubItems.Add("$($row.After)")
             [void]$it.SubItems.Add("$($row.Change)")
             $it.ForeColor = $(if ($row.Score -gt 0) { $green } elseif ($row.Score -lt 0) { $red } elseif ($row.Change -eq 'not enough data') { $gray } else { $colorText })
+            [void]$grid.Items.Add($it)
+        }
+        foreach ($x in @($r.NewErrors | Where-Object { $_ })) {
+            $it = New-Object System.Windows.Forms.ListViewItem('New error')
+            foreach ($c in 'never', "$($x.Count) times", "$($x.Msg)") { [void]$it.SubItems.Add($c) }
+            $it.ForeColor = $amber; $it.ToolTipText = "$($x.Msg)"
             [void]$grid.Items.Add($it)
         }
       } catch { Log "IMPACT SELECT ERROR: $($_.Exception.Message)" }
@@ -7247,7 +8883,7 @@ function Show-UpgradeImpact {
             $it = New-Object System.Windows.Forms.ListViewItem((& $fmtT $r.At))
             [void]$it.SubItems.Add($(if ("$($r.Change)") { "$($r.Change)" } elseif ($r.From) { "$($r.From) -> $($r.Version)" } else { "$($r.Version)" }))
             [void]$it.SubItems.Add(("{0:N1}" -f [double]$r.After.Days))
-            $changed = @($r.Rows | Where-Object { $_.Score -ne 0 } | ForEach-Object { "$($_.Name.ToLower()) $($_.Change)" })
+            $changed = @($r.Rows | Where-Object { $_.Score -ne 0 -or $_.Change -like '*, but the PC was*' } | ForEach-Object { "$($_.Name.ToLower()) $($_.Change)" })
             [void]$it.SubItems.Add("$($r.Verdict)$(if ($early) { ' (too early to tell)' })$(if ($changed) { ': ' + ($changed -join ', ') })")
             $it.ForeColor = $(if ($early) { $gray } elseif ($r.Verdict -eq 'better') { $green } elseif ($r.Verdict -eq 'worse') { $red } elseif ($r.Verdict -eq 'mixed') { $amber } else { $colorText })
             $it.Tag = $r
@@ -7275,6 +8911,7 @@ function Show-UpgradeImpact {
     }.GetNewClosure())
     $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
 
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -7393,6 +9030,7 @@ function Show-FreezeCauses {
     if ($lv.Items.Count) { $lv.Items[0].Selected = $true }
     else { $txt.Text = $(if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.openclaw\logs\stall-history.csv')) { 'Nothing to show. That is a good sign.' } else { "The watchdog hasn't recorded anything yet. It needs to be installed and turned on." }) }
 
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
 }
@@ -7466,7 +9104,7 @@ if (-not $r.Success) {
 }
 Out "__PLUGINSTATE__:changed"
 Out "Pausing the gateway watchdog so it doesn't restart the gateway mid-test..."
-$weDisabledWatchdog = Suspend-GatewayWatchdog
+$weDisabledWatchdog = Suspend-GatewayWatchdog 'the plugin test'
 try {
     $restartAt = Get-Date
     Out "Restarting the gateway ('openclaw gateway restart')..."
@@ -7747,6 +9385,7 @@ function Show-PluginTimes {
     }.GetNewClosure())
     $dlg.Add_FormClosed({ $dlgTimer.Stop(); $dlgTimer.Dispose() }.GetNewClosure())
 
+    Limit-ToScreen $dlg
     [void]$dlg.ShowDialog($form)
     $tagOut = "$($dlg.Tag)"
     $dlg.Dispose()
@@ -7760,6 +9399,7 @@ $btnPluginTimes.Add_Click({ try { Show-PluginTimes } catch { Log "PLUGIN TIMES E
 
 $btnUpgrade.Add_Click({
   try {
+    if ($script:openClawMissing -or $script:openClawNew) { Show-InstallOpenClaw; return }
     $pf = Show-PreflightDialog -Target $Version -Action "Upgrade"
     if (-not $pf) { return }
     Start-OpenClawJob 'upgrade' $pf.Target $pf.StopOthers $false
@@ -7779,7 +9419,7 @@ $btnUpdatePlugins.Add_Click({
     $script:jobKind = "plugins"
     Write-RunMarker "==== Update Plugins started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $pluginsScriptText -ArgumentList @($TaskName)
-    $timer.Start()
+    $script:timer.Start()
   } catch {
     Log "PLUGINS CLICK ERROR: $($_.Exception.Message)"
     Set-Busy $false; Enable-ActionButtons
@@ -7798,7 +9438,7 @@ $btnRunDoctor.Add_Click({
     $script:jobKind = "doctor"
     Write-RunMarker "==== Run Doctor started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $doctorScriptText -ArgumentList @($TaskName, $stopOthers)
-    $timer.Start()
+    $script:timer.Start()
   } catch {
     Log "DOCTOR CLICK ERROR: $($_.Exception.Message)"
     Set-Busy $false; Enable-ActionButtons
@@ -7815,7 +9455,7 @@ $btnRestartGateway.Add_Click({
     $script:jobKind = "restart"
     Write-RunMarker "==== Restart Gateway started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $restartScriptText -ArgumentList @()
-    $timer.Start()
+    $script:timer.Start()
   } catch {
     Log "RESTART CLICK ERROR: $($_.Exception.Message)"
     Set-Busy $false; Enable-ActionButtons
@@ -7835,6 +9475,7 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.BackColor = $colorBg
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $lblCur = New-Object System.Windows.Forms.Label
@@ -7846,7 +9487,7 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
     $lblWarn = New-Object System.Windows.Forms.Label
     $lblWarn.Location = New-Object System.Drawing.Point(15, 40)
     $lblWarn.Size = New-Object System.Drawing.Size(385, 75)
-    $lblWarn.Text = "Runs the same sequence as Upgrade Now (real backup first, graceful stop, doctor --fix, restart) targeting this version instead of latest. OpenClaw guards against some unsafe downgrades itself and may refuse -- this is less tested than upgrading forward."
+    $lblWarn.Text = "Puts this version in place of the current one, and runs doctor --fix. The next window shows the steps first. Some older versions can't read today's data; then OpenClaw's data from before the upgrade comes back with it, from its backup."
     $dlg.Controls.Add($lblWarn)
 
     $lblTarget = New-Object System.Windows.Forms.Label
@@ -7867,11 +9508,17 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
 
     $lblFetching = New-Object System.Windows.Forms.Label
     $lblFetching.Location = New-Object System.Drawing.Point(15, 146)
-    $lblFetching.Size = New-Object System.Drawing.Size(280, 18)
+    $lblFetching.Size = New-Object System.Drawing.Size(385, 18)
     $lblFetching.ForeColor = [System.Drawing.Color]::Gray
     $lblFetching.Font = New-Object System.Drawing.Font("Segoe UI", 8)
     $lblFetching.Text = "loading versions..."
     $dlg.Controls.Add($lblFetching)
+    # The version an upgrade by this tool replaced is still here: filled in, since that's usually the one wanted.
+    $keptNote = ''
+    try {
+        $k = "$((Get-Content -LiteralPath "$env:APPDATA\npm\.openclaw-previous\kept.json" -Raw -ErrorAction Stop | ConvertFrom-Json).version)"
+        if ($k -match '^\d') { $keptNote = "$k is still on this PC: going back to it needs no download."; $cmbTarget.Text = $k }
+    } catch {}
 
     $btnOk = New-Object System.Windows.Forms.Button
     $btnOk.Location = New-Object System.Drawing.Point(215, 190)
@@ -7889,25 +9536,26 @@ function Show-RollbackDialog([string]$CurrentVersionText) {
 
     $dlg.AcceptButton = $btnOk
     $dlg.CancelButton = $btnCancel
+    # In the background: up to v1.20.0 this window stood still for it, and Cancel had to wait too (up to 10 seconds).
+    $ask = @{ Run = $null }
+    $askTimer = New-Object System.Windows.Forms.Timer
+    $askTimer.Interval = 200
+    $askTimer.Add_Tick({
+        if (-not $ask.Run.Async.IsCompleted) { return }
+        $askTimer.Stop()
+        try {
+            $ask.Run.PS.EndInvoke($ask.Run.Async) | Out-Null
+            $versions = @("$(@($ask.Run.Output) -join '')" | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ })
+            foreach ($v in @($versions | Select-Object -Last 15 | Sort-Object { [version]($_ -replace '[^\d\.].*$','') } -Descending)) { [void]$cmbTarget.Items.Add($v) }
+        } catch { Log "VERSION LIST: $($_.Exception.Message)" }
+        $lblFetching.Text = $(if ($keptNote) { $keptNote } elseif ($cmbTarget.Items.Count) { '' } else { "(type it: npm's list couldn't be read)" })
+    }.GetNewClosure())
     $dlg.Add_Shown({
         $cmbTarget.Focus() | Out-Null
-        [System.Windows.Forms.Application]::DoEvents()
-        try {
-            # Same Invoke-Silent pattern as every other network call in this file: bounded
-            # timeout, own process, can never freeze this dialog even if npm is slow/offline.
-            $raw = (Invoke-Silent "npm view openclaw versions --json" 10).Trim()
-            $versions = $raw | ConvertFrom-Json
-            if ($versions -and $versions.Count -gt 0) {
-                $recent = $versions | Select-Object -Last 15 | Where-Object { $_ } | Sort-Object { [version]($_ -replace '[^\d\.].*$','') } -Descending
-                foreach ($v in $recent) { [void]$cmbTarget.Items.Add($v) }
-                $lblFetching.Text = ""
-            } else {
-                $lblFetching.Text = "(type manually)"
-            }
-        } catch {
-            $lblFetching.Text = "(type manually)"
-        }
+        $ask.Run = Start-BackgroundScript -ScriptText 'try { (& npm.cmd view openclaw versions --json --fetch-timeout=10000 --fetch-retries=0 2>$null) -join "" } catch {}'
+        $askTimer.Start()
     }.GetNewClosure())
+    $dlg.Add_FormClosed({ $askTimer.Dispose(); if ($ask.Run -and -not $ask.Run.Async.IsCompleted) { try { [void]$ask.Run.PS.BeginStop($null, $null) } catch {} } }.GetNewClosure())
 
     $result = $dlg.ShowDialog()
     if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $cmbTarget.Text.Trim()) {
@@ -7924,7 +9572,7 @@ $btnRollback.Add_Click({
     # doctor --fix + restart sequence, and warns when the target is a downgrade.
     $pf = Show-PreflightDialog -Target $picked -Action "Rollback"
     if (-not $pf) { return }
-    Start-OpenClawJob 'rollback' $pf.Target $pf.StopOthers $false
+    Start-OpenClawJob 'rollback' $pf.Target $pf.StopOthers $false $pf.DataFrom
   } catch {
     Log "ROLLBACK CLICK ERROR: $($_.Exception.Message)"
     Set-Busy $false; Enable-ActionButtons
@@ -8013,7 +9661,7 @@ $btnOpenPortal.Add_Click({
     if ($script:portalRun) { return }
     # With no gateway to talk to, `openclaw dashboard` runs OpenClaw locally and takes its state
     # lock, which then keeps the gateway from starting (real incident) -- so don't run it at all.
-    if (-not (Get-NetTCPConnection -LocalPort 18789 -State Listen -ErrorAction SilentlyContinue)) {
+    if (-not (Test-GatewayPort)) {
         $lblStatus.Text = "Gateway isn't running -- start it with Restart Gateway, then try again."
         $lblStatus.ForeColor = [System.Drawing.Color]::DarkOrange
         Log "Open Portal skipped: nothing listening on 18789"
@@ -8022,7 +9670,7 @@ $btnOpenPortal.Add_Click({
     $btnOpenPortal.Enabled = $false
     $lblStatus.Text = "Opening portal..."
     $lblStatus.ForeColor = [System.Drawing.Color]::Black
-    Set-Busy $true
+    Set-Busy $true $false
     $script:portalStarted = Get-Date
     $script:portalRun = Start-BackgroundScript -ScriptText $portalScriptText -ArgumentList @()
     $portalTimer.Start()
@@ -8038,7 +9686,7 @@ $btnOpenPortal.Add_Click({
 $btnClearCache.Add_Click({
   try {
     $confirm = [System.Windows.Forms.MessageBox]::Show(
-        "Clear npm's package cache and known-safe OpenClaw leftover files?`n`n- npm cache clean --force`n- old *.bak / migration-backup files under ~\.openclaw`n- retained npm update-runtime and package-backup leftover folders`n`nNothing touching live config, sessions, or credentials.",
+        "Clear npm's package cache and known-safe OpenClaw leftover files?`n`n- npm cache clean --force`n- old *.bak / migration-backup files under ~\.openclaw`n- old copies of OpenClaw that its own updates left behind (older than a week)`n- the previous OpenClaw version this tool keeps for a quick roll-back (rolling back then downloads it again)`n`nNothing touching live config, sessions, or credentials.",
         "Confirm Clear Cache", "YesNo", "Warning")
     if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     Disable-ActionButtons
@@ -8048,7 +9696,7 @@ $btnClearCache.Add_Click({
     $script:jobKind = "cache"
     Write-RunMarker "==== Clear Cache started ===="
     $script:bgRun = Start-BackgroundScript -ScriptText $clearCacheScriptText -ArgumentList @()
-    $timer.Start()
+    $script:timer.Start()
   } catch {
     Log "CLEAR CACHE CLICK ERROR: $($_.Exception.Message)"
     Set-Busy $false; Enable-ActionButtons
@@ -8069,6 +9717,7 @@ $timer.Add_Tick({
         "plugintest" { "Plugin test" }
         "node"    { "Node.js update" }
         "restore" { "Restore" }
+        "install" { "Installation" }
         default   { "Job" }
     }
     $out = $script:bgRun.Output
@@ -8076,8 +9725,13 @@ $timer.Add_Tick({
         $line = "$($out[$script:bgRun.NextIndex])"
         $script:bgRun.NextIndex++
         if ($line -like "__RESULT__:*") { $script:jobResult = $line.Substring(11) }
-        if ($line -eq "__RESULT__:OK") {
-            $lblStatus.Text = "$verb complete."
+        if ($line -like "FAILED: *") { $script:jobWhy = $line.Substring(8) }
+        if ($line -like "__OFFLINE__:*") {
+            $script:jobOffline = $line.Substring(12)
+        } elseif ($line -like "__CHANNELS__:*") {
+            $script:jobChannels = $line.Substring(13)
+        } elseif ($line -eq "__RESULT__:OK") {
+            $lblStatus.Text = "$verb complete$(if ($script:jobOffline -and $script:jobKind -in 'upgrade', 'rollback') { " (gateway offline for $($script:jobOffline))" })."
             $lblStatus.ForeColor = [System.Drawing.Color]::Green
         } elseif ($line -eq "__RESULT__:FAIL") {
             $lblStatus.Text = "$verb failed -- see log."
@@ -8106,15 +9760,18 @@ $timer.Add_Tick({
             }
         }
         $script:bgRun.PS.Dispose()
-        $timer.Stop()
+        $script:timer.Stop()
         Set-Busy $false
         $script:bgRun = $null
         Enable-ActionButtons
-        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Restoring a backup*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*" -or $lblStatus.Text -like "Updating Node.js*") {
+        if ($lblStatus.Text -like "Upgrading*" -or $lblStatus.Text -like "Installing OpenClaw*" -or $lblStatus.Text -like "Restoring a backup*" -or $lblStatus.Text -like "Updating plugins*" -or $lblStatus.Text -like "Running doctor*" -or $lblStatus.Text -like "Restarting gateway*" -or $lblStatus.Text -like "Rolling back*" -or $lblStatus.Text -like "Clearing cache*" -or $lblStatus.Text -like "Plugin test:*" -or $lblStatus.Text -like "Updating Node.js*") {
             $lblStatus.Text = "Job ended unexpectedly -- see log."
             $lblStatus.ForeColor = [System.Drawing.Color]::Red
         }
+        $newNotes = 0
+        if ($script:jobKind -in 'upgrade', 'rollback', 'doctor', 'restore' -and $script:jobResult -in 'OK', 'TIMEOUT') { try { $newNotes = [int](@(Write-DoctorNotes)[-1]) } catch { Log "NOTES ERROR: $($_.Exception.Message)" } }
         Write-RunMarker "==== $verb finished: $($lblStatus.Text) ===="
+        if ($script:jobResult -in 'OK', 'TIMEOUT') { Clear-CutOff $script:jobKind }
         Update-UptimeLink
         Update-GatewayStatus
         Update-BackupStats
@@ -8123,15 +9780,20 @@ $timer.Add_Tick({
             Start-VersionCheck
             Complete-OpenClawJob
         }
-        Show-JobFinishedNotice $verb $lblStatus.Text ($lblStatus.ForeColor -eq [System.Drawing.Color]::Green)
-        if ($script:jobKind -eq "node") { try { $script:nodeInfo = $null; Start-NodeCheck } catch {} }
+        Show-JobFinishedNotice $verb "$($lblStatus.Text)$(if ($newNotes) { " Doctor left $newNotes new note$(if ($newNotes -gt 1) { 's' }) for you: see Upgrade Results." })" ($lblStatus.ForeColor -eq [System.Drawing.Color]::Green)
+        if ($script:jobKind -in "node", "install") { try { $script:nodeInfo = $null; Start-NodeCheck } catch {} }
+        if ($script:jobKind -eq "install") {
+            Start-VersionCheck
+            # On to the next step: OpenClaw's own setup.
+            if ($script:jobResult -eq 'OK' -and $form.Visible) { [void]$form.BeginInvoke([Action]{ try { Show-InstallOpenClaw } catch { Log "INSTALL WINDOW ERROR: $($_.Exception.Message)" } }) }
+        }
         if ($script:jobKind -eq "plugintest") { try { Complete-PluginJob } catch { Log "PLUGIN TEST RESULT ERROR: $($_.Exception.Message)" } }
     }
   } catch {
     Log "TIMER TICK ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
     Log "$($_.ScriptStackTrace)"
     # Recover rather than leave the UI stuck mid-job with buttons disabled forever.
-    $timer.Stop()
+    $script:timer.Stop()
     Set-Busy $false
     if ($script:bgRun) { try { $script:bgRun.PS.Dispose() } catch {} }
     $script:bgRun = $null
@@ -8141,6 +9803,12 @@ $timer.Add_Tick({
   }
 })
 
+# Not enough room for the main window: a shorter log, and what's below it moves up.
+$tooTall = [math]::Min($form.Height - (Get-ScreenRoom).Height, 165)
+if ($tooTall -gt 0) {
+    foreach ($c in @($form.Controls | Where-Object { $_.Top -gt $txtLog.Top })) { $c.Top -= $tooTall }
+    $txtLog.Height -= $tooTall; $form.Height -= $tooTall
+}
 if ($Tray) { $form.Opacity = 0; $form.ShowInTaskbar = $false }
 Log "Form built. Calling Application.Run (window should appear now)"
 [System.Windows.Forms.Application]::Run($form)

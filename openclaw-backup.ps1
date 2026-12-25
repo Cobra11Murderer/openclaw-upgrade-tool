@@ -8,12 +8,13 @@ watchdog reads to notify about failures.
 
 What a run does:
 1. `openclaw backup create --verify` into ~\OpenClawBackups. It copies the databases safely while the
-   gateway runs.
+   gateway runs. OpenClaw's own old copies of its databases are left out.
 2. Restore test: unpacks the backup into a temporary folder, checks that every file is there and
    opens every database, then deletes the folder.
 3. Copies the newest backups that aren't there yet to the second folder, and checks each copy's
    SHA-256.
-4. Deletes the oldest backups beyond the number to keep, only after 1 (and 2) worked.
+4. Deletes the oldest backups beyond the number to keep, only after 1 (and 2) worked. The one from just
+   before the last upgrade stays.
 
 Why not `openclaw backup restore` for the test: without administrator rights it fails, and deletes
 what it unpacked, as soon as the backup contains a linked skill folder (EPERM on symlink, seen with
@@ -53,6 +54,10 @@ function Get-BackupConfig {
     $c.keep = [math]::Max(2, [int]$c.keep)
     $c
 }
+# Before each change of its databases' format, OpenClaw saves a full copy next to them, and those stay. On the
+# PC this was written on they were 211 of the 320 MB in a backup. Its manual says to leave them out if there's
+# a separate backup from before each upgrade, and there is. Older versions don't know the option.
+function Get-BackupOptions { try { if (Select-String -LiteralPath "$env:APPDATA\npm\node_modules\openclaw\docs\cli\backup.md" -Pattern '--exclude-migration-backups' -SimpleMatch -Quiet -ErrorAction Stop) { return ' --exclude-migration-backups' } } catch {}; '' }
 function Get-Status { try { return (Get-Content -LiteralPath $statusFile -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { return [pscustomobject]@{} } }
 function Set-Status([hashtable]$Values) {
     $s = Get-Status
@@ -239,8 +244,16 @@ function Copy-ToSecondFolder([string]$Dir, [int]$Keep) {
     }
     $n
 }
+# The backup from just before the last upgrade: rolling that upgrade back may need it (the upgrade tool's list).
+function Get-RollbackBackupName {
+    $name = ''
+    try { foreach ($l in [IO.File]::ReadAllLines("$oc\logs\upgrade-history.jsonl")) { try { $e = $l | ConvertFrom-Json; if ($e.kind -eq 'upgrade' -and $e.backup) { $name = [IO.Path]::GetFileName("$($e.backup)") } } catch {} } } catch {}
+    $name
+}
 function Remove-OldBackups([string]$Dir, [int]$Keep) {
+    $needed = Get-RollbackBackupName
     foreach ($f in @(Get-Backups $Dir | Select-Object -Skip $Keep)) {
+        if ($f.Name -eq $needed) { Say "Keeping $($f.Name) too: it's from just before the last upgrade, for rolling back."; continue }
         try { Remove-Item -LiteralPath $f.FullName -Force; Say "Deleted the old backup $($f.Name) from $Dir (keeping the newest $Keep)." } catch { Say "Couldn't delete $($f.FullName): $($_.Exception.Message)" }
     }
 }
@@ -300,7 +313,7 @@ try {
         $free = (New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($BackupDir))).AvailableFreeSpace
         if ($free -lt $need) { throw ("only {0:N1} GB free on {1}, and a backup needs about {2:N1} GB while it runs" -f ($free / 1GB), [IO.Path]::GetPathRoot($BackupDir).TrimEnd('\'), ($need / 1GB)) }
         Say 'Backing up OpenClaw (settings, credentials, chats and workspaces)...'
-        $r = Invoke-OpenClaw "backup create --output `"$BackupDir`" --verify --json" 2700
+        $r = Invoke-OpenClaw "backup create --output `"$BackupDir`" --verify --json$(Get-BackupOptions)" 2700
         $m = [regex]::Match($r.Out, '"archivePath":\s*"((?:[^"\\]|\\.)*)"')
         $file = $(if ($m.Success) { $m.Groups[1].Value -replace '\\\\', '\' } else { '' })
         if ($r.ExitCode -ne 0 -or -not $file -or -not (Test-Path -LiteralPath $file)) { throw (Get-Reason $r) }

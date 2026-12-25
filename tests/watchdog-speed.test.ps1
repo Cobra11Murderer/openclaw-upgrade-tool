@@ -58,10 +58,31 @@ Invoke-Tests {
     for ($i = 0; $i -lt 900 -and -not (Test-Path "$h\later.txt"); $i++) { Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 300; $late = [int](Get-Content "$h\later.txt"); [void]$script:procs.Add((Get-Process -Id $late))
     $was = & $prio $late; $r = Invoke-Watchdog $port 'OCUT no such task'; Check 'a program it started since: at the next run' ($was -ne $normal -and (& $prio $late) -eq $normal -and $r.Log -notmatch 'SPEED') "$was -> $(& $prio $late) $($r.Log)"
 
-    # Down, and it comes back while the watchdog is still there: at full speed from then on
+    # Down, and it comes back while the watchdog is still there: at full speed from then on. The start file shows that OpenClaw is
+    # set up here: with neither that nor a task, the watchdog would only wait for its setup.
+    Set-Content "$h\.openclaw\gateway.cmd" '@rem a gateway that was set up'
     Stop-Process -Id $mine -Force; Set-WatchdogState; $env:OCUT_LATE = '90000'; Start-Sleep -Milliseconds 500; $l = @(Get-Content $script:wdLog).Count
     $x = Start-Process $ThisHost -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$($script:wd)`" -Port $port -GatewayTaskName `"OCUT no such task`" -SlowStartupMin 0 -StallWarnSec 0 -LowDiskGB 0" -PassThru -WindowStyle Hidden; [void]$script:procs.Add($x)
     for ($i = 0; $i -lt 300 -and "$(Get-Content $script:wdLog | Select-Object -Skip $l)" -notmatch 'DOWN: '; $i++) { Start-Sleep -Milliseconds 100 }
     $mine = & $new $port; [void]$x.WaitForExit(60000); $log = "$(Get-Content $script:wdLog | Select-Object -Skip $l)"
     Check 'a gateway that starts just after it was found down gets it at once' ($x.HasExited -and (& $prio $mine) -eq $normal -and $log -match 'SPEED kept at full') "$(& $prio $mine) $log"
+
+    # The watchdog itself, started by Task Scheduler. Nothing answers, so it stays for a minute.
+    Stop-Process -Id $mine -Force; Set-WatchdogState; Start-Sleep -Milliseconds 500; $self = "OCUT speed self $PID"
+    # Task Scheduler gives what it starts the user's real folders, not this test's: they're set first.
+    Set-Content "$h\self.cmd" "@set USERPROFILE=$h", "@set APPDATA=$h\AppData\Roaming", "@set LOCALAPPDATA=$h\AppData\Local", "@`"$ThisHost`" -NoProfile -ExecutionPolicy Bypass -File `"$($script:wd)`" -Port $port -GatewayTaskName `"OCUT no such task`" -SlowStartupMin 0 -StallWarnSec 0 -LowDiskGB 0"
+    New-TestTask $self 'conhost.exe' "--headless cmd.exe /d /c `"$h\self.cmd`""
+    Start-ScheduledTask -TaskName $self; $is = 'not seen'; $me = 0
+    for ($i = 0; $i -lt 400 -and $is -ne $normal; $i++) {
+        if (-not $me) { $me = [int]"0$(@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" | Where-Object { "$($_.CommandLine)" -match '-Port \d+ -GatewayTaskName' -and "$($_.CommandLine)".Contains($script:wd) })[0].ProcessId)" }
+        if ($me) { try { $is = & $prio $me } catch { break } }; Start-Sleep -Milliseconds 200
+    }
+    Check 'the watchdog runs at full speed itself' ($is -eq $normal) $is; if ($me) { $x = Get-Process -Id $me -ErrorAction SilentlyContinue; if ($x) { [void]$x.WaitForExit(90000) } }
+
+    # Its compiled part is kept, one for each PowerShell; a damaged one is replaced. ($older: as if the last run was 5 minutes ago)
+    $older = { $f = "$h\.openclaw\logs\cpu-snapshot.csv"; $l = [IO.File]::ReadAllLines($f); $p = $l[0].Split(','); $p[0] = "$([long]$p[0] - 3000000000)"; $l[0] = $p -join ','; [IO.File]::WriteAllLines($f, $l) }
+    $cache = "$h\.openclaw\cache\upgrade-tool"; $dll = @(Get-ChildItem $cache -Filter "watchdog-$($PSVersionTable.PSVersion.Major)-*.dll"); Check 'its compiled part is kept' ($dll.Count -eq 1 -and @(Get-ChildItem $cache -Filter 'new-*').Count -eq 0) "$(Get-ChildItem $cache)"
+    [void](Start-Server $port); $r = Invoke-Watchdog $port; & $older; $r = Invoke-Watchdog $port; $load = @(Get-Content "$h\.openclaw\logs\pc-load.csv"); Check 'how busy the PC was is recorded' ($load[0] -eq 'time,busyPercent' -and $load[-1] -match '^\d{4}-\d\d-\d\dT\d\d:\d\d,\d{1,3}$') ($load[-1])
+    Set-Content $dll[0].FullName 'damaged'; $n = $load.Count; & $older; $r = Invoke-Watchdog $port; Check 'a damaged one does no harm' ($r.Log -notmatch 'CPU check failed' -and @(Get-Content "$h\.openclaw\logs\pc-load.csv").Count -eq $n + 1) $r.Log
+    $r = Invoke-Watchdog $port; Check 'and is replaced' ((Get-Item $dll[0].FullName).Length -gt 5000 -and $r.Log -notmatch 'CPU check failed') $r.Log
 }

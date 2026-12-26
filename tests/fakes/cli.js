@@ -7,6 +7,8 @@ const a = process.argv.slice(2), mode = process.env.FAKE_MODE || '', mode2 = pro
 if (a[0] === 'backup' && a[1] === 'create') {
   fs.writeFileSync(path.join(process.env.USERPROFILE, 'backup-args.txt'), a.join(' '));
   process.stderr.write('openclaw: Retrying with "node" (managed Gateway service).\nBackup progress: stage=plan phase=start\n');
+  // With a slow doctor the backup takes its time too: steps under a second aren't listed in the tool's summary.
+  if (mode2 === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
   if (mode === 'fail') { console.log(JSON.stringify({ ok: false, error: { type: 'cli_error', message: 'Invalid config at C:\\x\\openclaw.json: "unexpected" token' } }, null, 2)); process.exit(1); }
   const p2 = n => String(n).padStart(2, '0'), d = new Date();
   const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T${p2(d.getHours())}-${p2(d.getMinutes())}-${p2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}-06-00`;

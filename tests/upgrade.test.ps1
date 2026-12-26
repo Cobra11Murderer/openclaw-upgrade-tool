@@ -16,7 +16,7 @@ Invoke-Tests {
     Check "doctor's lines show as they come" ($first -and $second -and $script:when[$second] - $script:when[$first] -ge 8) "$($script:when[$first]) / $($script:when[$second])"
     Check 'and where it was quiet is said' ($o -match "openclaw doctor --fix took (\d\d s|\d+m \d\ds)\. Longest without a word: (\d\d s|\d+m \d\ds) before 'o Doctor changes") $o
     Check 'and once only' (([regex]::Matches($o, 'Moved the database')).Count -eq 1)
-    Check 'where the time went, and how long it was offline' ($o -match 'Where the time went: backup .*doctor --fix (\d\d s|\d+m \d\ds)' -and $o -match '__OFFLINE__:\S') $o
+    Check 'where the time went, and how long it was offline' ($o -match 'Where the time went: backup .*doctor --fix (\d\d s|\d+m \d\ds)' -and $o -notmatch 'Where the time went:[^\r\n]* 0 s' -and $o -match '__OFFLINE__:\S') $o
 
     Check 'a watchdog that does not know better is switched off meanwhile' ((Get-Content "$h\at-work.txt") -eq 'nothing')
     Copy-Script 'gateway-watchdog.ps1' "$oc\gateway-watchdog.ps1"; $o = Upgrade '2026.12.16'

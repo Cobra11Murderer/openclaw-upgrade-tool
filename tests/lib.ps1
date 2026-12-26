@@ -134,6 +134,7 @@ function Invoke-Watchdog([int]$Port, [string]$Task = 'OCUT no such task', [strin
     if ($More -notmatch 'SlowProbeSec') { $a += ' -SlowProbeSec 1' }
     if ($More -notmatch 'ChannelEveryMin') { $a += ' -ChannelEveryMin 0' }
     if ($More -notmatch 'JobEveryMin') { $a += ' -JobEveryMin 0' }
+    if ($More -notmatch 'SecurityEveryHours') { $a += ' -SecurityEveryHours 0' }
     $x = Start-Process $ThisHost -ArgumentList $a -PassThru -WindowStyle Hidden; if (-not $x.WaitForExit(180000)) { Stop-Process -Id $x.Id -Force; throw 'the watchdog run hung' }
     [pscustomobject]@{ Log = (@(Get-Content -LiteralPath $script:wdLog | Select-Object -Skip $l) -join "`n"); Posts = (@(Get-Content -LiteralPath $script:posts -ErrorAction SilentlyContinue | Select-Object -Skip $p) -join "`n") }
 }
@@ -162,6 +163,32 @@ function New-FakeSite([int]$Port, [string]$Version, [string]$OpenClaw = '2026.12
     [void]$script:procs.Add((Start-Process $NodeExe -ArgumentList "`"$Fakes\site.js`"", $Port, "`"$s`"" -PassThru -WindowStyle Hidden))
     for ($i = 0; $i -lt 100; $i++) { if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { return $s }; Start-Sleep -Milliseconds 100 }
     throw "nothing listens on port $Port"
+}
+# A stand-in for where known security holes are looked up: GitHub, npm and nodejs.org. All of them made up.
+function New-HoleSite([int]$Port) {
+    $s = "$Root\holes"; Remove-Folder $s; New-Item -ItemType Directory -Force "$s\gh\repos\openclaw\openclaw", "$s\npm\-\npm\v1\security\advisories", "$s\npm\openclaw", "$s\npm\@openclaw", "$s\node\dist" | Out-Null
+    $gh = { param($Id, $Severity, $Title, $Day, $Vulns) @{ ghsa_id = $Id; severity = $Severity; summary = $Title; published_at = "${Day}T10:00:00Z"; vulnerabilities = @($Vulns | ForEach-Object { @{ package = @{ ecosystem = $_[0]; name = $_[1] }; vulnerable_version_range = $_[2]; patched_versions = $_[3] } }) } }
+    # The first is fixed in two lines of releases, the second only in the newest, the third in no release yet.
+    Save-Json @((& $gh 'GHSA-aaaa-1111-aaaa' 'high' "Example one`n of a hole" '2026-12-10' @(@('npm', 'openclaw', '>= 2026.9.2, < 2026.11.35', '2026.11.35'), @('npm', 'openclaw', '>= 2026.12.1, < 2026.12.17', '2026.12.17')))
+        (& $gh 'GHSA-bbbb-2222-bbbb' 'medium' 'Example two' '2026-12-12' @(, @('npm', 'openclaw', '< 2026.12.19', '2026.12.19')))
+        (& $gh 'GHSA-cccc-3333-cccc' 'low' 'Example three' '2026-12-14' @(, @('npm', 'openclaw', '<= 2026.12.19', '')))
+        (& $gh 'GHSA-dddd-4444-dddd' 'moderate' 'Example of a plugin' '2026-12-15' @(@('npm', '@openclaw/discord', '< 2026.12.18', '2026.12.18'), @('npm', '@openclaw/slack', '< 2026.12.18', '2026.12.18')))
+        (& $gh 'GHSA-eeee-5555-eeee' 'critical' 'Example on a phone' '2026-12-15' @(, @('other', 'openclaw', '< 2026.12.19', '')))
+        (& $gh 'not an id' 'critical' 'Example without a number' '2026-12-15' @(, @('npm', 'openclaw', '< 2027', '')))) "$s\gh\repos\openclaw\openclaw\security-advisories"
+    # npm has one of those too, and one that's only there.
+    Save-Json @{ openclaw = @(@{ id = 1; url = 'https://github.com/advisories/GHSA-bbbb-2222-bbbb'; title = 'npm words for two'; severity = 'moderate'; vulnerable_versions = '<2026.12.19' }, @{ id = 2; url = 'https://github.com/advisories/GHSA-ffff-6666-ffff'; title = 'Example only npm has'; severity = 'critical'; vulnerable_versions = '>=2026.12.18 <2026.12.19' })
+                  'not asked for' = @(@{ id = 3; url = 'https://github.com/advisories/GHSA-9999-9999-9999'; title = 'Another'; severity = 'high'; vulnerable_versions = '*' }) } "$s\npm\-\npm\v1\security\advisories\bulk"
+    Save-Json @(@{ version = 'v26.16.0'; date = '2026-12-20'; security = $false }, @{ version = 'v26.15.0'; date = '2026-12-07'; security = $true }, @{ version = 'v26.14.2'; date = '2026-12-01'; security = $false }, @{ version = 'v26.13.1'; date = '2026-11-20'; security = $true }, @{ version = 'v24.24.1'; date = '2026-12-07'; security = $true }) "$s\node\dist\index.json"
+    foreach ($v in '2026.11.35', '2026.12.16', '2026.12.17', '2026.12.18', '2026.12.19') { Set-Content "$s\npm\openclaw\$v" "{`"name`":`"openclaw`",`"version`":`"$v`"}" -Encoding ASCII }; Copy-Item "$s\npm\openclaw\2026.12.19" "$s\npm\openclaw\latest"; Copy-Item "$s\npm\openclaw\2026.11.35" "$s\npm\openclaw\extended-stable"
+    [void]$script:procs.Add((Start-Process $NodeExe -ArgumentList "`"$Fakes\site.js`"", $Port, "`"$s`"" -PassThru -WindowStyle Hidden))
+    for ($i = 0; $i -lt 100; $i++) { if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { return $s }; Start-Sleep -Milliseconds 100 }
+    throw "nothing listens on port $Port"
+}
+function Use-HoleSite([string]$Text, [int]$Site) { $Text.Replace('https://api.github.com', "http://127.0.0.1:$Site/gh").Replace('https://registry.npmjs.org', "http://127.0.0.1:$Site/npm").Replace('https://nodejs.org', "http://127.0.0.1:$Site/node") }
+# A plugin that came from npm.
+function New-TestPlugin([string]$Name, [string]$Version, [string]$Folder = "$Name-1") {
+    $p = "$env:USERPROFILE\.openclaw\npm\projects\$Folder"; $m = "$p\node_modules\@openclaw\$Name"; New-Item -ItemType Directory -Force $m | Out-Null; Set-Content "$p\package.json" "{`"dependencies`":{`"@openclaw/$Name`":`"x`"}}"
+    Set-Content "$m\openclaw.plugin.json" "{`"id`":`"$Name`",`"name`":`"$Name`"}"; Save-Json @{ name = "@openclaw/$Name"; version = $Version; openclaw = @{ compat = @{ pluginApi = ">=$Version" } } } "$m\package.json"
 }
 # Has a job's text use that site, a port and a watchdog task of the test's, and instead of the user's PATH (and the PC's) one under a key of the test's own.
 $script:regKey = ''

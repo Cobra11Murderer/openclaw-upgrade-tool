@@ -31,7 +31,7 @@ Invoke-Tests {
 
     # Diagnose, with a list of blocked files as Windows writes it (openclaw #222670).
     $script:blocked = @(); $env:FAKE_CONFIG = ''
-    $diag = { $t = (Get-ScriptText 'doctorNotesSrc', 'openClawProcSrc', 'invokeOpenClawCommandSrc', 'speedSrc', 'channelSrc', 'pluginFitSrc', 'diagChecksSrc').Replace('18789', "$port"); $i = $t.IndexOf("`n") + 1
+    $diag = { $t = (Get-ScriptText 'doctorNotesSrc', 'openClawProcSrc', 'invokeOpenClawCommandSrc', 'speedSrc', 'channelSrc', 'pluginFitSrc', 'securitySrc', 'diagResultSrc', 'diagChecksSrc').Replace('18789', "$port") -replace 'https://(api\.github\.com|registry\.npmjs\.org|nodejs\.org)', 'http://127.0.0.1:9'; $i = $t.IndexOf("`n") + 1
         $t = $t.Insert($i, "function Get-WinEvent { $(@($script:blocked | ForEach-Object { "[pscustomobject]@{ TimeCreated = (Get-Date).AddHours(-2); Message = '$_' }" }) -join '; ') }`r`n")
         $ps = [powershell]::Create(); [void]$ps.AddScript($t).AddArgument($task).AddArgument("$h\runs.log"); $o = @($ps.Invoke() | Where-Object { $_.Kind -eq 'diag' }); $ps.Dispose(); $o }
     $row = { param($Id) @($rows | Where-Object { $_.Id -eq $Id }) }; $show = { @($rows | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ' ' }
@@ -50,7 +50,7 @@ Invoke-Tests {
     # OpenClaw's own updater has taken over: npm doesn't reach the gateway any more (openclaw #213334, #212874).
     Check 'an ordinary npm installation is one' (-not (Get-ManagedRelease))
     Set-Content "$oc\gateway.cmd" '@echo off', "`"$NodeExe`" `"$oc\git-install\openclaw-launcher.mjs`" gateway --port 18789"
-    $pre = { $t = (Get-ScriptText 'openClawProcSrc', 'packageSwapSrc', 'upgradeHistorySrc', 'channelSrc', 'pluginFitSrc', 'releaseNotesSrc', 'preflightScriptText').Replace('18789', "$port").Replace('https://registry.npmjs.org', 'http://127.0.0.1:9').Replace('https://api.github.com', 'http://127.0.0.1:9'); Invoke-Job $t @('2026.12.21', "$h\OpenClawBackups", $task) }
+    $pre = { $t = (Get-ScriptText 'openClawProcSrc', 'packageSwapSrc', 'upgradeHistorySrc', 'channelSrc', 'pluginFitSrc', 'securitySrc', 'releaseNotesSrc', 'preflightScriptText').Replace('18789', "$port").Replace('https://registry.npmjs.org', 'http://127.0.0.1:9').Replace('https://api.github.com', 'http://127.0.0.1:9').Replace('https://nodejs.org', 'http://127.0.0.1:9'); Invoke-Job $t @('2026.12.21', "$h\OpenClawBackups", $task) }
     $o = & $pre; Check "an upgrade doesn't start there, and says what does" ($o -match '(?m)^__BLOCK__' -and $o -match "OpenClaw's own updater looks after" -and $o -match 'openclaw update') $o
     $rows = @(& $diag); Check 'Diagnose explains it' (@(& $row 'managed').Count -eq 1 -and @(& $row 'managed')[0].Status -eq 'INFO') (& $show)
     Remove-Item "$oc\gateway.cmd"; $o = & $pre; Check 'an ordinary one is let through' ($o -notmatch '__BLOCK__' -and $o -match '__WARN__') $o

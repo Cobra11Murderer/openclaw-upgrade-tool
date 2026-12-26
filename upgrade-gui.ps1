@@ -136,7 +136,7 @@ Add-Type -AssemblyName System.Drawing
 Log "Assemblies loaded"
 
 # --- Build the window -------------------------------------------------------------------
-$toolVersion = "1.23.0"
+$toolVersion = "1.24.0"
 
 # Palette matching app.ico's dark-slate-and-teal badge, used throughout instead of default
 # Windows control colors -- flat buttons with a hover state instead of the stock 3D-beveled
@@ -500,52 +500,61 @@ $form.Controls.Add($sep)
 
 $lblVersionFooter = New-Object System.Windows.Forms.Label
 $lblVersionFooter.Location = New-Object System.Drawing.Point(15, 619)
-$lblVersionFooter.Size = New-Object System.Drawing.Size(50, 20)
+$lblVersionFooter.Size = New-Object System.Drawing.Size(45, 20)
 $lblVersionFooter.Text = "v$toolVersion"
 $lblVersionFooter.ForeColor = [System.Drawing.Color]::Gray
 $lblVersionFooter.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($lblVersionFooter)
 
 $linkAbout = New-Object System.Windows.Forms.LinkLabel
-$linkAbout.Location = New-Object System.Drawing.Point(70, 619)
-$linkAbout.Size = New-Object System.Drawing.Size(37, 20)
+$linkAbout.Location = New-Object System.Drawing.Point(61, 619)
+$linkAbout.Size = New-Object System.Drawing.Size(40, 20)
 $linkAbout.Text = "About"
 $linkAbout.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkAbout)
 
 $linkTour = New-Object System.Windows.Forms.LinkLabel
-$linkTour.Location = New-Object System.Drawing.Point(109, 619)
-$linkTour.Size = New-Object System.Drawing.Size(68, 20)
-$linkTour.Text = "Take a Tour"
+$linkTour.Location = New-Object System.Drawing.Point(102, 619)
+$linkTour.Size = New-Object System.Drawing.Size(32, 20)
+$linkTour.Text = "Tour"
 $linkTour.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkTour)
 
 $linkUptime = New-Object System.Windows.Forms.LinkLabel
 $linkSettings = New-Object System.Windows.Forms.LinkLabel
-$linkSettings.Location = New-Object System.Drawing.Point(180, 619)
-$linkSettings.Size = New-Object System.Drawing.Size(49, 20)
+$linkSettings.Location = New-Object System.Drawing.Point(135, 619)
+$linkSettings.Size = New-Object System.Drawing.Size(50, 20)
 $linkSettings.Text = "Settings"
 $linkSettings.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkSettings)
 
 # Watched OpenClaw issues (Show-WatchedIssues); bold with a count while there's news.
 $linkIssues = New-Object System.Windows.Forms.LinkLabel
-$linkIssues.Location = New-Object System.Drawing.Point(231, 619)
+$linkIssues.Location = New-Object System.Drawing.Point(186, 619)
 $linkIssues.Size = New-Object System.Drawing.Size(56, 20)
 $linkIssues.Text = "Issues"
 $linkIssues.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkIssues)
 
-$linkUptime.Location = New-Object System.Drawing.Point(289, 619)
-$linkUptime.Size = New-Object System.Drawing.Size(106, 20)
+# Security Check; bold with a count while there are known holes (Update-SecurityLink).
+$linkSecurity = New-Object System.Windows.Forms.LinkLabel
+$linkSecurity.Location = New-Object System.Drawing.Point(243, 619)
+$linkSecurity.Size = New-Object System.Drawing.Size(76, 20)
+$linkSecurity.Text = "Security"
+$linkSecurity.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$form.Controls.Add($linkSecurity)
+$toolTip.SetToolTip($linkSecurity, "Known security holes, who else can read OpenClaw's data, and what OpenClaw's own security check says.")
+
+$linkUptime.Location = New-Object System.Drawing.Point(320, 619)
+$linkUptime.Size = New-Object System.Drawing.Size(105, 20)
 $linkUptime.Text = "Uptime history"
 $linkUptime.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $form.Controls.Add($linkUptime)
 $toolTip.SetToolTip($linkUptime, "Gateway uptime and every outage the watchdog has logged, with what caused it.")
 
 $linkCheckUpdate = New-Object System.Windows.Forms.LinkLabel
-$linkCheckUpdate.Location = New-Object System.Drawing.Point(395, 619)
-$linkCheckUpdate.Size = New-Object System.Drawing.Size(140, 20)
+$linkCheckUpdate.Location = New-Object System.Drawing.Point(426, 619)
+$linkCheckUpdate.Size = New-Object System.Drawing.Size(109, 20)
 $linkCheckUpdate.Text = "Check for updates"
 $linkCheckUpdate.TextAlign = "MiddleRight"
 $linkCheckUpdate.Font = New-Object System.Drawing.Font("Segoe UI", 8)
@@ -699,6 +708,7 @@ function Show-Tour {
         @{ Control = $btnDiagnose;     Title = "Diagnose & Fix";   Text = "Something off? This checks for the usual traps on Windows, says in plain words what it found, and offers fixes that ask first." }
         @{ Control = $btnViewCrashes;  Title = "Recent Crashes";   Text = "Browse past crash bundles with their error and slowest startup phases. From here you can also export a diagnostics bundle to share when asking for help." }
         @{ Control = $btnOpenPortal;   Title = "Open Portal";      Text = "Jumps straight to the gateway's own web Control UI, already signed in with a short-lived token -- no manual login." }
+        @{ Control = $linkSecurity;    Title = "Security";         Text = "Known security holes in your OpenClaw, its plugins and Node.js, who else on this PC can read its data, and what OpenClaw's own security check says, in plain words." }
         @{ Control = $linkUptime;      Title = "Uptime";           Text = "How often the gateway was down and why, when it froze, and whether the last upgrade made things better or worse." }
         @{ Control = $linkCheckUpdate; Title = "This tool updates itself too"; Text = "Click here anytime to check whether a newer version of this upgrade tool is out." }
     )
@@ -2072,7 +2082,7 @@ function Request-ToolUpdateInstall {
     if ($answer -eq [System.Windows.Forms.DialogResult]::No) { Start-Process $rel.Page; return }
     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     $linkCheckUpdate.Enabled = $false
-    $linkCheckUpdate.Text = "Downloading v$($rel.Tag)..."
+    $linkCheckUpdate.Text = "Downloading..."
     $lblStatus.Text = "Downloading Unofficial Upgrade Tool for OpenClaw v$($rel.Tag)..."
     $lblStatus.ForeColor = $colorText
     $script:toolUpdateMode = 'download'
@@ -2792,6 +2802,144 @@ function Repair-Plugins([string]$Version) {
 }
 '@
 
+# Security holes that are publicly known, and which line of releases this PC goes with. The watchdog has the same
+# functions -- keep them in step (a test compares them).
+$securitySrc = @'
+# OpenClaw's releases as text that sorts in their order: 2026.7.1-beta.2, 2026.7.1, 2026.7.1-2.
+function ConvertTo-VersionKey([string]$v) {
+    if ($v -notmatch '^\s*v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?(?:-([0-9A-Za-z.\-]+))?') { return '' }
+    $n = @([int]$Matches[1], [int]$Matches[2], [int]"0$($Matches[3])"); $t = "$($Matches[4])"; $kind = 5; $m = 0
+    if ($t) { $kind = $(if ($t -match '^\d+$') { 6 } elseif ($t -like 'alpha*') { 1 } elseif ($t -like 'beta*') { 2 } else { 3 }); if ($t -match '(\d{1,9})$') { $m = [int]$Matches[1] } }
+    '{0:d6}.{1:d6}.{2:d6}.{3}.{4:d9}' -f $n[0], $n[1], $n[2], $kind, $m
+}
+function Test-NewerVersion([string]$A, [string]$B) { $x = ConvertTo-VersionKey $A; $y = ConvertTo-VersionKey $B; $x -and $y -and [string]::CompareOrdinal($x, $y) -gt 0 }
+# Is a version in a range like ">= 2026.2.26, < 2026.7.1 || = 2026.7.3"?
+function Test-HoleRange([string]$Range, [string]$Version) {
+    $v = ConvertTo-VersionKey $Version; if (-not $v) { return $false }
+    foreach ($alt in ($Range -split '\|\|')) {
+        if ($alt.Trim() -eq '*') { return $true }
+        $parts = [regex]::Matches($alt, '(>=|<=|<|>|=)?\s*v?(\d+\.\d+[0-9A-Za-z.\-]*)'); if (-not $parts.Count) { continue }
+        $in = $true
+        foreach ($p in $parts) {
+            $d = [string]::CompareOrdinal($v, (ConvertTo-VersionKey $p.Groups[2].Value)); $op = $p.Groups[1].Value
+            if (-not $(if ($op -eq '>=') { $d -ge 0 } elseif ($op -eq '<=') { $d -le 0 } elseif ($op -eq '<') { $d -lt 0 } elseif ($op -eq '>') { $d -gt 0 } else { $d -eq 0 })) { $in = $false; break }
+        }
+        if ($in) { return $true }
+    }
+    $false
+}
+# The plugins that came from npm. A folder with that marker was replaced by a newer one.
+function Get-PluginPackages {
+    $all = @{}
+    foreach ($d in @(Get-ChildItem -LiteralPath "$env:USERPROFILE\.openclaw\npm\projects" -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)) {
+        if (Test-Path -LiteralPath "$($d.FullName)\.openclaw-retained-npm-installs") { continue }
+        try { $deps = ([IO.File]::ReadAllText("$($d.FullName)\package.json") | ConvertFrom-Json).dependencies } catch { continue }
+        foreach ($n in @($deps.PSObject.Properties | ForEach-Object { $_.Name })) {
+            try { $p = [IO.File]::ReadAllText("$($d.FullName)\node_modules\$($n -replace '/', '\')\package.json") | ConvertFrom-Json } catch { continue }
+            if ($p.openclaw -and "$($p.version)" -match '^\d') { $all[$n] = [pscustomobject]@{ Package = $n; Version = "$($p.version)" } }
+        }
+    }
+    @($all.Values | Sort-Object Package)
+}
+function Read-SecurityInfo { try { [IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\upgrade-tool-security.json") | ConvertFrom-Json } catch { $null } }
+# What's publicly known, from two lists that each lack what the other has for a while: OpenClaw's own at GitHub, and
+# npm's. They're told names and version numbers, nothing else. Node.js marks the releases that closed a hole. Kept in
+# a file that the watchdog and this tool share. $null if nothing is known, and nobody could be asked.
+function Update-SecurityInfo([string]$Installed, [string]$Latest = '', [string]$Node = '', [double]$MaxHours = 20, [int]$Sec = 20) {
+    $old = Read-SecurityInfo; $ask = [ordered]@{ openclaw = @(@($Installed, $Latest) | Where-Object { $_ -match '^\d' } | Select-Object -Unique) }
+    if (-not $ask['openclaw'].Count) { return $old }
+    if (-not $Node -and $old -and $old.node) { $Node = "$($old.node.version)" }; $Node = $Node.Trim().TrimStart('v')
+    foreach ($p in @(Get-PluginPackages)) { $ask[$p.Package] = @($p.Version) }
+    $want = @(foreach ($n in @($ask.Keys)) { foreach ($v in $ask[$n]) { "$n@$v" } }) + @($(if ($Node -match '^\d+\.\d+\.\d+$') { "node@$Node" }) | Where-Object { $_ })
+    if ($old -and $old.at) {
+        $age = ((Get-Date) - [datetime]$old.at).TotalHours; if (@($old.from).Count -lt 2) { $MaxHours = [math]::Min($MaxHours, 2) }   # one of the lists didn't answer
+        if ($age -ge 0 -and $age -lt $MaxHours -and -not @($want | Where-Object { $_ -notin @($old.asked) }).Count) { return $old }
+    }
+    $new = @{}; $from = @(); $nodeInfo = $(if ($old -and $old.node -and "$($old.node.version)" -eq $Node) { $old.node })
+    $clean = { param([string]$t) $t = ($t -replace '[\x00-\x20\x7f]+', ' ').Trim(); if ($t.Length -gt 160) { $t.Substring(0, 157) + '...' } else { $t } }
+    $level = { param([string]$s) $(if ($s -eq 'moderate') { 'medium' } elseif ($s -in 'critical', 'high', 'medium', 'low') { $s.ToLower() } else { 'unrated' }) }
+    $id = { param([string]$s) $(if ($s -match 'GHSA(-[0-9a-z]{4}){3}') { $Matches[0] } else { '' }) }
+    $json = { param($Task) $j = $Task.Result | ConvertFrom-Json; @($j | ForEach-Object { $_ }) }   # Windows PowerShell hands over a list as one thing
+    $web = $null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; Add-Type -AssemblyName System.Net.Http
+        $h = New-Object System.Net.Http.HttpClientHandler; $h.AutomaticDecompression = 'GZip, Deflate'
+        $web = New-Object System.Net.Http.HttpClient $h; $web.Timeout = [TimeSpan]::FromSeconds($Sec); [void]$web.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'OpenClawUpgradeTool')
+        # All at once.
+        $body = New-Object System.Net.Http.StringContent (ConvertTo-Json $ask -Compress), ([Text.Encoding]::UTF8), 'application/json'
+        $atGitHub = $web.GetStringAsync('https://api.github.com/repos/openclaw/openclaw/security-advisories?per_page=100')
+        $atNpm = $web.PostAsync('https://registry.npmjs.org/-/npm/v1/security/advisories/bulk', $body)
+        $atNode = $(if ($Node -match '^\d+\.\d+\.\d+$') { $web.GetStringAsync('https://nodejs.org/dist/index.json') })
+        try {
+            foreach ($a in (& $json $atGitHub)) {
+                $g = & $id "$($a.ghsa_id)"; if (-not $g) { continue }
+                foreach ($v in @($a.vulnerabilities)) {
+                    $n = "$($v.package.name)"; if ("$($v.package.ecosystem)" -ne 'npm' -or -not $ask.Contains($n)) { continue }
+                    $fix = @([regex]::Matches("$($v.patched_versions)", '\d+\.\d+[0-9A-Za-z.\-]*') | ForEach-Object { $_.Value }) -join ', '; $k = "$g $n"
+                    # One per line of releases that it was fixed in.
+                    if ($new[$k]) { $new[$k].range += " || $($v.vulnerable_version_range)"; $new[$k].fixed = @(@($new[$k].fixed, $fix) | Where-Object { $_ }) -join ', '; continue }
+                    $day = ''; try { $day = ([datetime]$a.published_at).ToUniversalTime().ToString('yyyy-MM-dd') } catch {}
+                    $new[$k] = [pscustomobject]@{ id = $g; package = $n; severity = (& $level "$($a.severity)"); title = (& $clean "$($a.summary)"); range = "$($v.vulnerable_version_range)"; fixed = $fix; day = $day; from = 'github' }
+                }
+            }
+            $from += 'github'
+        } catch {}
+        try {
+            $r = $atNpm.Result; if (-not $r.IsSuccessStatusCode) { throw "npm: $($r.StatusCode)" }
+            foreach ($p in @(($r.Content.ReadAsStringAsync().Result | ConvertFrom-Json).PSObject.Properties)) {
+                foreach ($a in @($p.Value | Where-Object { $_ })) {
+                    $g = & $id "$($a.url)"; if (-not $g -or -not $ask.Contains($p.Name) -or $new["$g $($p.Name)"]) { continue }
+                    $fix = $(if ("$($a.vulnerable_versions)" -match '<\s*(\d+\.\d+[0-9A-Za-z.\-]*)\s*$') { $Matches[1] } else { '' })
+                    $new["$g $($p.Name)"] = [pscustomobject]@{ id = $g; package = $p.Name; severity = (& $level "$($a.severity)"); title = (& $clean "$($a.title)"); range = "$($a.vulnerable_versions)"; fixed = $fix; day = ''; from = 'npm' }
+                }
+            }
+            $from += 'npm'
+        } catch {}
+        if ($atNode) {
+            try {
+                $me = [version]$Node
+                $best = @((& $json $atNode) | Where-Object { $_.security -eq $true -and "$($_.version)" -match "^v$($me.Major)\.\d+\.\d+$" } | ForEach-Object { [pscustomobject]@{ V = [version]"$($_.version)".Substring(1); Day = "$($_.date)" } } | Where-Object { $_.V -gt $me } | Sort-Object V)[-1]
+                $nodeInfo = [pscustomobject]@{ version = $Node; fixedIn = $(if ($best) { "$($best.V)" } else { '' }); day = $(if ($best) { $best.Day } else { '' }) }
+            } catch {}
+        }
+    } catch {} finally { if ($web) { $web.Dispose() } }
+    if (-not $from) { return $old }
+    # What the list that didn't answer said before still holds.
+    if ($old) { foreach ($x in @($old.list | Where-Object { $_ })) { if ($x.from -notin $from -and $ask.Contains("$($x.package)") -and -not $new["$($x.id) $($x.package)"]) { $new["$($x.id) $($x.package)"] = $x } } }
+    $info = [pscustomobject]@{ at = (Get-Date).ToString('s'); asked = $want; from = $from; list = @($new.Values | Sort-Object day, id -Descending); node = $nodeInfo }
+    $f = "$env:USERPROFILE\.openclaw\upgrade-tool-security.json"; $part = "$f.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try { [IO.File]::WriteAllText($part, (ConvertTo-Json $info -Depth 5)); Move-Item -LiteralPath $part -Destination $f -Force -ErrorAction Stop } catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+    $info
+}
+# The known holes that a version still has, the worst first.
+function Get-Holes($Info, [string]$Version, [string]$Package = 'openclaw') {
+    if (-not $Info) { return }
+    $rank = 'critical', 'high', 'medium', 'low'
+    @($Info.list | Where-Object { $_ -and "$($_.package)" -eq $Package -and (Test-HoleRange "$($_.range)" $Version) } | Sort-Object @{ e = { $i = [array]::IndexOf($rank, "$($_.severity)"); if ($i -lt 0) { 9 } else { $i } } }, @{ e = { "$($_.day)" }; Descending = $true }, @{ e = { "$($_.id)" } })
+}
+# All of them on this PC: OpenClaw's own, and its plugins'.
+function Get-OpenHoles($Info, [string]$Installed) {
+    foreach ($p in @([pscustomobject]@{ Package = 'openclaw'; Version = $Installed }) + @(Get-PluginPackages)) {
+        $in = "$(if ($p.Package -eq 'openclaw') { 'OpenClaw' } else { $p.Package }) $($p.Version)"
+        foreach ($h in @(Get-Holes $Info $p.Version $p.Package)) { $h | Select-Object id, package, severity, title, fixed, day, @{ n = 'in'; e = { $in } } }
+    }
+}
+# "3 known security holes (1 high, 2 medium)"
+function Format-Holes($Holes) {
+    $h = @($Holes | Where-Object { $_ }); $kinds = @(foreach ($s in 'critical', 'high', 'medium', 'low', 'unrated') { $n = @($h | Where-Object { "$($_.severity)" -eq $s }).Count; if ($n) { [pscustomobject]@{ N = $n; S = $s } } })
+    "$($h.Count) known security hole$(if ($h.Count -ne 1) { 's' }) ($(if ($h.Count -eq 1) { $kinds[0].S } else { @($kinds | ForEach-Object { "$($_.N) $($_.S)" }) -join ', ' }))"
+}
+# Which of OpenClaw's releases this PC goes with: the newest ones, or the line that is some weeks behind and only still
+# gets fixes ('extended-stable'). Chosen in this tool's Settings, or else OpenClaw's own setting. Read as text: the
+# file holds secrets, and may have comments, which PowerShell's reader refuses.
+function Get-ReleaseLine([switch]$OpenClaws) {
+    $p = ''; if (-not $OpenClaws) { try { $p = "$(([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json") | ConvertFrom-Json).releases)" } catch {} }
+    if (-not $p) { try { if ([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\openclaw.json") -match '(?m)["'']?\bupdate["'']?\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?["'']?\bchannel["'']?\s*:\s*["'']extended-stable["'']') { $p = 'extended-stable' } } catch {} }
+    if ($p -eq 'extended-stable') { $p } else { 'latest' }
+}
+'@
+. ([scriptblock]::Create($securitySrc))
+
 # Which chat channels (Discord, Telegram, ...) are connected, as the gateway itself records it. A gateway
 # that answers can still have a dead channel, and an upgrade is when that happens. Reading it changes
 # nothing and shows no secrets, but OpenClaw's command takes 5-15 seconds: start it early, read it later.
@@ -2926,7 +3074,7 @@ function Find-OpenClaw {
 # Version checks run off the UI thread: done inline they froze the freshly opened window for
 # ~3s on every launch (openclaw --version plus npm view, back to back). Both commands start at
 # once here, so the wait is the slower of the two rather than their sum.
-$versionScriptText = $openClawProcSrc + $openClawFindSrc + @'
+$versionScriptText = $openClawProcSrc + $openClawFindSrc + $securitySrc + @'
 
 function Start-Cmd([string]$cmdLine) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -2960,7 +3108,8 @@ if ($f.State -ne 'here') {
 }
 $deadline = (Get-Date).AddSeconds(20)
 $cur = Start-Cmd "openclaw --version"
-$latest = Start-Cmd "npm view openclaw version"
+$line = Get-ReleaseLine; "__LINE__:$line"
+$latest = Start-Cmd "npm view openclaw$(if ($line -ne 'latest') { "@$line" }) version"
 "__CUR__:" + (Finish-Cmd $cur $deadline)
 "__LATEST__:" + (Finish-Cmd $latest $deadline)
 '@
@@ -2986,6 +3135,13 @@ function ConvertTo-PlainVersion([string]$text) {
     return $null
 }
 
+# The line of releases this PC goes with (Settings): 'latest', or 'extended-stable', which only gets fixes. The second
+# is some weeks behind, so whoever changes over to it can have a newer OpenClaw than its newest.
+$script:releaseLine = 'latest'; $script:lineVersion = ''
+function Get-LineVersion { "$($script:lineVersion)" }   # for a window's own code, which can't see this file's variables
+function Get-LineName { $(if ($script:releaseLine -eq 'latest') { 'Latest on npm' } else { 'Extended-stable' }) }
+function Get-UpgradeTarget { $(if ($Version -eq 'latest') { $script:releaseLine = Get-ReleaseLine; $script:releaseLine } else { $Version }) }
+
 # Banner: when npm has something newer than what's installed, say so on the Latest line, name the
 # version on the Upgrade button, and offer the release notes; otherwise confirm it's current.
 function Update-UpdateBanner([string]$curText, [string]$latestText) {
@@ -2994,18 +3150,56 @@ function Update-UpdateBanner([string]$curText, [string]$latestText) {
     $script:latestVersion = $null
     if ($curV -and $latestV -and $latestV -gt $curV) {
         $script:latestVersion = "$latestV"
-        $lblLatest.Text = "Latest on npm: $latestV  -- update available"
+        $lblLatest.Text = "$(Get-LineName): $latestV  -- update available"
         $lblLatest.ForeColor = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
         $lblLatest.Font = New-Object System.Drawing.Font($lblLatest.Font, [System.Drawing.FontStyle]::Bold)
         $linkWhatsNew.Visible = $true
         if ($Version -eq "latest") { $btnUpgrade.Text = "&Upgrade to $latestV" }
     } elseif ($curV -and $latestV) {
-        $lblLatest.Text = "Latest on npm: $latestV  (you're up to date)"
+        $lblLatest.Text = "$(Get-LineName): $latestV  $(if ($script:releaseLine -ne 'latest' -and $curV -gt $latestV) { '(yours is newer)' } else { "(you're up to date)" })"
         $lblLatest.ForeColor = [System.Drawing.Color]::Green
         $lblLatest.Font = New-Object System.Drawing.Font($lblLatest.Font, [System.Drawing.FontStyle]::Regular)
         $btnUpgrade.Text = "&Upgrade Now"
     }
 }
+
+# Known security holes, looked up in the background once the versions are known (or taken from what the watchdog
+# found within the last 20 hours). Shown next to the new version, if that closes them, and at the Security link.
+$script:secRun = $null; $script:security = $null
+$secTimer = New-Object System.Windows.Forms.Timer
+$secTimer.Interval = 300
+$secLookupSrc = "param(`$Installed, `$Latest)`r`n" + $securitySrc + @'
+
+$i = Update-SecurityInfo $Installed $Latest; if (-not $i) { return }
+$open = @(Get-OpenHoles $i $Installed); $own = @($open | Where-Object { $_.package -eq 'openclaw' })
+$still = @(Get-Holes $i $Latest | ForEach-Object { "$($_.id)" })
+[pscustomobject]@{ Installed = $Installed; Latest = $Latest; Open = $open; Closes = $(if (Test-NewerVersion $Latest $Installed) { @($own | Where-Object { "$($_.id)" -notin $still }).Count } else { 0 })
+                   Says = $(if ($open) { Format-Holes $open } else { '' }); Node = $(if ($i.node) { "$($i.node.fixedIn)" } else { '' }) }
+'@
+function Start-SecurityLookup([string]$Current, [string]$Latest) {
+    $v = { param([string]$t) $(if ($t -match '\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?') { $Matches[0] } else { '' }) }; $have = & $v $Current
+    if ($script:secRun -or -not $have) { return }
+    $script:secRun = Start-BackgroundScript -ScriptText $secLookupSrc -ArgumentList @($have, (& $v $Latest)); $secTimer.Start()
+}
+function Update-SecurityLink {
+    $s = $script:security; $n = $(if ($s) { @($s.Open).Count + $(if ($s.Node) { 1 } else { 0 }) } else { 0 })
+    $linkSecurity.Text = $(if ($n -gt 99) { "Security (99+)" } elseif ($n) { "Security ($n)" } else { 'Security' }); $linkSecurity.Font = $(if ($n) { $fontFooterBold } else { $linkAbout.Font })
+    $linkSecurity.LinkColor = $(if ($n) { [System.Drawing.Color]::FromArgb(255, 200, 100, 0) } else { $linkAbout.LinkColor })
+    $say = @($(if ($s -and $s.Says) { "OpenClaw here has $($s.Says)." }), $(if ($s -and $s.Node) { "Node.js $($s.Node) closes security holes that yours has." })) | Where-Object { $_ }
+    $toolTip.SetToolTip($linkSecurity, $(if ($say) { "$($say -join ' ') Click to see what they are and what to do." } else { "Known security holes, who else can read OpenClaw's data, and what OpenClaw's own security check says." }))
+    if ($s -and $s.Closes -and $script:latestVersion -and (ConvertTo-PlainVersion $s.Latest) -eq (ConvertTo-PlainVersion $script:latestVersion)) { $lblLatest.Text = "$(Get-LineName): $($script:latestVersion)  -- fixes $($s.Closes) security hole$(if ($s.Closes -ne 1) { 's' })" }
+}
+$secTimer.Add_Tick({
+  try {
+    $r = $script:secRun; if (-not $r) { $secTimer.Stop(); return }; if (-not $r.Async.IsCompleted) { return }
+    $secTimer.Stop(); $script:secRun = $null
+    try { $r.PS.EndInvoke($r.Async) | Out-Null } catch { Log "SECURITY LOOKUP ERROR: $($_.Exception.Message)" }
+    foreach ($e in $r.PS.Streams.Error) { Log "SECURITY LOOKUP ERROR: $e" }
+    if ($r.Output.Count) { $script:security = $r.Output[$r.Output.Count - 1]; Log "Security: OpenClaw $($script:security.Installed): $(if ($script:security.Says) { $script:security.Says } else { 'no known holes' })$(if ($script:security.Closes) { ", $($script:security.Closes) closed by $($script:security.Latest)" })$(if ($script:security.Node) { "; Node.js $($script:security.Node) closes some" })" }
+    else { Log 'Security: nothing known (offline?)' }
+    $r.PS.Dispose(); Update-SecurityLink
+  } catch { Log "SECURITY LOOKUP ERROR: $($_.Exception.Message)"; $script:secRun = $null }
+})
 
 # No OpenClaw yet, or one that hasn't been set up: the main button leads there instead of to an upgrade.
 $script:openClaw = $null; $script:openClawMissing = $false; $script:openClawNew = $false; $script:firstRun = $false
@@ -3051,6 +3245,7 @@ $versionTimer.Add_Tick({
         $s = "$o"
         if ($s -like "__CUR__:*") { $cur = $s.Substring(8) }
         elseif ($s -like "__LATEST__:*") { $latest = $s.Substring(11) }
+        elseif ($s -like "__LINE__:*") { $script:releaseLine = $s.Substring(9) }
     }
     $script:versionRun.PS.Dispose()
     $script:versionRun = $null
@@ -3058,8 +3253,9 @@ $versionTimer.Add_Tick({
     # A command that didn't answer in time (a busy PC): the program's own files say which version it is.
     if (-not $cur -and $script:openClaw -and $script:openClaw.State -eq 'here' -and $script:openClaw.Version) { $cur = "OpenClaw $($script:openClaw.Version)" }
     if (-not $script:openClawMissing) { $lblCurrent.Text = $(if ($cur) { "Current version: $cur" } else { "Current version: (could not detect -- is openclaw on PATH?)" }) }
-    $lblLatest.Text = $(if ($latest) { "Latest on npm: $latest" } else { "Latest on npm: (could not check -- offline?)" })
-    if (-not $script:openClawMissing -and -not $script:openClawNew) { Update-UpdateBanner $cur $latest }
+    $script:lineVersion = $latest
+    $lblLatest.Text = $(if ($latest) { "$(Get-LineName): $latest" } else { "$(Get-LineName): (could not check -- offline?)" })
+    if (-not $script:openClawMissing -and -not $script:openClawNew) { Update-UpdateBanner $cur $latest; Start-SecurityLookup $cur $latest }
     if ($script:firstRun) { Start-FirstRun }
     if ($script:latestVersion) { Send-UpdateNotice 'openclaw' $script:latestVersion (ConvertTo-PlainVersion $cur) }
   } catch {
@@ -3839,7 +4035,7 @@ function Start-AutoUpgrade([bool]$Manual, [bool]$Again = $false) {
         return
     }
     Log "Overnight upgrade: running the pre-flight check$(if ($Manual) { ' (Run now)' })"
-    $script:autoRun = [pscustomobject]@{ Run = (Start-BackgroundScript -ScriptText $preflightScriptText -ArgumentList @('latest', $backupDir, $TaskName)); Manual = $Manual }
+    $script:autoRun = [pscustomobject]@{ Run = (Start-BackgroundScript -ScriptText $preflightScriptText -ArgumentList @((Get-UpgradeTarget), $backupDir, $TaskName)); Manual = $Manual }
     $autoTimer.Start()
 }
 
@@ -3861,7 +4057,7 @@ $autoTimer.Add_Tick({
         Send-Alert 'upgrades' 'Overnight upgrade skipped' "The pre-flight check couldn't finish (installed: $installed, latest: $resolved)."
         return
     }
-    if ($tv -le $iv) { & $say "OpenClaw $installed is the newest release -- nothing to do."; return }
+    if ($tv -le $iv) { & $say $(if ($tv -lt $iv -and $script:releaseLine -ne 'latest') { "OpenClaw $installed is newer than the newest $($script:releaseLine) release ($resolved) -- nothing to do." } else { "OpenClaw $installed is the newest release -- nothing to do." }); return }
     $minAge = [double]$script:cfg.autoUpgradeMinAgeHours
     if ($published -and $minAge -gt 0) {
         $age = ((Get-Date).ToUniversalTime() - $published.ToUniversalTime()).TotalHours
@@ -3894,7 +4090,7 @@ $autoTimer.Add_Tick({
 # Built in a Runspace from the watchdog logs (same parser as Uptime history) and this tool's run
 # log. Saved as Markdown under ~\.openclaw\logs\reports (plus a copy in a folder of your choice,
 # e.g. an Obsidian vault), announced with a notification, and sent to Discord as a summary.
-$reportSrc = "param(`$RunsLog)`r`n" + $uptimeSrc + "`r`n" + $freezeSrc + "`r`n" + @'
+$reportSrc = "param(`$RunsLog)`r`n" + $uptimeSrc + "`r`n" + $freezeSrc + "`r`n" + $securitySrc + "`r`n" + @'
 $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
 $now = Get-Date
 $from = $now.AddDays(-7)
@@ -4052,6 +4248,16 @@ try {
     }
 } catch {}
 $md.Add("- **OpenClaw now:** $(if ($installedNow) { $installedNow } else { 'unknown' })")
+# From the watchdog's last look, which is a day old at most while it runs.
+$holes = ''
+try {
+    $sec = Read-SecurityInfo
+    if ($sec -and $installedNow -and @($sec.asked) -contains "openclaw@$installedNow") {
+        $open = @(Get-OpenHoles $sec $installedNow); $nd = $(if ($sec.node -and $sec.node.fixedIn) { "Node.js $($sec.node.fixedIn) closes security holes that $($sec.node.version) has" })
+        $holes = @($(if ($open) { "$(Format-Holes $open), the worst: $($open[0].title) ($($open[0].in)$(if ($open[0].fixed) { ", fixed in $($open[0].fixed)" }))" }), $nd | Where-Object { $_ }) -join '; '
+        $md.Add("- **Security:** $(if ($holes) { $holes } else { "no known holes in OpenClaw$(if ($sec.node) { ', its plugins and Node.js' } else { ' and its plugins' })" }) (as of $(([datetime]$sec.at).ToString('ddd MMM d')))")
+    }
+} catch {}
 if ($n) {
     $md.Add(""); $md.Add("## Causes"); $md.Add("")
     $md.Add("| Cause | Outages | Down |"); $md.Add("|---|---|---|")
@@ -4072,7 +4278,7 @@ if ($versions.Count -or $runs.Count -or $releases.Count -or $cut.Count) {
 }
 $md.Add("")
 $md.Add("*From the watchdog's 5-minute checks (times +-5 min); time the PC was off or asleep isn't counted. Generated $($now.ToString('yyyy-MM-dd HH:mm')) by the Unofficial Upgrade Tool for OpenClaw.*")
-$discord = "$summary`nWatchdog fixes: $fixes ($($ev.stuck) stuck restarts, $($ev.unblocks) unblocks). Struggling episodes: $($ev.struggling).$(if ($lost) { "`nLost channels: $lost." })$(if ($jobs.Count) { "`nScheduled jobs in trouble: $(@($jobs.Keys | ForEach-Object { "$_$(if ($jobs[$_]) { ' (works again)' })" }) -join '; ')." })$(if ($cut.Count) { "`nCut off in the middle: $($cut -join '; ')." })$(if ($versions.Count) { "`nVersion changes: " + ($versions -join '; ') })"
+$discord = "$summary`nWatchdog fixes: $fixes ($($ev.stuck) stuck restarts, $($ev.unblocks) unblocks). Struggling episodes: $($ev.struggling).$(if ($lost) { "`nLost channels: $lost." })$(if ($jobs.Count) { "`nScheduled jobs in trouble: $(@($jobs.Keys | ForEach-Object { "$_$(if ($jobs[$_]) { ' (works again)' })" }) -join '; ')." })$(if ($cut.Count) { "`nCut off in the middle: $($cut -join '; ')." })$(if ($holes) { "`nSecurity: $holes." })$(if ($versions.Count) { "`nVersion changes: " + ($versions -join '; ') })"
 [pscustomobject]@{ Markdown = ($md -join "`r`n"); Summary = $summary; Discord = $discord; Percent = $week.Percent }
 '@
 
@@ -4148,8 +4354,8 @@ $scheduleTimer.Add_Tick({
 # task command line overrides it).
 $watchdogPrefsFile = Join-Path $env:USERPROFILE '.openclaw\upgrade-tool-watchdog.json'
 function Get-WatchdogPrefs {
-    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10; fullSpeed = $false; checkChannels = $true }
-    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.checkChannels) { $p.checkChannels = [bool]$j.checkChannels }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB }; if ($null -ne $j.fullSpeed) { $p.fullSpeed = [bool]$j.fullSpeed } } catch {}
+    $p = [ordered]@{ preemptRestart = $false; preemptAfterMin = 20; lowDiskGB = 10; fullSpeed = $false; checkChannels = $true; releases = '' }
+    try { $j = Get-Content $watchdogPrefsFile -Raw -ErrorAction Stop | ConvertFrom-Json; if ($null -ne $j.preemptRestart) { $p.preemptRestart = [bool]$j.preemptRestart }; if ($j.preemptAfterMin) { $p.preemptAfterMin = [int]$j.preemptAfterMin }; if ($null -ne $j.checkChannels) { $p.checkChannels = [bool]$j.checkChannels }; if ($null -ne $j.lowDiskGB) { $p.lowDiskGB = [int]$j.lowDiskGB }; if ($null -ne $j.fullSpeed) { $p.fullSpeed = [bool]$j.fullSpeed }; if ("$($j.releases)" -in 'latest', 'extended-stable') { $p.releases = "$($j.releases)" } } catch {}
     $p
 }
 function Save-WatchdogPrefs($p) { ($p | ConvertTo-Json) | Set-Content -Path $watchdogPrefsFile -Encoding ASCII }
@@ -4180,7 +4386,14 @@ function Show-SettingsDialog {
     $g1 = & $mk GroupBox $dlg 12 8 560 100 "General"
     $chkStartup = & $mk CheckBox $g1 12 22 530 22 "Start with Windows, hidden in the tray (no UAC prompt at logon)"
     $chkTray = & $mk CheckBox $g1 12 46 530 22 "Keep running in the tray when the window is closed"
-    $chkNotify = & $mk CheckBox $g1 12 70 530 22 "Notify me about new OpenClaw and tool versions"
+    $chkNotify = & $mk CheckBox $g1 12 70 215 22 "Notify me about new versions"
+    $lblLine = & $mk Label $g1 236 73 122 18 "OpenClaw's releases:"
+    $cmbLine = & $mk ComboBox $g1 360 69 188 22 $null
+    $cmbLine.DropDownStyle = "DropDownList"
+    [void]$cmbLine.Items.Add('The newest'); [void]$cmbLine.Items.Add('Extended-stable, only fixes')
+    $lineWas = Get-ReleaseLine; $cmbLine.SelectedIndex = $(if ($lineWas -eq 'latest') { 0 } else { 1 })
+    $tipLine = New-Object System.Windows.Forms.ToolTip; $tipLine.AutoPopDelay = 30000
+    $tipLine.SetToolTip($cmbLine, "Which releases of OpenClaw this tool and the watchdog go with.`nThe newest: everything new, several times a month.`nExtended-stable: OpenClaw's calmer line. It stays with an earlier month's release and only gets fixes for it.`nIf your OpenClaw is newer than that, nothing happens until extended-stable has passed it.")
     $chkStartup.Checked = (Get-StartupTaskEnabled)
     $chkTray.Checked = $script:trayMode
     $chkNotify.Checked = $script:updateNotify
@@ -4216,7 +4429,7 @@ function Show-SettingsDialog {
     $lblHookState = & $mk Label $g3 110 46 440 18 $(if ($alertCfg.Webhook) { "A webhook is saved (encrypted for your Windows account). Paste a new one to replace it." } else { "Not set up. Discord: Server Settings > Integrations > Webhooks > New > Copy URL." })
     $lblHookState.ForeColor = $gray; $lblHookState.Font = $small
     $evDefs = @(@('down', 'Gateway down'), @('recovered', 'Back up'), @('autofix', 'Watchdog fixes'), @('struggling', 'Struggling'),
-                @('slowstart', 'Slow start-ups'), @('upgrades', 'New versions'), @('impact', 'Upgrade results'), @('report', 'Weekly report'),
+                @('slowstart', 'Slow start-ups'), @('upgrades', 'Versions, security'), @('impact', 'Upgrade results'), @('report', 'Weekly report'),
                 @('issues', 'Watched issues'), @('backup', 'Backup trouble'), @('disk', 'Low disk space'), @('channels', 'Channels and jobs'))
     $evChecks = @{}
     for ($i = 0; $i -lt $evDefs.Count; $i++) {
@@ -4354,9 +4567,12 @@ function Show-SettingsDialog {
             $hook = $(if ($txtHook.Text.Trim()) { Protect-Webhook $txtHook.Text.Trim() } elseif ($btnRemove.Tag -eq 'remove') { '' } else { $alertCfg.Webhook })
             Save-AlertConfig $hook $events
             if ($chkStartup.Checked -ne (Get-StartupTaskEnabled)) { Set-StartupTask $chkStartup.Checked }
-            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value; fullSpeed = (Get-WatchdogPrefs).fullSpeed; checkChannels = $chkChannels.Checked })
+            # The same as in OpenClaw's own settings: then it goes on following those.
+            $line = $(if ($cmbLine.SelectedIndex -eq 1) { 'extended-stable' } else { 'latest' })
+            Save-WatchdogPrefs ([ordered]@{ preemptRestart = $chkPreempt.Checked; preemptAfterMin = [int]$numPreempt.Value; lowDiskGB = [int]$numDisk.Value; fullSpeed = (Get-WatchdogPrefs).fullSpeed; checkChannels = $chkChannels.Checked; releases = $(if ($line -eq (Get-ReleaseLine -OpenClaws)) { '' } else { $line }) })
             if ($script:trayMode) { $notifyIcon.Visible = $true }
-            Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min, low disk under $([int]$numDisk.Value) GB)"
+            Log "Settings saved (overnight=$($script:cfg.autoUpgrade) at $($script:cfg.autoUpgradeHour), report=$($script:cfg.weeklyReport) $($script:cfg.reportDay) $($script:cfg.reportHour), webhook=$([bool]$hook), early restart=$($chkPreempt.Checked) after $([int]$numPreempt.Value) min, low disk under $([int]$numDisk.Value) GB, releases=$line)"
+            if ($line -ne $lineWas) { Start-VersionCheck }
         } catch {
             Log "SETTINGS SAVE ERROR: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Couldn't save every setting:`n`n$($_.Exception.Message)", "Settings", "OK", "Warning") | Out-Null
@@ -5544,7 +5760,7 @@ function Format-NotesForDisplay([string]$Text) {
 }
 '@
 
-$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + $packageSwapSrc + $upgradeHistorySrc + $channelSrc + $pluginFitSrc + $releaseNotesSrc + @'
+$preflightScriptText = "param(`$Target, `$BackupDir, `$TaskName)`r`n" + $openClawProcSrc + $packageSwapSrc + $upgradeHistorySrc + $channelSrc + $pluginFitSrc + $securitySrc + $releaseNotesSrc + @'
 
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -5557,7 +5773,7 @@ $notesCache = @{}
 $installed = $null
 try { $installed = "$((Get-Content "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw | ConvertFrom-Json).version)" } catch {}
 $resolved = $Target
-if ($Target -eq 'latest') { try { $resolved = "$((Get-Json 'https://registry.npmjs.org/openclaw/latest').version)" } catch { $resolved = $null } }
+if ($Target -in 'latest', 'extended-stable') { try { $resolved = "$((Get-Json "https://registry.npmjs.org/openclaw/$Target").version)" } catch { $resolved = $null } }
 "__TARGET__:$resolved|$installed"
 $tv = Get-PlainVersion $resolved
 $iv = Get-PlainVersion $installed
@@ -5602,6 +5818,23 @@ if ($tv -and $iv) {
         $use = Get-UsualOffline
         if ($use) { "  --  offline time: $(Format-Took $use.Last) in the last upgrade$(if ($use.Count -gt 1) { ", $(Format-Took $use.Min) to $(Format-Took $use.Max) in the last $($use.Count)" })" }
     }
+}
+
+# Known security holes. One that only the version to come has is a reason to think twice; one that no release has
+# closed yet isn't, and mustn't keep overnight upgrades from the fixes for others.
+if ($resolved -match '^\d' -and $installed) {
+    $sec = Update-SecurityInfo $installed $resolved '' 12 10
+    if ($sec -and @($sec.asked) -contains "openclaw@$resolved") {
+        $now = @(Get-Holes $sec $installed); $then = @(Get-Holes $sec $resolved)
+        $closed = @($now | Where-Object { $_.id -notin @($then.id) }); $extra = @($then | Where-Object { $_.id -notin @($now.id) })
+        $list = { param($Holes) foreach ($x in @($Holes | Select-Object -First 3)) { "        $($x.title) ($($x.severity)$(if ($x.fixed) { ", fixed in $($x.fixed)" }))" }; if (@($Holes).Count -gt 3) { "        ... and $(@($Holes).Count - 3) more" } }
+        if ($closed) { "  ok  closes $(Format-Holes $closed):"; & $list $closed }
+        if ($extra) {
+            $m = "$resolved has $(Format-Holes $extra) that $installed doesn't have:"
+            if ($tv -lt $iv -or @($extra | Where-Object { "$($_.severity)" -in 'critical', 'high' })) { Warn $m } else { "  --  $m" }; & $list $extra
+        } elseif ($then) { "  --  $(Format-Holes $then) $(if ($then.Count -eq 1) { 'is' } else { 'are' }) still open in $resolved too" }
+        elseif (-not $closed) { "  ok  no known security holes in $resolved" }
+    } else { "  --  couldn't look up known security holes" }
 }
 
 # Plugins installed from npm (bundled ones ship inside openclaw itself and move with it).
@@ -6019,10 +6252,10 @@ function ConvertTo-DoctorNote([string]$Title, [string[]]$Lines, [int]$Wide) {
 # Notes the user doesn't want to be reminded of. Kept as a fingerprint of their text, so one that says something else
 # (another job, say) shows up again.
 function Get-NoteId([string]$Key) { $h = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($Key))) -replace '-', '').Substring(0, 24).ToLower() } finally { $h.Dispose() } }
-function Get-HiddenNotes([string]$RunsLog) { try { @((Get-Content -LiteralPath (Join-Path (Split-Path $RunsLog) 'doctor-notes-hidden.json') -Raw -ErrorAction Stop | ConvertFrom-Json) | ForEach-Object { "$_" }) } catch {} }
-function Set-HiddenNote([string]$RunsLog, [string]$Key, [bool]$Hide) {
-    $id = Get-NoteId $Key; $all = @(@(Get-HiddenNotes $RunsLog) | Where-Object { $_ -and $_ -ne $id }); if ($Hide) { $all += $id }
-    [IO.File]::WriteAllText((Join-Path (Split-Path $RunsLog) 'doctor-notes-hidden.json'), (ConvertTo-Json -InputObject @($all) -Compress))
+function Get-HiddenNotes([string]$RunsLog, [string]$File = 'doctor-notes-hidden.json') { try { @((Get-Content -LiteralPath (Join-Path (Split-Path $RunsLog) $File) -Raw -ErrorAction Stop | ConvertFrom-Json) | ForEach-Object { "$_" }) } catch {} }
+function Set-HiddenNote([string]$RunsLog, [string]$Key, [bool]$Hide, [string]$File = 'doctor-notes-hidden.json') {
+    $id = Get-NoteId $Key; $all = @(@(Get-HiddenNotes $RunsLog $File) | Where-Object { $_ -and $_ -ne $id }); if ($Hide) { $all += $id }
+    [IO.File]::WriteAllText((Join-Path (Split-Path $RunsLog) $File), (ConvertTo-Json -InputObject @($all) -Compress))
 }
 # The last run in this tool's log with such boxes. Latest: no other run came after it.
 function Get-LastDoctorNotes([string]$RunsLog) {
@@ -6135,12 +6368,15 @@ function Show-DoctorNotes($Owner = $form) {
 # fill in last. Nothing here changes anything until a Fix button is clicked and confirmed.
 # param() must stay the very first statement of the script text (see the README lesson), so it is
 # prepended here and the shared helper code follows it.
-$diagChecksSrc = "param(`$TaskName, `$RunsLog)`r`n" + $doctorNotesSrc + "`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + "`r`n" + $speedSrc + "`r`n" + $channelSrc + $pluginFitSrc + @'
-
-function New-DiagResult($id, $status, $title, $finding, $detail, $fix = '', $fixText = '', $fixArg = '') {
+# $key: for a finding that can be hidden (Get-NoteId's fingerprint of it).
+$diagResultSrc = @'
+function New-DiagResult($id, $status, $title, $finding, $detail, $fix = '', $fixText = '', $fixArg = '', $key = '') {
     [pscustomobject]@{ Kind = 'diag'; Id = $id; Status = $status; Title = $title; Finding = $finding
-                       Detail = $detail; Fix = $fix; FixText = $fixText; FixArg = "$fixArg" }
+                       Detail = $detail; Fix = $fix; FixText = $fixText; FixArg = "$fixArg"; Key = "$key" }
 }
+
+'@
+$diagChecksSrc = "param(`$TaskName, `$RunsLog)`r`n" + $doctorNotesSrc + "`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + "`r`n" + $speedSrc + "`r`n" + $channelSrc + $pluginFitSrc + $securitySrc + "`r`n" + $diagResultSrc + @'
 function Get-PlainVer([string]$s) { if ($s -match '(\d+)\.(\d+)(?:\.(\d+))?') { [version]("{0}.{1}.{2}" -f $Matches[1], $Matches[2], $(if ($Matches[3]) { $Matches[3] } else { 0 })) } }
 function Test-Port([int]$Port) {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -6369,6 +6605,14 @@ if ($ask) {
     New-DiagResult 'notes' 'INFO' "Doctor's notes" "$($ask.Count) note$(if ($ask.Count -gt 1) { 's' }) worth a look from $($said.What)$(if ($new) { ", $new new" })" "On $($said.At.ToString('MMM d, h:mm tt')), 'openclaw doctor --fix' said:`r`n$(@($ask | ForEach-Object { "- $($_.Short)$(if ($_.New) { ' (new)' })" }) -join "`r`n")" 'ui-notes' "Doctor's Notes"
 }
 
+if ($pkgVer) {
+    $sec = Update-SecurityInfo $pkgVer '' "$nodeVer" 20 10; $holes = @(Get-OpenHoles $sec $pkgVer); $nf = $(if ($sec -and $sec.node) { "$($sec.node.fixedIn)" })
+    $more = 'Security Check shows them one by one and what closes them, who else can read OpenClaw''s data, and what OpenClaw''s own security check says.'
+    if ($holes) { New-DiagResult 'security' $(if (@($holes | Where-Object { "$($_.severity)" -in 'critical', 'high' })) { 'FAIL' } else { 'WARN' }) 'Security' "$(Join-Names @($holes | ForEach-Object { $_.in } | Select-Object -Unique)): $(Format-Holes $holes)" $more 'ui-security' 'Security Check...' }
+    elseif ($nf) { New-DiagResult 'security' 'WARN' 'Security' "Node.js $nf closes security holes that yours ($nodeVer) has" $more 'ui-security' 'Security Check...' }
+    elseif ($sec -and @($sec.asked) -contains "openclaw@$pkgVer") { New-DiagResult 'security' 'OK' 'Security' 'No known security holes in OpenClaw, its plugins and Node.js' $more.Replace('them one by one and what closes them, who', 'more: who') 'ui-security' 'Security Check...' }
+}
+
 $jam = Get-PcJam
 if ($jam) { New-DiagResult 'jam' 'WARN' 'PC load' "This PC is overloaded right now: $($jam.Waiting) threads are waiting for a processor." "$(if ($jam.Top) { "Busiest: $(Join-Names $jam.Top). " })Programs in the background share a few slow cores, so this happens even when most of the processor looks free.`r`n`r`nUntil it's over, OpenClaw answers slowly, an upgrade can take several times as long, and even these checks take minutes. Nothing to repair: wait for the other work to finish, or do it at another time." }
 
@@ -6427,8 +6671,165 @@ if ($shim) {
 }
 '@
 
+# --- Security Check --------------------------------------------------------------------------------
+$folderAccessSrc = @'
+# Who can get into a folder, besides the user, Windows itself and administrators: one entry per account or group.
+# Wide: that's everybody on this PC, or nearly.
+function Get-OtherReaders([string]$Path) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $all = [ordered]@{}; $no = @{}
+    $rules = @((Get-Acl -LiteralPath $Path -ErrorAction Stop).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    foreach ($r in $rules) {
+        $sid = $r.IdentityReference.Value; if ($sid -in $me, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-3-4' -or $sid -like 'S-1-5-80-*') { continue }
+        $x = [int64][int]$r.FileSystemRights -band 0xFFFFFFFFL; $read = ($x -band 0x90000001L) -ne 0; $write = ($x -band 0x500D0046L) -ne 0
+        if ("$($r.AccessControlType)" -eq 'Deny') { if ($read) { $no[$sid] = $true }; continue }; if (-not $read -and -not $write) { continue }
+        if ($all.Contains($sid)) { $o = $all[$sid]; $o.Read = $o.Read -or $read; $o.Write = $o.Write -or $write; $o.Inherited = $o.Inherited -or $r.IsInherited; continue }
+        # Without a name, it's an account that was removed: nobody can use it any more.
+        $name = ''; try { $name = $r.IdentityReference.Translate([Security.Principal.NTAccount]).Value } catch { continue }
+        $all[$sid] = [pscustomobject]@{ Sid = $sid; Name = ($name -replace '^.*\\', ''); Read = $read; Write = $write; Inherited = [bool]$r.IsInherited
+                                        Wide = $sid -in 'S-1-1-0', 'S-1-2-0', 'S-1-5-2', 'S-1-5-4', 'S-1-5-7', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546' -or $sid -match '^S-1-5-21-.*-51[34]$' }
+    }
+    foreach ($sid in @($all.Keys)) { if (-not $no[$sid]) { $all[$sid] } }
+}
+
+'@
+# OpenClaw's own check ('openclaw security audit', which only reads) says a lot in the words of those who built it. What
+# most people get to see, in plain words. As: what it's worth here, if that's less than it says.
+$auditWordsSrc = @'
+$auditWords = @(
+    @{ Is = '^gateway\.(bind_no_auth|loopback_no_auth|http\.no_auth)'; Title = 'Gateway sign-in'; Short = 'The gateway lets in whoever reaches it, without asking for a token.'; Means = "Whoever gets in can have agents run commands on this PC. 'openclaw doctor' can set up a token." }
+    @{ Is = '^gateway\.(token|password)_'; Title = 'Gateway sign-in'; Short = "The gateway's token or password is too easy to guess."; Means = 'Set a long one, made up by a program. This also signs out what uses the old one.' }
+    @{ Is = '^gateway\.tailscale_funnel'; Title = 'Reachable'; Short = 'The whole internet can reach the gateway (Tailscale Funnel).'; Means = "Its token is all that's in between. Unless you need that, let only your own devices in:  openclaw config set gateway.tailscale.mode serve" }
+    @{ Is = '^gateway\.tailscale_serve'; Title = 'Reachable'; Short = 'Your devices in Tailscale can reach the gateway.'; Means = "That's what Tailscale Serve is for, and nothing is wrong with it. Anyone you let into your Tailscale network gets that far too, and still needs the gateway's token." }
+    @{ Is = '^gateway\.trusted_proxies_missing'; As = 'INFO'; Title = 'Web proxy'; Short = 'Only matters if you put a web proxy of your own in front of the gateway.'; Means = "If you do (nginx or Caddy, say), OpenClaw has to know its address: gateway.trustedProxies. Without one there's nothing to do." }
+    @{ Is = '^gateway\.control_ui\.'; Title = 'Portal'; Short = "Other web pages could use the gateway's Portal in your name."; Means = 'The setting gateway.controlUi.allowedOrigins says from which addresses the Portal may be used.' }
+    @{ Is = '^security\.trust_model\.multi_user'; Title = 'Who gives orders'; Short = 'It looks as if more than one person can give OpenClaw orders.'; Means = "OpenClaw is made for one person. It also listens in group channels here, and whoever may write there can have it do what you could do on this PC: run programs, read files. That's fine if it's only you, or people you'd trust that far. If not, take them out of the channel's list, or have agents work in a sandbox." }
+    @{ Is = '^security\.trust_model\.'; Title = 'Who gives orders'; Short = ''; Means = 'About who shares a conversation with whom. It matters once others than you write to OpenClaw.' }
+    @{ Is = '^security\.exposure\.'; Title = 'Open to others'; Short = 'People in open chats or groups can reach powerful tools.'; Means = 'Somebody you don''t know could have your agents run commands or change files. Let in only people you name (the channel''s allowFrom list), or take the tools away for groups.' }
+    @{ Is = '^channels\..*\.dm\.open'; Title = 'Open to others'; Short = 'Anybody can write to OpenClaw directly, and it answers.'; Means = 'The setting dmPolicy of that channel is "open". With "pairing", which is the usual one, somebody new has to be let in by you first.' }
+    @{ Is = '^channels\..*\.group\.open'; Title = 'Open to others'; Short = 'Everybody in its groups can give OpenClaw orders.'; Means = 'The setting groupPolicy of that channel is "open". With "allowlist", only the groups and people you name get through.' }
+    @{ Is = '^tools\.exec\.security_full'; Title = 'Running commands'; Short = 'Agents can run any command on this PC without asking you.'; Means = "Handy, but it also goes for what somebody hides in a web page or a message that an agent reads. The setting tools.exec.security can make it ask." }
+    @{ Is = '^tools\.elevated\..*wildcard'; Title = 'Running commands'; Short = 'Every sender may use commands with raised rights.'; Means = 'Name the people instead of "*" in tools.elevated.allowFrom.' }
+    @{ Is = '^models\.small_params'; Title = 'Small model'; Short = 'A small model has powerful tools here.'; Means = "Small models are easier to talk into things by text that they read, on a web page, say. Give them fewer tools, or have them work in a sandbox." }
+    @{ Is = '^(plugins|hooks)\.installs_unpinned'; As = 'INFO'; Title = 'Plugin versions'; Short = 'Plugins get newer versions by themselves, along with OpenClaw.'; Means = "That's how it's meant to be, and this tool updates them that way. OpenClaw mentions it because a fixed version would be safer if somebody slipped bad code into a new one." }
+    @{ Is = '^plugins\..*allow'; Title = 'Plugins'; Short = ''; Means = 'The setting plugins.allow is the list of plugins that OpenClaw may load.' }
+    @{ Is = '^runtime\.node_security_patch'; Title = 'Node.js'; Short = 'The Node.js here lacks a security update.'; Means = 'Click the Node version in the main window to update it.' }
+    @{ Is = '^fs\.synced_dir'; Title = 'Synced folder'; Short = "OpenClaw's data is in a folder that's synced to a cloud."; Means = 'Its tokens and chats go there too, and syncing can damage its databases while it runs.' }
+    @{ Is = '^config\.insecure_or_dangerous'; Title = 'Settings'; Short = 'A setting that switches off a protection is on.'; Means = 'Such settings are meant for a short test.' }
+    @{ Is = '^config\.secrets\.'; Title = 'Settings'; Short = 'A password or token is written in the settings file itself.'; Means = "Who can read the file has it. OpenClaw can also take it from Windows' environment, or from its secrets store." }
+)
+# One row for each kind of finding. Folder rights are looked at by this tool itself: $FoldersOpen, and OpenClaw's lines
+# about the same thing are left out.
+function ConvertFrom-SecurityAudit([string]$Text, [string[]]$Hidden, [bool]$FoldersOpen, [bool]$NodeOld) {
+    try { $j = $Text.Substring($Text.IndexOf('{')) | ConvertFrom-Json } catch { return $null }
+    if (-not $j.PSObject.Properties['findings']) { return $null }
+    $rows = foreach ($g in @($j.findings | Where-Object { $_ -and "$($_.checkId)" -notlike 'summary.*' } | Group-Object checkId)) {
+        if (($FoldersOpen -and $g.Name -match '^fs\..*perms_') -or ($NodeOld -and $g.Name -like 'runtime.node*')) { continue }
+        $f = $g.Group[0]; $w = @($auditWords | Where-Object { $g.Name -match $_.Is })[0]
+        $own = @($g.Group | ForEach-Object { "$($_.detail)".Trim() } | Where-Object { $_ } | Select-Object -Unique) -join "`n"
+        $st = $(if ("$($f.severity)" -eq 'critical') { 'FAIL' } elseif ("$($f.severity)" -eq 'info') { 'INFO' } elseif ($w -and $w.As) { $w.As } else { 'WARN' })
+        # Which numbers it names changes from run to run; that doesn't make it something else.
+        $key = "$($g.Name)|$own".ToLower() -replace '\d+', '#' -replace '\s+', ' '
+        $short = $(if ($w -and $w.Short) { $w.Short } else { "$($f.title)" }); if ($g.Name -match '^channels\.([^.]+)\.') { $short = "$($Matches[1].Substring(0, 1).ToUpper())$($Matches[1].Substring(1)): $short" }
+        $say = "$(if ($w) { "$($w.Means)`n`n" })OpenClaw's own words: $($f.title)`n$own$(if ("$($f.remediation)") { "`n`nWhat it suggests: $($f.remediation)" })`n`n($($g.Name))"
+        New-DiagResult 'audit' $(if ((Get-NoteId $key) -in $Hidden) { 'HID' } else { $st }) $(if ($w) { $w.Title } else { "OpenClaw's check" }) $short ($say -replace "`r?`n", "`r`n") '' '' '' $key
+    }
+    [pscustomobject]@{ Rows = @($rows) }
+}
+
+'@
+$securityCheckSrc = "param(`$TaskName, `$RunsLog, `$BackupDir, `$Latest)`r`n" + $doctorNotesSrc + "`r`n" + $openClawProcSrc + $channelSrc + $securitySrc + "`r`n" + $diagResultSrc + $folderAccessSrc + $auditWordsSrc + @'
+$ver = ''; try { $ver = "$((Get-Content -LiteralPath "$env:APPDATA\npm\node_modules\openclaw\package.json" -Raw -ErrorAction Stop | ConvertFrom-Json).version)" } catch {}
+$oc = "$env:USERPROFILE\.openclaw"; $nodeExe = Get-GatewayNodePath; if (-not $nodeExe -or -not (Test-Path -LiteralPath $nodeExe)) { $nodeExe = $(try { (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source } catch { '' }) }
+$node = ''; if ($nodeExe) { try { $node = "$(& $nodeExe -v 2>$null)".Trim().TrimStart('v') } catch {} }
+# The slowest part, so it starts first.
+$audit = $null
+if ($ver) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo 'cmd.exe', '/d /c openclaw security audit --json 2>nul'
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    try { $p = [System.Diagnostics.Process]::Start($psi); $audit = [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); End = (New-Object System.Diagnostics.ProcessStartInfo 'taskkill.exe', "/T /F /PID $($p.Id)") }; $audit.End.UseShellExecute = $false; $audit.End.CreateNoWindow = $true } catch {}
+}
+# It ends together with this check, also when the window is closed in the middle. By then PowerShell runs no commands any more, only .NET.
+$done = $false; try {
+
+# --- Known holes
+$list = { param($Holes)
+    @($Holes | Select-Object -First 25 | ForEach-Object { "- $($_.title) ($($_.severity)$(if ($_.day) { ", $($_.day)" }))$(if ($_.fixed) { " Fixed in $($_.fixed)." } else { ' No fixed release is named.' })`r`n   https://github.com/$(if ($_.from -ne 'npm') { 'openclaw/openclaw/security/' })advisories/$($_.id)" }) -join "`r`n"
+    if (@($Holes).Count -gt 25) { "... and $(@($Holes).Count - 25) more." }
+}
+$bad = { param($Holes) $(if (@($Holes | Where-Object { "$($_.severity)" -in 'critical', 'high' })) { 'FAIL' } else { 'WARN' }) }
+$sec = $null
+if ($ver) {
+    $sec = Update-SecurityInfo $ver $Latest $node 1 15
+    if ($sec -and @($sec.asked) -contains "openclaw@$ver") {
+        $src = "Looked up $(([datetime]$sec.at).ToString('MMM d, h:mm tt')) in $(Join-Names @($(if (@($sec.from) -contains 'github') { "OpenClaw's own list at GitHub" }), $(if (@($sec.from) -contains 'npm') { "npm's" }))). It's what is publicly known; they're told version numbers, nothing else."
+        $own = @(Get-Holes $sec $ver)
+        if ($own) {
+            $left = @($(if ($Latest) { Get-Holes $sec $Latest }) | ForEach-Object { "$($_.id)" }); $still = @($own | Where-Object { "$($_.id)" -in $left }).Count
+            $newer = Test-NewerVersion $Latest $ver; $up = $newer -and $still -lt $own.Count
+            $other = @($own | Where-Object { @("$($_.fixed)" -split ', ' | Where-Object { Test-NewerVersion $_ $ver }).Count }).Count -and (Get-ReleaseLine) -ne 'latest'
+            $say = $(if (-not $Latest) { '' } elseif (-not $newer) { $(if ($other) { "The releases you go with (Settings) don't have the fix yet; newer ones do." } else { "No release closes $(if ($own.Count -eq 1) { 'it' } else { 'them' }) yet. The watchdog says when one is out." }) } elseif (-not $still) { "OpenClaw $Latest closes $(if ($own.Count -eq 1) { 'it' } else { 'all of them' })." } elseif ($up) { "OpenClaw $Latest closes $($own.Count - $still) of them." } else { "OpenClaw $Latest doesn't close them yet." })
+            New-DiagResult 'holes' (& $bad $own) 'OpenClaw' "OpenClaw $ver has $(Format-Holes $own). $say".Trim() "$(@(& $list $own) -join "`r`n")`r`n`r`n$src" $(if ($up) { 'ui-upgrade' }) "Upgrade to $Latest..."
+        } else { New-DiagResult 'holes' 'OK' 'OpenClaw' "No known security holes in OpenClaw $ver" $src }
+        $pl = @(Get-PluginPackages)
+        foreach ($p in $pl) { $h = @(Get-Holes $sec $p.Version $p.Package); if ($h) { New-DiagResult 'plugin-holes' (& $bad $h) 'Plugins' "$($p.Package) $($p.Version) has $(Format-Holes $h)" "$(@(& $list $h) -join "`r`n")`r`n`r`n'Update Plugins' gets the release that goes with your OpenClaw. The gateway is offline meanwhile, usually for a few minutes." 'ui-plugins' 'Update Plugins'; $pl = @($pl | Where-Object { $_.Package -ne $p.Package }) } }
+        if ($pl) { New-DiagResult 'plugin-holes' 'OK' 'Plugins' "No known security holes in $(Join-Names @($pl | ForEach-Object { "$($_.Package -replace '^@openclaw/', '') $($_.Version)" }))" "These plugins came from npm. The others are a part of OpenClaw itself." }
+    } else { New-DiagResult 'holes' 'INFO' 'OpenClaw' "Couldn't look up known security holes." 'Neither GitHub nor npm answered. Is this PC online?' }
+}
+if (-not $ver) { New-DiagResult 'holes' 'INFO' 'OpenClaw' "OpenClaw isn't installed on this PC, so there's little to check." 'Install it with the button in the main window.' }
+$old = $sec -and $sec.node -and "$($sec.node.version)" -eq $node -and $sec.node.fixedIn
+if ($old) { New-DiagResult 'node' 'WARN' 'Node.js' "Node.js $($sec.node.fixedIn) closes security holes that $node still has." "The gateway runs on Node $node ($nodeExe). The release of $($sec.node.day) is marked as a security release by Node.js. nodejs.org/en/blog/vulnerability says what it closes." 'ui-node' 'Update Node.js...' }
+elseif ($sec -and $sec.node -and "$($sec.node.version)" -eq $node) { New-DiagResult 'node' 'OK' 'Node.js' "No newer security release for Node.js $node" "The gateway runs on it ($nodeExe). Asked nodejs.org." }
+
+# --- Who reaches the gateway
+$at = @(try { [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq 18789 } | ForEach-Object { "$($_.Address)" } } catch {})
+$far = @($at | Where-Object { $_ -notmatch '^(127\.|::1$)' })
+if ($far) { New-DiagResult 'reach' 'WARN' 'Reachable' "Other devices in your network can reach the gateway ($($far -join ', '))." "It asks them for its token, but nothing else is in between$(if ($far -match '^100\.') { '. An address with 100. is usually that of your own Tailscale network' }). If only this PC is meant to use it:  openclaw config set gateway.bind loopback   and then Restart Gateway." }
+elseif ($at) { New-DiagResult 'reach' 'OK' 'Reachable' 'Only programs on this PC reach the gateway directly' "It listens on $($at -join ', ')." }
+
+# --- Who can read OpenClaw's data
+$open = $false
+$copy = ''; try { $copy = "$((Get-Content -LiteralPath "$oc\upgrade-tool-backup.json" -Raw -ErrorAction Stop | ConvertFrom-Json).copyTo)".Trim() } catch {}
+$places = @([pscustomobject]@{ Id = 'data'; Title = "OpenClaw's data"; What = "OpenClaw's tokens, sign-ins and chats"; At = @(@($oc) + @(Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -Force -Filter '.openclaw*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) | Select-Object -Unique) }
+            [pscustomobject]@{ Id = 'backups'; Title = 'Backups'; What = "backups, with OpenClaw's tokens, sign-ins and chats in them"; At = @($BackupDir) }
+            [pscustomobject]@{ Id = 'copy'; Title = 'Second copy'; What = "backups, with OpenClaw's tokens, sign-ins and chats in them"; At = @($copy) })
+foreach ($pl in $places) {
+    $found = @(); $here = @($pl.At | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }); if (-not $here) { continue }
+    if ($pl.Id -eq 'copy') {
+        $fmt = ''; if ($copy -notlike '\\*') { try { $dr = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($copy)); $fmt = $(if ("$($dr.DriveType)" -eq 'Network') { '' } else { $dr.DriveFormat }) } catch {} }
+        if ($fmt -notin 'NTFS', 'ReFS') { New-DiagResult 'folder' 'INFO' $pl.Title $(if ($fmt) { "Whoever has the drive with the second copy can read it ($fmt keeps nobody out)." } else { "Who can read the second copy is decided where that network folder is." }) "$copy holds $($pl.What). Keep it where only you get at it."; continue }
+    }
+    $failed = ''; foreach ($f in $here) { try { foreach ($o in @(Get-OtherReaders $f)) { $found += [pscustomobject]@{ Path = $f; Who = $o } } } catch { $failed = "$f`: $($_.Exception.Message)" } }
+    if (-not $found) {
+        if ($failed) { New-DiagResult 'folder' 'INFO' $pl.Title "Couldn't see who can read it." $failed }
+        else { New-DiagResult 'folder' 'OK' $pl.Title 'Only you, Windows itself and administrators can read it' "$($here -join "`r`n")`r`n`r`nIt holds $($pl.What)." }
+        continue
+    }
+    if ($pl.Id -eq 'data') { $open = $true }
+    $names = @($found | ForEach-Object { $_.Who.Name } | Select-Object -Unique); $wide = @($found | Where-Object { $_.Who.Wide }); $write = @($found | Where-Object { $_.Who.Write })
+    $lines = foreach ($f in @($found.Path | Select-Object -Unique)) { $f; foreach ($o in @($found | Where-Object { $_.Path -eq $f })) {
+        $in = ''; if (-not $o.Who.Wide) { try { $in = Join-Names @(Get-LocalGroupMember -SID $o.Who.Sid -ErrorAction Stop | ForEach-Object { "$($_.Name)" -replace '^.*\\', '' }) } catch {} }
+        "   $($o.Who.Name): can $(if ($o.Who.Read -and $o.Who.Write) { 'read and change it' } elseif ($o.Who.Write) { 'change it' } else { 'read it' })$(if ($o.Who.Wide) { ' (that is, every account on this PC)' } elseif ($in) { " (in this group: $in)" })" } }
+    $why = $(if ($names -like 'CodexSandbox*') { "`r`n`r`nCodexSandboxUsers is the sandbox of OpenAI's Codex app. Programs that Codex runs in it are allowed to read your user folder, and so this one. Codex can set that up again by itself; look here once in a while if you use it." })
+    # The whole of a drive is never touched.
+    $can = @($found | Where-Object { $_.Path.TrimEnd('\') -ne [IO.Path]::GetPathRoot($_.Path).TrimEnd('\') }); $arg = ''
+    if ($can) { $arg = ConvertTo-Json -Compress -Depth 4 -InputObject @(foreach ($f in @($can.Path | Select-Object -Unique)) { @{ p = $f; s = @($can | Where-Object { $_.Path -eq $f } | ForEach-Object { $_.Who.Sid }) } }) }
+    New-DiagResult 'folder' $(if ($wide) { 'FAIL' } else { 'WARN' }) $pl.Title "$(if ($wide) { 'Every account on this PC' } else { Join-Names $names }) can $(if (-not $write) { 'read' } elseif (@($found | Where-Object { $_.Who.Read })) { 'read and change' } else { 'change' }) it." ("It holds $($pl.What). Besides you, Windows itself and administrators:`r`n$($lines -join "`r`n")$why`r`n`r`n" + $(if ($can) { "The button takes away only this access. Yours, Windows' own and the administrators' stay as they are, and the result says how to give it back." } else { "It's the top of a drive, whose rights this tool leaves alone. Choose a folder on it instead, in the Backups window." })) $(if ($can) { 'folder-access' }) 'Take This Access Away' $arg
+}
+
+# --- OpenClaw's own check
+if ($audit) {
+    try { $audit.P.PriorityClass = 'BelowNormal' } catch {}
+    for ($i = 0; $i -lt 600 -and -not $done; $i++) { try { $done = $audit.Out.Wait(250) } catch { break } }
+    $r = ConvertFrom-SecurityAudit $(if ($done) { $audit.Out.Result }) @(Get-HiddenNotes $RunsLog 'security-hidden.json') $open ([bool]$old)
+    if (-not $r) { New-DiagResult 'audit' 'INFO' "OpenClaw's check" "OpenClaw's own security check gave no answer." "That can happen on a very busy PC. In a terminal window:  openclaw security audit" }
+    else { $r.Rows; if (-not @($r.Rows | Where-Object { $_.Status -notin 'HID', 'INFO' })) { New-DiagResult 'audit' 'OK' "OpenClaw's check" "OpenClaw's own security check has $(if ($r.Rows) { 'no other warnings' } else { 'nothing to say' })" "In a terminal window:  openclaw security audit" } }
+}
+
+} finally { if ($audit -and -not $done) { try { [void][System.Diagnostics.Process]::Start($audit.End) } catch {} } }
+'@
+
 # Fixes run in a Runspace too (each can take a few seconds) and write one line per step.
-$diagFixSrc = "param(`$Fix, `$Arg, `$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + @'
+$diagFixSrc = "param(`$Fix, `$Arg, `$TaskName)`r`n" + $openClawProcSrc + $invokeOpenClawCommandSrc + "`r`n" + $folderAccessSrc + @'
 
 switch ($Fix) {
     'enable-gwtask' {
@@ -6458,6 +6859,25 @@ switch ($Fix) {
         if ($r.Success) { "Set logging.consoleLevel to error. It takes effect at the next gateway restart (Restart Gateway on the main window)." }
         else { "FAILED (exit $($r.ExitCode)): " + (($r.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 5) -join ' / ') }
     }
+    'folder-access' {
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $jobs = ConvertFrom-Json $Arg
+        function Edit-Access([string]$Path, [string[]]$With) { $said = & icacls.exe $Path @With 2>&1; if ($LASTEXITCODE) { throw "icacls: $(@($said | ForEach-Object { "$_" } | Where-Object { $_.Trim() })[0])" } }
+        foreach ($x in @($jobs | ForEach-Object { $_ })) {
+            $p = "$($x.p)"; if (-not (Test-Path -LiteralPath $p -PathType Container) -or $p.TrimEnd('\') -eq [IO.Path]::GetPathRoot($p).TrimEnd('\')) { continue }
+            try {
+                $was = @(Get-OtherReaders $p | Where-Object { $_.Sid -in @($x.s) }); if (-not $was) { "$p`: nobody else has access any more."; continue }
+                # The user can have got in only as part of one of these groups, on another drive for example: a right of their own first.
+                $mine = @((Get-Acl -LiteralPath $p).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $me -and "$($_.AccessControlType)" -eq 'Allow' -and "$($_.FileSystemRights)" -eq 'FullControl' })
+                if (-not $mine) { Edit-Access $p '/grant', "*${me}:(OI)(CI)F" }
+                # Handed down from the folder above: this one gets a list of its own from now on, a copy to begin with.
+                if (@($was | Where-Object { $_.Inherited })) { Edit-Access $p '/inheritance:d' }
+                foreach ($o in $was) { Edit-Access $p '/remove:g', "*$($o.Sid)" }
+                $left = @(Get-OtherReaders $p | Where-Object { $_.Sid -in @($x.s) })
+                if ($left) { "FAILED: $((@($left | ForEach-Object { $_.Name })) -join ', ') can still get into $p" }
+                else { "$((@($was | ForEach-Object { $_.Name })) -join ', ') can't get into $p any more."; foreach ($o in $was) { "   To give it back:  icacls `"$p`" /grant `"$($o.Name):(OI)(CI)$(if ($o.Write) { 'M' } else { 'RX' })`"" } }
+            } catch { "FAILED: $p`: $($_.Exception.Message)" }
+        }
+    }
     default { "Unknown fix '$Fix'." }
 }
 '@
@@ -6466,11 +6886,14 @@ switch ($Fix) {
 # then fails at once. SetDataObject retries for up to a second.
 function Set-ClipboardText([string]$Text) { [System.Windows.Forms.Clipboard]::SetDataObject($Text, $true, 10, 100) }
 
-function Show-DiagnoseDialog {
+# Kind 'security': the same window with the Security Check in it. Opened from another window ($Owner), it returns what is
+# to be done once both are closed.
+function Show-DiagnoseDialog([string]$Kind = 'diagnose', $Owner = $form) {
+    $isSec = $Kind -eq 'security'; $name = $(if ($isSec) { 'Security Check' } else { 'Diagnose & Fix' })
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "OpenClaw Diagnose & Fix"
+    $dlg.Text = "OpenClaw $name"
     $dlg.Size = New-Object System.Drawing.Size(860, 640)
-    $dlg.MinimumSize = New-Object System.Drawing.Size(700, 480)
+    $dlg.MinimumSize = New-Object System.Drawing.Size($(if ($isSec) { 800 } else { 700 }), 480)
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $dlg.BackColor = $colorBg
@@ -6510,6 +6933,15 @@ function Show-DiagnoseDialog {
     $dlg.Controls.Add($btnFix)
     Set-FlatButtonStyle $btnFix -Primary $true
 
+    # Something that OpenClaw's own check warns about can be just what the user wants.
+    $btnHide = New-Object System.Windows.Forms.Button
+    $btnHide.Location = New-Object System.Drawing.Point(353, 556)
+    $btnHide.Size = New-Object System.Drawing.Size(105, 30)
+    $btnHide.Anchor = "Left, Bottom"
+    $btnHide.Text = "Hide This"
+    $btnHide.Enabled = $false; $btnHide.Visible = $isSec
+    $dlg.Controls.Add($btnHide)
+
     $btnAgain = New-Object System.Windows.Forms.Button
     $btnAgain.Location = New-Object System.Drawing.Point(530, 556)
     $btnAgain.Size = New-Object System.Drawing.Size(95, 30)
@@ -6530,21 +6962,21 @@ function Show-DiagnoseDialog {
     $btnClose.DialogResult = "Cancel"
     $dlg.Controls.Add($btnClose)
     $dlg.CancelButton = $btnClose
-    foreach ($b in @($btnAgain, $btnCopy, $btnClose)) { Set-FlatButtonStyle $b }
+    foreach ($b in @($btnHide, $btnAgain, $btnCopy, $btnClose)) { Set-FlatButtonStyle $b }
 
     $st = @{ Run = $null; Results = (New-Object System.Collections.ArrayList); Fixing = $false; Then = '' }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 250
 
     $colorFor = @{ OK = [System.Drawing.Color]::DarkGreen; WARN = [System.Drawing.Color]::FromArgb(255, 200, 100, 0)
-                   FAIL = [System.Drawing.Color]::DarkRed; INFO = [System.Drawing.Color]::FromArgb(255, 60, 90, 140) }
-    $labelFor = @{ OK = 'OK'; WARN = 'Warning'; FAIL = 'Problem'; INFO = 'Tip' }
+                   FAIL = [System.Drawing.Color]::DarkRed; INFO = [System.Drawing.Color]::FromArgb(255, 60, 90, 140); HID = [System.Drawing.Color]::Gray }
+    $labelFor = @{ OK = 'OK'; WARN = 'Warning'; FAIL = 'Problem'; INFO = 'Tip'; HID = 'Hidden' }
 
     $updateTop = {
         $n = @{ FAIL = 0; WARN = 0; INFO = 0 }
         foreach ($r in $st.Results) { if ($n.ContainsKey($r.Status)) { $n[$r.Status]++ } }
         $busy = [bool]$st.Run
-        $lblTop.Text = $(if ($busy) { "Checking... ($($st.Results.Count) done; OpenClaw's own checks take 15 seconds, or longer on a busy PC)" }
+        $lblTop.Text = $(if ($busy) { "Checking... ($($st.Results.Count) done; OpenClaw's own $(if ($isSec) { 'check takes up to a minute' } else { 'checks take 15 seconds' }), or longer on a busy PC)" }
                          elseif ($n.FAIL) { "$($n.FAIL) problem(s), $($n.WARN) warning(s). Select one to see what it means and how to fix it." }
                          elseif ($n.WARN) { "No problems, $($n.WARN) warning(s). Select one for details." }
                          else { "All good." + $(if ($n.INFO) { " $($n.INFO) tip(s) below." }) })
@@ -6552,8 +6984,8 @@ function Show-DiagnoseDialog {
     }.GetNewClosure()
 
     $showSel = {
-        if ($lv.SelectedItems.Count -eq 0) { $btnFix.Enabled = $false; $btnFix.Text = "Fix"; return }
-        $r = $lv.SelectedItems[0].Tag
+        if ($lv.SelectedItems.Count -eq 0) { $btnFix.Enabled = $false; $btnFix.Text = "Fix"; $btnHide.Enabled = $false; return }
+        $r = $lv.SelectedItems[0].Tag; $btnHide.Enabled = [bool]"$($r.Key)" -and -not $st.Run; $btnHide.Text = $(if ($r.Status -eq 'HID') { 'Show It Again' } else { 'Hide This' })
         $txt.Text = "$($r.Title): $($r.Finding)`r`n`r`n$($r.Detail)"
         if ($r.Fix) { $btnFix.Text = $r.FixText; $btnFix.Enabled = -not $st.Fixing -and -not $st.Run }
         else { $btnFix.Text = "(nothing to fix here)"; $btnFix.Enabled = $false }
@@ -6564,7 +6996,8 @@ function Show-DiagnoseDialog {
         if ($st.Run) { return }
         $lv.Items.Clear(); $st.Results.Clear(); $txt.Text = ''
         $btnFix.Enabled = $false; $btnAgain.Enabled = $false
-        $st.Run = Start-BackgroundScript -ScriptText $diagChecksSrc -ArgumentList @($TaskName, $runLogFile)
+        $btnHide.Enabled = $false
+        $st.Run = $(if ($isSec) { Start-BackgroundScript -ScriptText $securityCheckSrc -ArgumentList @($TaskName, $runLogFile, $backupDir, (Get-LineVersion)) } else { Start-BackgroundScript -ScriptText $diagChecksSrc -ArgumentList @($TaskName, $runLogFile) })
         & $updateTop
         $timer.Start()
     }.GetNewClosure()
@@ -6583,7 +7016,7 @@ function Show-DiagnoseDialog {
                 $it.ForeColor = $colorFor[$r.Status]
                 $it.Tag = $r
                 # Problems first, then warnings, tips, OK -- in the order they arrived within each.
-                $rank = @{ FAIL = 0; WARN = 1; INFO = 2; OK = 3 }
+                $rank = @{ FAIL = 0; WARN = 1; INFO = 2; OK = 3; HID = 4 }
                 $pos = $lv.Items.Count
                 for ($i = 0; $i -lt $lv.Items.Count; $i++) { if ($rank[$lv.Items[$i].Tag.Status] -gt $rank[$r.Status]) { $pos = $i; break } }
                 [void]$lv.Items.Insert($pos, $it)
@@ -6596,7 +7029,7 @@ function Show-DiagnoseDialog {
             $run.PS.Dispose()
             $st.Run = $null
             $btnAgain.Enabled = $true
-            Log "Diagnose: $(($st.Results | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ' ')"
+            Log "$(if ($isSec) { 'Security Check' } else { 'Diagnose' }): $(($st.Results | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ' ')"
             # A row picked while the checks still ran has its Fix button off: on now.
             if ($lv.SelectedItems.Count -gt 0) { & $showSel } elseif ($lv.Items.Count -gt 0) { $lv.Items[0].Selected = $true }
         }
@@ -6605,10 +7038,16 @@ function Show-DiagnoseDialog {
     }.GetNewClosure())
 
     $btnAgain.Add_Click({ try { & $start } catch { Log "DIAG START ERROR: $($_.Exception.Message)" } }.GetNewClosure())
+    $btnHide.Add_Click({
+        try {
+            if ($lv.SelectedItems.Count -eq 0) { return }; $k = "$($lv.SelectedItems[0].Tag.Key)"; if (-not $k) { return }
+            Set-HiddenNote $runLogFile $k ($lv.SelectedItems[0].Tag.Status -ne 'HID') 'security-hidden.json'; & $start
+        } catch { Log "SECURITY HIDE ERROR: $($_.Exception.Message)" }
+    }.GetNewClosure())
 
     $btnCopy.Add_Click({
         try {
-            $lines = @("OpenClaw Diagnose & Fix -- $(Get-Date -Format 'yyyy-MM-dd HH:mm') -- tool v$toolVersion", '')
+            $lines = @("OpenClaw $name -- $(Get-Date -Format 'yyyy-MM-dd HH:mm') -- tool v$toolVersion", '')
             foreach ($it in $lv.Items) { $r = $it.Tag; $lines += ("[{0}] {1}: {2}" -f $labelFor[$r.Status], $r.Title, $r.Finding) }
             Set-ClipboardText ((Protect-ReportText ($lines -join "`r`n")))
             $lblTop.Text = "Copied (your Windows user name is replaced with <user>)."
@@ -6625,6 +7064,8 @@ function Show-DiagnoseDialog {
             'ui-freezes' { Show-FreezeCauses; return }
             'gateway-speed' { if (Request-GatewaySpeed 'Full' $dlg) { & $start }; return }
             'ui-node' { Show-NodeUpdate; return }
+            'ui-security' { $t = @(Show-DiagnoseDialog 'security' $dlg)[-1]; if ($t) { $st.Then = "$t"; $dlg.Close() }; return }
+            'ui-upgrade' { $st.Then = 'upgrade'; $dlg.Close(); return }
             'ui-install-openclaw' { $st.Then = 'install'; $dlg.Close(); return }
             'ui-notes' { Show-DoctorNotes $dlg; return }
             'ui-doctor' { $st.Then = 'doctor'; $dlg.Close(); return }
@@ -6643,7 +7084,7 @@ function Show-DiagnoseDialog {
             }
             'open-folder' { if (Test-Path $r.FixArg) { Start-Process explorer.exe "`"$($r.FixArg)`"" }; return }
         }
-        $ok = [System.Windows.Forms.MessageBox]::Show("$($r.FixText)?`n`n$($r.Finding)", "Diagnose & Fix", "OKCancel", "Question")
+        $ok = [System.Windows.Forms.MessageBox]::Show("$($r.FixText)?`n`n$($r.Title): $($r.Finding)$(if ($r.Fix -eq 'folder-access') { "`n`nYour own access, Windows' and the administrators' stay as they are. This can take a minute." })", $name, "OKCancel", "Question")
         if ($ok -ne 'OK') { return }
         Log "Diagnose fix: $($r.Fix) $($r.FixArg)"
         $st.Fixing = $true; $btnFix.Enabled = $false; $btnAgain.Enabled = $false
@@ -6664,7 +7105,7 @@ function Show-DiagnoseDialog {
             $fixRun.PS.Dispose()
             foreach ($l in $out) { Log "  fix: $l" }
             $st.Fixing = $false
-            [System.Windows.Forms.MessageBox]::Show(($out -join "`n"), "Diagnose & Fix", "OK", $(if ($out -match '^(ERROR|FAILED)') { "Warning" } else { "Information" })) | Out-Null
+            [System.Windows.Forms.MessageBox]::Show(($out -join "`n"), $name, "OK", $(if ($out -match '^(ERROR|FAILED)') { "Warning" } else { "Information" })) | Out-Null
             try { Update-WatchdogButton; Invoke-StatusRefresh } catch {}
             & $start
           } catch { Log "DIAG FIX TIMER ERROR: $($_.Exception.Message)"; $ft.Stop(); $st.Fixing = $false; $btnAgain.Enabled = $true }
@@ -6674,11 +7115,13 @@ function Show-DiagnoseDialog {
     }.GetNewClosure())
 
     $dlg.Add_Shown({ try { & $start } catch { Log "DIAG START ERROR: $($_.Exception.Message)" } }.GetNewClosure())
-    $dlg.Add_FormClosed({ $timer.Stop(); if ($st.Run) { try { $st.Run.PS.Stop(); $st.Run.PS.Dispose() } catch {} } }.GetNewClosure())
+    # Not waited for: a check that waits for OpenClaw can't be stopped at once, and the window would stand still.
+    $dlg.Add_FormClosed({ $timer.Stop(); if ($st.Run) { try { [void]$st.Run.PS.BeginStop($null, $null) } catch {} } }.GetNewClosure())
     Limit-ToScreen $dlg
-    [void]$dlg.ShowDialog($form)
+    [void]$dlg.ShowDialog($Owner)
     $dlg.Dispose()
-    if ($st.Then -eq 'doctor') { $btnRunDoctor.PerformClick() } elseif ($st.Then -eq 'plugins') { $btnUpdatePlugins.PerformClick() } elseif ($st.Then -eq 'install') { Show-InstallOpenClaw }
+    if ($Owner -ne $form) { return $st.Then }
+    if ($st.Then -eq 'upgrade') { $btnUpgrade.PerformClick() } elseif ($st.Then -eq 'doctor') { $btnRunDoctor.PerformClick() } elseif ($st.Then -eq 'plugins') { $btnUpdatePlugins.PerformClick() } elseif ($st.Then -eq 'install') { Show-InstallOpenClaw }
 }
 # What the watchdog wrote down about a run that was cut off is settled once this kind of run went through.
 function Clear-CutOff([string]$Kind) {
@@ -9393,6 +9836,7 @@ function Show-PluginTimes {
 }
 
 $btnDiagnose.Add_Click({ try { Show-DiagnoseDialog } catch { Log "DIAGNOSE ERROR: $($_.Exception.Message)" } })
+$linkSecurity.Add_Click({ try { Show-DiagnoseDialog 'security' } catch { Log "SECURITY CHECK ERROR: $($_.Exception.Message)" } })
 $btnReport.Add_Click({ try { Show-UpstreamReport } catch { Log "REPORT ERROR: $($_.Exception.Message)" } })
 $linkNode.Add_LinkClicked({ try { if ($linkNode.Enabled) { Show-NodeUpdate } } catch { Log "NODE UPDATE ERROR: $($_.Exception.Message)" } })
 $btnPluginTimes.Add_Click({ try { Show-PluginTimes } catch { Log "PLUGIN TIMES ERROR: $($_.Exception.Message)" } })
@@ -9400,7 +9844,12 @@ $btnPluginTimes.Add_Click({ try { Show-PluginTimes } catch { Log "PLUGIN TIMES E
 $btnUpgrade.Add_Click({
   try {
     if ($script:openClawMissing -or $script:openClawNew) { Show-InstallOpenClaw; return }
-    $pf = Show-PreflightDialog -Target $Version -Action "Upgrade"
+    $to = Get-UpgradeTarget; $cv = ConvertTo-PlainVersion $lblCurrent.Text; $lv = ConvertTo-PlainVersion $script:lineVersion
+    if ($to -eq 'extended-stable' -and $cv -and $lv -and $cv -gt $lv) {
+        [System.Windows.Forms.MessageBox]::Show("There's nothing to upgrade to right now.`n`nThis PC goes with OpenClaw's extended-stable releases. The newest of those is $lv, and you already have $cv. The tool tells you once extended-stable has passed it.`n`nTo go to $lv now, which is a step back, use Rollback. To get the newest release instead, change it in Settings.", "Upgrade", "OK", "Information") | Out-Null
+        return
+    }
+    $pf = Show-PreflightDialog -Target $to -Action "Upgrade"
     if (-not $pf) { return }
     Start-OpenClawJob 'upgrade' $pf.Target $pf.StopOthers $false
   } catch {

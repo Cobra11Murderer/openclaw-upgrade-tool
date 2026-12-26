@@ -63,7 +63,8 @@ Invoke-Tests {
     Set-Content "$h\.openclaw\gateway.cmd" '@rem a gateway that was set up'
     Stop-Process -Id $mine -Force; Set-WatchdogState; $env:OCUT_LATE = '90000'; Start-Sleep -Milliseconds 500; $l = @(Get-Content $script:wdLog).Count
     $x = Start-Process $ThisHost -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$($script:wd)`" -Port $port -GatewayTaskName `"OCUT no such task`" -SlowStartupMin 0 -StallWarnSec 0 -LowDiskGB 0" -PassThru -WindowStyle Hidden; [void]$script:procs.Add($x)
-    for ($i = 0; $i -lt 300 -and "$(Get-Content $script:wdLog | Select-Object -Skip $l)" -notmatch 'DOWN: '; $i++) { Start-Sleep -Milliseconds 100 }
+    for ($i = 0; $i -lt 300 -and "$(Get-Content $script:wdLog -ErrorAction SilentlyContinue | Select-Object -Skip $l)" -notmatch 'DOWN: '; $i++)   # it can be writing just then
+        { Start-Sleep -Milliseconds 100 }
     $mine = & $new $port; [void]$x.WaitForExit(60000); $log = "$(Get-Content $script:wdLog | Select-Object -Skip $l)"
     Check 'a gateway that starts just after it was found down gets it at once' ($x.HasExited -and (& $prio $mine) -eq $normal -and $log -match 'SPEED kept at full') "$(& $prio $mine) $log"
 

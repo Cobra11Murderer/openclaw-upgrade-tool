@@ -120,6 +120,9 @@ param(
     # OpenClaw's own scheduled jobs: ask this often (minutes) whether one keeps failing. The same cost, and the
     # same setting: -1 = every 120 minutes unless switched off there, 0 = off.
     [int]$JobEveryMin = -1,
+    # Known security holes in the installed OpenClaw, its plugins and Node.js: look them up this often (hours).
+    # 0 turns it off.
+    [int]$SecurityEveryHours = 24,
     # Just print the before/after comparison for every known upgrade as JSON and exit (used by the
     # upgrade tool's Uptime window). -RunsLog adds the upgrade tool's own run log as a source.
     [switch]$ImpactOnly,
@@ -1691,6 +1694,172 @@ function Get-GatewayNodeVersion {
     if ($exe -and "$((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion)" -match '^\d+\.\d+\.\d+') { $Matches[0] } else { '' }
 }
 
+# --- Known security holes ------------------------------------------------------------------------
+# The functions up to Update-Security are the same as in upgrade-gui.ps1 ($securitySrc) -- keep them in step (a test compares them).
+# OpenClaw's releases as text that sorts in their order: 2026.7.1-beta.2, 2026.7.1, 2026.7.1-2.
+function ConvertTo-VersionKey([string]$v) {
+    if ($v -notmatch '^\s*v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?(?:-([0-9A-Za-z.\-]+))?') { return '' }
+    $n = @([int]$Matches[1], [int]$Matches[2], [int]"0$($Matches[3])"); $t = "$($Matches[4])"; $kind = 5; $m = 0
+    if ($t) { $kind = $(if ($t -match '^\d+$') { 6 } elseif ($t -like 'alpha*') { 1 } elseif ($t -like 'beta*') { 2 } else { 3 }); if ($t -match '(\d{1,9})$') { $m = [int]$Matches[1] } }
+    '{0:d6}.{1:d6}.{2:d6}.{3}.{4:d9}' -f $n[0], $n[1], $n[2], $kind, $m
+}
+function Test-NewerVersion([string]$A, [string]$B) { $x = ConvertTo-VersionKey $A; $y = ConvertTo-VersionKey $B; $x -and $y -and [string]::CompareOrdinal($x, $y) -gt 0 }
+# Is a version in a range like ">= 2026.2.26, < 2026.7.1 || = 2026.7.3"?
+function Test-HoleRange([string]$Range, [string]$Version) {
+    $v = ConvertTo-VersionKey $Version; if (-not $v) { return $false }
+    foreach ($alt in ($Range -split '\|\|')) {
+        if ($alt.Trim() -eq '*') { return $true }
+        $parts = [regex]::Matches($alt, '(>=|<=|<|>|=)?\s*v?(\d+\.\d+[0-9A-Za-z.\-]*)'); if (-not $parts.Count) { continue }
+        $in = $true
+        foreach ($p in $parts) {
+            $d = [string]::CompareOrdinal($v, (ConvertTo-VersionKey $p.Groups[2].Value)); $op = $p.Groups[1].Value
+            if (-not $(if ($op -eq '>=') { $d -ge 0 } elseif ($op -eq '<=') { $d -le 0 } elseif ($op -eq '<') { $d -lt 0 } elseif ($op -eq '>') { $d -gt 0 } else { $d -eq 0 })) { $in = $false; break }
+        }
+        if ($in) { return $true }
+    }
+    $false
+}
+# The plugins that came from npm. A folder with that marker was replaced by a newer one.
+function Get-PluginPackages {
+    $all = @{}
+    foreach ($d in @(Get-ChildItem -LiteralPath "$env:USERPROFILE\.openclaw\npm\projects" -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)) {
+        if (Test-Path -LiteralPath "$($d.FullName)\.openclaw-retained-npm-installs") { continue }
+        try { $deps = ([IO.File]::ReadAllText("$($d.FullName)\package.json") | ConvertFrom-Json).dependencies } catch { continue }
+        foreach ($n in @($deps.PSObject.Properties | ForEach-Object { $_.Name })) {
+            try { $p = [IO.File]::ReadAllText("$($d.FullName)\node_modules\$($n -replace '/', '\')\package.json") | ConvertFrom-Json } catch { continue }
+            if ($p.openclaw -and "$($p.version)" -match '^\d') { $all[$n] = [pscustomobject]@{ Package = $n; Version = "$($p.version)" } }
+        }
+    }
+    @($all.Values | Sort-Object Package)
+}
+function Read-SecurityInfo { try { [IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\upgrade-tool-security.json") | ConvertFrom-Json } catch { $null } }
+# What's publicly known, from two lists that each lack what the other has for a while: OpenClaw's own at GitHub, and
+# npm's. They're told names and version numbers, nothing else. Node.js marks the releases that closed a hole. Kept in
+# a file that the watchdog and this tool share. $null if nothing is known, and nobody could be asked.
+function Update-SecurityInfo([string]$Installed, [string]$Latest = '', [string]$Node = '', [double]$MaxHours = 20, [int]$Sec = 20) {
+    $old = Read-SecurityInfo; $ask = [ordered]@{ openclaw = @(@($Installed, $Latest) | Where-Object { $_ -match '^\d' } | Select-Object -Unique) }
+    if (-not $ask['openclaw'].Count) { return $old }
+    if (-not $Node -and $old -and $old.node) { $Node = "$($old.node.version)" }; $Node = $Node.Trim().TrimStart('v')
+    foreach ($p in @(Get-PluginPackages)) { $ask[$p.Package] = @($p.Version) }
+    $want = @(foreach ($n in @($ask.Keys)) { foreach ($v in $ask[$n]) { "$n@$v" } }) + @($(if ($Node -match '^\d+\.\d+\.\d+$') { "node@$Node" }) | Where-Object { $_ })
+    if ($old -and $old.at) {
+        $age = ((Get-Date) - [datetime]$old.at).TotalHours; if (@($old.from).Count -lt 2) { $MaxHours = [math]::Min($MaxHours, 2) }   # one of the lists didn't answer
+        if ($age -ge 0 -and $age -lt $MaxHours -and -not @($want | Where-Object { $_ -notin @($old.asked) }).Count) { return $old }
+    }
+    $new = @{}; $from = @(); $nodeInfo = $(if ($old -and $old.node -and "$($old.node.version)" -eq $Node) { $old.node })
+    $clean = { param([string]$t) $t = ($t -replace '[\x00-\x20\x7f]+', ' ').Trim(); if ($t.Length -gt 160) { $t.Substring(0, 157) + '...' } else { $t } }
+    $level = { param([string]$s) $(if ($s -eq 'moderate') { 'medium' } elseif ($s -in 'critical', 'high', 'medium', 'low') { $s.ToLower() } else { 'unrated' }) }
+    $id = { param([string]$s) $(if ($s -match 'GHSA(-[0-9a-z]{4}){3}') { $Matches[0] } else { '' }) }
+    $json = { param($Task) $j = $Task.Result | ConvertFrom-Json; @($j | ForEach-Object { $_ }) }   # Windows PowerShell hands over a list as one thing
+    $web = $null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; Add-Type -AssemblyName System.Net.Http
+        $h = New-Object System.Net.Http.HttpClientHandler; $h.AutomaticDecompression = 'GZip, Deflate'
+        $web = New-Object System.Net.Http.HttpClient $h; $web.Timeout = [TimeSpan]::FromSeconds($Sec); [void]$web.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'OpenClawUpgradeTool')
+        # All at once.
+        $body = New-Object System.Net.Http.StringContent (ConvertTo-Json $ask -Compress), ([Text.Encoding]::UTF8), 'application/json'
+        $atGitHub = $web.GetStringAsync('https://api.github.com/repos/openclaw/openclaw/security-advisories?per_page=100')
+        $atNpm = $web.PostAsync('https://registry.npmjs.org/-/npm/v1/security/advisories/bulk', $body)
+        $atNode = $(if ($Node -match '^\d+\.\d+\.\d+$') { $web.GetStringAsync('https://nodejs.org/dist/index.json') })
+        try {
+            foreach ($a in (& $json $atGitHub)) {
+                $g = & $id "$($a.ghsa_id)"; if (-not $g) { continue }
+                foreach ($v in @($a.vulnerabilities)) {
+                    $n = "$($v.package.name)"; if ("$($v.package.ecosystem)" -ne 'npm' -or -not $ask.Contains($n)) { continue }
+                    $fix = @([regex]::Matches("$($v.patched_versions)", '\d+\.\d+[0-9A-Za-z.\-]*') | ForEach-Object { $_.Value }) -join ', '; $k = "$g $n"
+                    # One per line of releases that it was fixed in.
+                    if ($new[$k]) { $new[$k].range += " || $($v.vulnerable_version_range)"; $new[$k].fixed = @(@($new[$k].fixed, $fix) | Where-Object { $_ }) -join ', '; continue }
+                    $day = ''; try { $day = ([datetime]$a.published_at).ToUniversalTime().ToString('yyyy-MM-dd') } catch {}
+                    $new[$k] = [pscustomobject]@{ id = $g; package = $n; severity = (& $level "$($a.severity)"); title = (& $clean "$($a.summary)"); range = "$($v.vulnerable_version_range)"; fixed = $fix; day = $day; from = 'github' }
+                }
+            }
+            $from += 'github'
+        } catch {}
+        try {
+            $r = $atNpm.Result; if (-not $r.IsSuccessStatusCode) { throw "npm: $($r.StatusCode)" }
+            foreach ($p in @(($r.Content.ReadAsStringAsync().Result | ConvertFrom-Json).PSObject.Properties)) {
+                foreach ($a in @($p.Value | Where-Object { $_ })) {
+                    $g = & $id "$($a.url)"; if (-not $g -or -not $ask.Contains($p.Name) -or $new["$g $($p.Name)"]) { continue }
+                    $fix = $(if ("$($a.vulnerable_versions)" -match '<\s*(\d+\.\d+[0-9A-Za-z.\-]*)\s*$') { $Matches[1] } else { '' })
+                    $new["$g $($p.Name)"] = [pscustomobject]@{ id = $g; package = $p.Name; severity = (& $level "$($a.severity)"); title = (& $clean "$($a.title)"); range = "$($a.vulnerable_versions)"; fixed = $fix; day = ''; from = 'npm' }
+                }
+            }
+            $from += 'npm'
+        } catch {}
+        if ($atNode) {
+            try {
+                $me = [version]$Node
+                $best = @((& $json $atNode) | Where-Object { $_.security -eq $true -and "$($_.version)" -match "^v$($me.Major)\.\d+\.\d+$" } | ForEach-Object { [pscustomobject]@{ V = [version]"$($_.version)".Substring(1); Day = "$($_.date)" } } | Where-Object { $_.V -gt $me } | Sort-Object V)[-1]
+                $nodeInfo = [pscustomobject]@{ version = $Node; fixedIn = $(if ($best) { "$($best.V)" } else { '' }); day = $(if ($best) { $best.Day } else { '' }) }
+            } catch {}
+        }
+    } catch {} finally { if ($web) { $web.Dispose() } }
+    if (-not $from) { return $old }
+    # What the list that didn't answer said before still holds.
+    if ($old) { foreach ($x in @($old.list | Where-Object { $_ })) { if ($x.from -notin $from -and $ask.Contains("$($x.package)") -and -not $new["$($x.id) $($x.package)"]) { $new["$($x.id) $($x.package)"] = $x } } }
+    $info = [pscustomobject]@{ at = (Get-Date).ToString('s'); asked = $want; from = $from; list = @($new.Values | Sort-Object day, id -Descending); node = $nodeInfo }
+    $f = "$env:USERPROFILE\.openclaw\upgrade-tool-security.json"; $part = "$f.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try { [IO.File]::WriteAllText($part, (ConvertTo-Json $info -Depth 5)); Move-Item -LiteralPath $part -Destination $f -Force -ErrorAction Stop } catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+    $info
+}
+# The known holes that a version still has, the worst first.
+function Get-Holes($Info, [string]$Version, [string]$Package = 'openclaw') {
+    if (-not $Info) { return }
+    $rank = 'critical', 'high', 'medium', 'low'
+    @($Info.list | Where-Object { $_ -and "$($_.package)" -eq $Package -and (Test-HoleRange "$($_.range)" $Version) } | Sort-Object @{ e = { $i = [array]::IndexOf($rank, "$($_.severity)"); if ($i -lt 0) { 9 } else { $i } } }, @{ e = { "$($_.day)" }; Descending = $true }, @{ e = { "$($_.id)" } })
+}
+# All of them on this PC: OpenClaw's own, and its plugins'.
+function Get-OpenHoles($Info, [string]$Installed) {
+    foreach ($p in @([pscustomobject]@{ Package = 'openclaw'; Version = $Installed }) + @(Get-PluginPackages)) {
+        $in = "$(if ($p.Package -eq 'openclaw') { 'OpenClaw' } else { $p.Package }) $($p.Version)"
+        foreach ($h in @(Get-Holes $Info $p.Version $p.Package)) { $h | Select-Object id, package, severity, title, fixed, day, @{ n = 'in'; e = { $in } } }
+    }
+}
+# "3 known security holes (1 high, 2 medium)"
+function Format-Holes($Holes) {
+    $h = @($Holes | Where-Object { $_ }); $kinds = @(foreach ($s in 'critical', 'high', 'medium', 'low', 'unrated') { $n = @($h | Where-Object { "$($_.severity)" -eq $s }).Count; if ($n) { [pscustomobject]@{ N = $n; S = $s } } })
+    "$($h.Count) known security hole$(if ($h.Count -ne 1) { 's' }) ($(if ($h.Count -eq 1) { $kinds[0].S } else { @($kinds | ForEach-Object { "$($_.N) $($_.S)" }) -join ', ' }))"
+}
+# Which of OpenClaw's releases this PC goes with: the newest ones, or the line that is some weeks behind and only still
+# gets fixes ('extended-stable'). Chosen in this tool's Settings, or else OpenClaw's own setting. Read as text: the
+# file holds secrets, and may have comments, which PowerShell's reader refuses.
+function Get-ReleaseLine([switch]$OpenClaws) {
+    $p = ''; if (-not $OpenClaws) { try { $p = "$(([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\upgrade-tool-watchdog.json") | ConvertFrom-Json).releases)" } catch {} }
+    if (-not $p) { try { if ([IO.File]::ReadAllText("$env:USERPROFILE\.openclaw\openclaw.json") -match '(?m)["'']?\bupdate["'']?\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?["'']?\bchannel["'']?\s*:\s*["'']extended-stable["'']') { $p = 'extended-stable' } } catch {} }
+    if ($p -eq 'extended-stable') { $p } else { 'latest' }
+}
+# Looked up once a day, and right after OpenClaw, Node.js or a plugin changed. In the state file: which ones are known here,
+# each told once. When that failed, it's tried again two hours later.
+function Update-Security([datetime]$Now) {
+    $old = $(if ($state.PSObject.Properties['security']) { $state.security } else { $null }); $ver = "$($state.installedVersion)"; $node = "$($state.nodeVersion)"; if (-not $ver) { return }
+    $have = @("openclaw@$ver", "node@$node") + @(Get-PluginPackages | ForEach-Object { "$($_.Package)@$($_.Version)" }) -join ' '
+    if ($old -and $old.at -and "$($old.have)" -eq $have -and ($Now - [datetime]$old.at).TotalHours -lt $SecurityEveryHours) { return }
+    $latest = $(if ($state.PSObject.Properties['latestVersion']) { "$($state.latestVersion)" } else { '' })
+    $info = Update-SecurityInfo $ver $latest $node ([math]::Min(20, $SecurityEveryHours)); $known = @($(if ($old) { $old.known }) | Where-Object { $_ }); $told = $(if ($old) { "$($old.node)" } else { '' })
+    $fresh = $info -and @($info.asked) -contains "openclaw@$ver" -and [math]::Abs(((Get-Date) - [datetime]$info.at).TotalHours) -lt [math]::Max(1, $SecurityEveryHours)
+    if (-not $fresh) { Set-StateValue 'security' ([pscustomobject]@{ at = $Now.AddHours(2 - $SecurityEveryHours).ToString('s'); have = $have; known = $known; node = $told }); return }
+    $open = @(Get-OpenHoles $info $ver); $new = @($open | Where-Object { "$($_.id) $($_.package)" -notin $known }); $gone = @($known | Where-Object { $_ -notin @($open | ForEach-Object { "$($_.id) $($_.package)" }) })
+    if ($new) {
+        foreach ($h in @($new | Select-Object -First 8)) { Write-Log "SECURITY: $($h.in) has a known security hole ($($h.severity)): $($h.title)$(if ($h.fixed) { ". Fixed in $($h.fixed)" }). $($h.id)" }
+        if ($new.Count -gt 8) { Write-Log "SECURITY: ... and $($new.Count - 8) more. The upgrade tool's Security Check lists them all." }
+        # A minor one isn't worth a message; it's in the log and in the tool.
+        if (@($new | Where-Object { "$($_.severity)" -ne 'low' })) {
+            $what = @($new | ForEach-Object { $_.in } | Select-Object -Unique); $first = $new[0]
+            $left = @($new | Where-Object { $_.package -eq 'openclaw' }); $rest = @($left | Where-Object { $latest -and "$($_.id)" -in @(Get-Holes $info $latest | ForEach-Object { "$($_.id)" }) })
+            $todo = $(if ($left -and (Test-NewerVersion $latest $ver)) { $(if (-not $rest) { "OpenClaw $latest closes $(if ($left.Count -eq 1) { 'it' } else { 'them' })." } elseif ($rest.Count -lt $left.Count) { "OpenClaw $latest closes $($left.Count - $rest.Count) of them." } else { 'There is no release without it yet.' }) } elseif ($left -and -not $first.fixed) { 'There is no release without it yet.' } else { 'An update closes it.' })
+            $m = "$(if ($new.Count -eq 1) { "$($first.title) ($($first.severity))." } else { "The worst: $($first.title) ($($first.severity))." }) $todo Security Check in the upgrade tool says more."
+            $title = "$(Join-Names $what): $(Format-Holes $new)"; Send-Toast $title $m; Send-Alert 'upgrades' $title $m
+        }
+    }
+    if ($gone -and $old -and "$($old.have)" -ne $have) { Write-Log "SECURITY: the update closed $($gone.Count) known security hole$(if ($gone.Count -ne 1) { 's' })." }
+    $fix = $(if ($info.node -and "$($info.node.version)" -eq $node) { "$($info.node.fixedIn)" } else { $told })
+    if ($fix -and $fix -ne $told) {
+        Write-Log "SECURITY: Node.js $fix closes security holes that Node $node still has."
+        $m = "The gateway runs on Node $node. The upgrade tool can update it: click the Node version in its window."; Send-Toast "Node.js $fix closes security holes" $m; Send-Alert 'upgrades' "Node.js $fix closes security holes" $m
+    }
+    Set-StateValue 'security' ([pscustomobject]@{ at = $Now.ToString('s'); have = $have; known = @($open | ForEach-Object { "$($_.id) $($_.package)" }); node = $fix })
+}
+
 # --- Channels ------------------------------------------------------------------------------------
 # The functions up to Update-Channels are the same as in upgrade-gui.ps1 ($channelSrc) -- keep them in step (a test compares them).
 function Start-ChannelStatus([int]$Port = 18789, [string]$Ask = 'channels status') {
@@ -2096,13 +2265,14 @@ if ($up) {
         Set-StateValue 'lastVersionCheck' $now.ToString('o')
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $latest = "$((Invoke-RestMethod -Uri 'https://registry.npmjs.org/openclaw/latest' -TimeoutSec 15).version)"
+            $line = Get-ReleaseLine; $latest = "$((Invoke-RestMethod -Uri "https://registry.npmjs.org/openclaw/$line" -TimeoutSec 15).version)"
+            if ($latest) { Set-StateValue 'latestVersion' $latest }
             $pkg = "$env:APPDATA\npm\node_modules\openclaw\package.json"
             $installed = if (Test-Path $pkg) { "$((Get-Content $pkg -Raw | ConvertFrom-Json).version)" } else { $null }
             $notified = if ($state.PSObject.Properties['lastNotifiedVersion']) { $state.lastNotifiedVersion } else { $null }
             if ($latest -and $installed -and $latest -ne $installed -and $latest -ne $notified -and
                 ([version]($latest -replace '[^\d.].*$', '')) -gt ([version]($installed -replace '[^\d.].*$', ''))) {
-                Write-Log "UPDATE: OpenClaw $latest is available (installed: $installed)."
+                Write-Log "UPDATE: OpenClaw $latest is available (installed: $installed$(if ($line -ne 'latest') { ", going with $line" }))."
                 Send-Toast 'OpenClaw update available' "Version $latest is out (you have $installed). Open the upgrade tool to see what's new and install it."
                 Send-Alert 'upgrades' "OpenClaw $latest is out" "You have $installed."
                 Set-StateValue 'lastNotifiedVersion' $latest
@@ -2111,6 +2281,8 @@ if ($up) {
             Write-Log "version check failed: $($_.Exception.Message)"
         }
     }
+
+    if ($SecurityEveryHours -gt 0) { try { Update-Security $now } catch { Write-Log "security check failed: $($_.Exception.Message)" } }
 
     # Watched OpenClaw issues, every 6 hours while the gateway is up.
     try {

@@ -23,7 +23,7 @@ Invoke-Tests {
     # The weekly report, on the same kind of data but recent
     $t = (Get-Date).AddHours(-5); Set-Content "$logs\stall-history.csv" 'time,stallSec5', (& $st $t 240); Set-Content "$logs\freeze-history.jsonl" (& $rec $t 'cpu' 'busy' @('rustc'))
     Set-Content "$logs\watchdog-$(Get-Date -Format 'yyyy-MM').log" "[$($t.AddMinutes(20).ToString('yyyy-MM-dd HH:mm:ss'))] SPEED: gateway background -> full"
-    $src = Get-ScriptText 'uptimeSrc', 'freezeSrc', 'reportSrc'; $rep = & ([scriptblock]::Create($src)) ''; $md = "$($rep.Markdown)"
+    $src = Get-ScriptText 'uptimeSrc', 'freezeSrc', 'securitySrc', 'reportSrc'; $rep = & ([scriptblock]::Create($src)) ''; $md = "$($rep.Markdown)"
     Check 'weekly report: what froze it' ($md -match '\*\*What froze it\*\* \(1 stretch with .*the PC was busy 4 min \(rustc\)') (($md -split "`r`n" | Where-Object { $_ -match 'froze' }) -join ' ')
     Check 'weekly report: the switch to full speed' ($md -match 'gateway speed background -> full')
 

@@ -37,6 +37,12 @@ if (a[0] === 'backup' && a[1] === 'create') {
       state: { lastRunStatus: f ? 'error' : 'ok', consecutiveErrors: f ? +f[1] : 0, ...(f && { lastError: f[2] }), ...(m[2] === 'stopped' && { autoDisabled: { reason: 'schedule-errors' } }) } };
   });
   console.log(process.env.FAKE_JOBS === 'down' ? JSON.stringify({ ok: false, error: { message: 'gateway not reachable' } }) : JSON.stringify({ jobs, total: jobs.length, hasMore: false }, null, 2));
+} else if (a[0] === 'security' && a[1] === 'audit') {
+  // FAKE_AUDIT: "gateway.bind_no_auth=critical;something.new=warn", "down", or "slow" (a minute, and no answer). It writes to stderr too, like the real one.
+  console.error('[plugins] a line that is no part of the answer');
+  const findings = [...(process.env.FAKE_AUDIT || '').matchAll(/([^;=]+)=([^;]*)/g)].map(m => ({ checkId: m[1], severity: m[2], title: `Title of ${m[1]}`, detail: `Detail of ${m[1]}, seen ${process.pid} times.`, ...(m[2] !== 'info' && { remediation: `Do something about ${m[1]}.` }) }));
+  if (process.env.FAKE_AUDIT === 'slow') setTimeout(() => {}, 60000);
+  else if (process.env.FAKE_AUDIT !== 'down') console.log(JSON.stringify({ ts: 1, summary: { critical: 0, warn: 0, info: 0 }, findings }, null, 2));
 } else if (a[0] === 'plugins' && a[1] === 'update') {
   // FAKE_PLUGINS: "fail", or it gets the release that goes with the installed version, as the real one does: into
   // a folder of its own, with a marker next to the one before. It refuses while the gateway runs.

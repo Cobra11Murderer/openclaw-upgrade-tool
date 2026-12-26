@@ -38,7 +38,7 @@ $testTimer.Add_Tick({
   try {
     if ($tw.Wait-- -gt 0) { return }; $tw.Wait = 0
     if ($tw.At -lt 0) { if (-not $btnDiagnose.Enabled) { return }; if ($tw.New -and $btnUpgrade.Text -notlike '*Install*') { return }; Log "MAIN $($lblGateway.Text) | $($lblCurrent.Text) | $($btnUpgrade.Text) | $(@($btnUpgrade, $btnUpdatePlugins, $btnRunDoctor, $btnRestartGateway, $btnRollback, $btnDiagnose, $btnBackups | ForEach-Object { [int]$_.Enabled }) -join '')"; foreach ($x in @(Get-Misfits $form)) { Log "WINDOW Main window: $x" }; if ($form.Height -gt (Get-ScreenRoom).Height) { Log 'WINDOW Main window: too tall' }; Save-Shot $form 'Main'; Log 'WINDOW Main window: done'; $tw.At = 0; $tw.Since = $null }
-    if ($tw.At -ge $tw.List.Count) { $testTimer.Stop(); Log 'WINDOWS all done'; [Environment]::Exit(0) }
+    if ($tw.At -ge $tw.List.Count) { $testTimer.Stop(); Log "LATEST $($lblLatest.Text) | $($linkSecurity.Text)"; Log 'WINDOWS all done'; [Environment]::Exit(0) }
     $name = $tw.List[$tw.At]
     if (-not $tw.Since) { $tw.Since = Get-Date; $tw.Form = $null; $tw.Small = $false; [void]$form.BeginInvoke([Action]{ try { & ([scriptblock]::Create($tw.Do[$tw.At])) } catch { Log "WINDOW $($tw.List[$tw.At]): ERROR $($_.Exception.Message)" } }); $tw.Wait = 2; return }
     $d = @([System.Windows.Forms.Application]::OpenForms | Where-Object { $_ -ne $form -and $_.Visible })[-1]; $sec = ((Get-Date) - $tw.Since).TotalSeconds
@@ -47,7 +47,11 @@ $testTimer.Add_Tick({
     $busy = @(Get-AllControls $d | Where-Object { $_.Visible -and $_ -isnot [System.Windows.Forms.Button] -and $_.Text -match '(?m)^\s*(Working it out|Loading|Reading|Checking|Looking|Asking|Running)\b[^\r\n]*\.\.\.(\s|$)|\.\.\.(still checking|running)|-- checking\.\.\.' }).Count
     if ($busy -and $sec -lt 45) { return }; if ($busy) { Log "WINDOW ${name}: still at work after 45 seconds" }
     if ($tw.Esc) { if ((Get-Date) -lt $tw.Esc) { return }; Log "WINDOW ${name}: Esc doesn't close it ('$($d.Text)', at $($d.ActiveControl); open: $([OcutTest.Keys]::Open()))"; $tw.Esc = (Get-Date).AddSeconds(3); $d.Close(); return }
-    if ($name -eq 'Diagnose' -and -not $tw.Small) { $lv = @(Get-AllControls $d | Where-Object { $_ -is [System.Windows.Forms.ListView] })[0]; if (-not $lv.Items.Count -and $sec -lt 45) { return }; foreach ($it in $lv.Items) { $lv.SelectedItems.Clear(); $it.Selected = $true; Log "ROW $(@($it.SubItems | ForEach-Object { $_.Text }) -join ' | ') | $(@(Get-AllControls $d | Where-Object { $_ -is [System.Windows.Forms.Button] })[0].Text)" }; $lv.Items[0].Selected = $true }
+    if ($name -eq 'Security' -and -not $tw.Small -and -not $tw.Clicked) {
+        $c = @(Get-AllControls $d); $lv = @($c | Where-Object { $_ -is [System.Windows.Forms.ListView] })[0]; if (-not $lv.Items.Count -and $sec -lt 45) { return }; $it = @($lv.Items | Where-Object { $_.Tag.Key })[0]
+        if ($it) { $tw.Clicked = $true; $lv.SelectedItems.Clear(); $it.Selected = $true; $b = @($c | Where-Object { $_.Text -eq 'Hide This' })[0]; Log "HIDE $($it.Tag.Finding) | $($b.Visible) $($b.Enabled)"; $b.PerformClick(); $tw.Since = Get-Date; $tw.Wait = 3; return }
+    }
+    if ($name -in 'Diagnose', 'Security' -and -not $tw.Small) { $lv = @(Get-AllControls $d | Where-Object { $_ -is [System.Windows.Forms.ListView] })[0]; if (-not $lv.Items.Count -and $sec -lt 45) { return }; foreach ($it in $lv.Items) { $lv.SelectedItems.Clear(); $it.Selected = $true; Log "ROW $(@($it.SubItems | ForEach-Object { $_.Text }) -join ' | ') | $(@(Get-AllControls $d | Where-Object { $_ -is [System.Windows.Forms.Button] })[0].Text)" }; $lv.Items[0].Selected = $true }
     if ($name -eq 'Notes' -and -not $tw.Small) {
         $c = @(Get-AllControls $d); $lv = @($c | Where-Object { $_ -is [System.Windows.Forms.ListView] })[0]; $k = @($c | Where-Object { $_ -is [System.Windows.Forms.CheckBox] })[0]; $b = @($c | Where-Object { $_.Text -eq 'Hide This Note' })[0]
         $b.PerformClick(); $one = $lv.Items.Count; $k.Checked = $true; $all = $lv.Items.Count; $lv.SelectedItems.Clear(); @($lv.Items | Where-Object { $_.Text -eq 'Hidden' })[0].Selected = $true
@@ -116,6 +120,11 @@ public static class HiddenDesktop {
     [void](New-Backup '2026-12-19T10-56-59.123-06-00' '2026.12.17')
     Save-Json @{ issues = @(@{ number = 211588; title = 'Loading the plugins freezes the gateway for minutes on Windows'; state = 'open'; url = 'https://github.com/openclaw/openclaw/issues/211588' }) } "$h\.openclaw\upgrade-tool-issues.json"
 
+    # Known holes, as if looked up a minute ago, and something that OpenClaw's own check says.
+    $nv = "$(& $NodeExe -v)".TrimStart('v'); $hole = { param($Id, $Package, $Severity, $Range) @{ id = "GHSA-$Id-0000-0000"; package = $Package; severity = $Severity; title = "A made-up hole with a title that is rather long, so that it takes up some room ($Id)"; range = $Range; fixed = '2026.12.21'; day = '2026-12-20'; from = 'github' } }
+    Save-Json @{ at = $n.ToString('s'); asked = @('openclaw@2026.12.19', 'openclaw@2026.12.21', '@openclaw/discord@2026.12.20', "node@$nv"); from = @('github', 'npm'); node = @{ version = $nv; fixedIn = ''; day = '' }; list = @((& $hole 'aaaa' 'openclaw' 'high' '< 2026.12.21'), (& $hole 'bbbb' 'openclaw' 'medium' '< 2026.12.21'), (& $hole 'cccc' '@openclaw/discord' 'low' '< 2026.12.21')) } "$h\.openclaw\upgrade-tool-security.json"
+    $env:FAKE_AUDIT = 'something.new=warn;gateway.trusted_proxies_missing=warn'; $env:FAKE_NEWEST = '2026.12.21'; Set-WatchdogState @{ lastNotifiedVersion = '2026.12.21' }   # already announced: no notification on the real screen
+
     $t = [IO.File]::ReadAllText("$Repo\upgrade-gui.ps1"); $wdTask = "OCUT windows $PID"
     $swap = [ordered]@{ 'if (-not $isAdmin) {' = 'if ($false) {'; 'Local\OpenClawUpgradeTool.Show' = "Local\OCUT-Show-$PID-SCREEN"; 'Global\OpenClawGatewayWatchdog' = "Global\OCUT-WD-$PID"; 'Global\OpenClawUpgradeToolAtWork' = "Global\OCUT-AW-$PID"
         'OpenClaw Gateway Watchdog"' = "$wdTask`""; "'OpenClaw Gateway Watchdog'" = "'$wdTask'"; "'OpenClaw Upgrade Tool (tray)'" = "'OCUT no such tray task'"; '18789' = "$port"; "OpenSubKey('Environment', `$true)" = "OpenSubKey('Environment', `$false)"
@@ -126,7 +135,7 @@ public static class HiddenDesktop {
     foreach ($k in $at, $area) { if (-not $t.Contains($k)) { throw "upgrade-gui.ps1 doesn't contain: $k" } }; $plain = $t; $t = $t.Replace($at, "$hook`r`n$at")
     $script:tasks += $wdTask; Register-ScheduledTask -TaskName $wdTask -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0') -Force | Out-Null
 
-    $windows = [ordered]@{ Uptime = 'Show-UptimeHistory'; Digests = 'Show-DigestViewer'; Results = 'Show-UpgradeImpact'; Notes = 'Show-DoctorNotes'; Freezes = 'Show-FreezeCauses'; PluginTimes = 'Show-PluginTimes'; Diagnose = 'Show-DiagnoseDialog'; Report = 'Show-UpstreamReport'
+    $windows = [ordered]@{ Uptime = 'Show-UptimeHistory'; Digests = 'Show-DigestViewer'; Results = 'Show-UpgradeImpact'; Notes = 'Show-DoctorNotes'; Freezes = 'Show-FreezeCauses'; PluginTimes = 'Show-PluginTimes'; Diagnose = 'Show-DiagnoseDialog'; Security = "Show-DiagnoseDialog 'security'"; Report = 'Show-UpstreamReport'
         Issues = 'Show-WatchedIssues'; AddIssue = 'Read-IssueNumber $form'; QuickSetup = 'Show-QuickSetup'; Tour = 'Show-Tour'; Backups = 'Show-Backups'; Settings = 'Show-SettingsDialog'; LiveLog = 'Show-LiveLogViewer'; Crashes = 'Show-CrashViewer'; Node = 'Show-NodeUpdate'
         Preflight = "Show-PreflightDialog '2026.12.20' 'Upgrade'"; Rollback = "Show-RollbackDialog 'Current version: OpenClaw 2026.12.19'"
         Restore = "Confirm-Restore `$form ([pscustomobject]@{ At = (Get-Date).AddDays(-3); Kind = ''; Tested = `$false; Detail = 'its database of the main agent is damaged'; Path = 'x'; Workspace = @() })"
@@ -143,7 +152,7 @@ public static class HiddenDesktop {
     })
     # And a PC without OpenClaw and without Node.js. Its own PATH is a key of the test's.
     $was = @{}; foreach ($k in 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PATH', 'OCUT_WINDOWS') { $was[$k] = [Environment]::GetEnvironmentVariable($k) }
-    $newWindows = [ordered]@{ Install = 'Show-InstallOpenClaw'; Diagnose = 'Show-DiagnoseDialog'; QuickSetup = 'Show-QuickSetup'; Node = 'Show-NodeUpdate'; DoInstall = 'Show-InstallOpenClaw' }
+    $newWindows = [ordered]@{ Install = 'Show-InstallOpenClaw'; Diagnose = 'Show-DiagnoseDialog'; Security = "Show-DiagnoseDialog 'security'"; QuickSetup = 'Show-QuickSetup'; Node = 'Show-NodeUpdate'; DoInstall = 'Show-InstallOpenClaw' }
     $x = New-TestHome 'new-pc'; Remove-Folder "$x\AppData\Roaming\npm"; $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"; $env:FAKE_LAUNCHERS = 'real'; $env:OCUT_NEW_PC = '1'
     [void](New-FakeSite 18967 '26.15.1'); $env:OCUT_WINDOWS = (@($newWindows.Keys | ForEach-Object { "$_ :: $($newWindows[$_])" }) -join ' ;; ')
     $s = (Use-TestPlaces $t 18968 18967).Replace('127.0.0.1:9/', '127.0.0.1:18967/').Replace("$port", '18968').Replace('-SCREEN', '-new').Replace($wdTask, "$wdTask new").Replace("Global\OCUT-AW-$PID", "Global\OCUT-AWN-$PID"); Set-TestPath 'C:\Keep this'
@@ -173,9 +182,12 @@ public static class HiddenDesktop {
             $row = @($log | Where-Object { $_ -cmatch '  INSTALL ' } | ForEach-Object { $_ -creplace '^.*  INSTALL ', '' }) -join ' / '; Check "one click installs both, and the window comes back with OpenClaw's own setup" ($row -eq "Install Node.js and OpenClaw | 9658 9675 9675 9675 9675 / Install Node.js and OpenClaw | 9658 9675 9675 9675 9675 / Open OpenClaw's Setup | 10003 10003 9658 9675 9675") $row
             Check 'both are really there, and on its PATH' ((Test-Path "$x\AppData\Roaming\npm\node_modules\openclaw\openclaw.mjs") -and (Get-TestPath) -eq "$x\AppData\Local\Programs\nodejs\node-26.15.1;C:\Keep this;$x\AppData\Roaming\npm") (Get-TestPath)
         } else {
-        Check "the tour goes all the way$on" ("$log" -match 'TOUR of 10 steps')
+        Check "the tour goes all the way$on" ("$log" -match 'TOUR of 11 steps')
         $row = @($log | Where-Object { $_ -match '  ROW .*\| Plugins \|' })[0]; Check "Diagnose offers to update a plugin that's too new$on" ($row -match "OpenClaw leaves out Discord: too new for it.*\| Update Plugins$") "$row"
         $row = @($log | Where-Object { $_ -match "  ROW .*\| Doctor's notes \|" })[0]; Check "and shows what doctor left for the user$on" ($row -match "2 notes worth a look from the upgrade to 2026\.12\.19, 1 new\s*\| Doctor's Notes$") "$row"
+        $row = @($log | Where-Object { $_ -match '  ROW .*\| OpenClaw \|' })[0]; Check "Security Check lists the known holes$on" ($row -match "Problem\s*\| OpenClaw \| OpenClaw 2026\.12\.19 has 2 known security holes \(1 high, 1 medium\)\. OpenClaw 2026\.12\.21 closes all of them\. \| Upgrade to 2026\.12\.21\.\.\.$") "$row"
+        $row = @($log | Where-Object { $_ -match '  ROW Hidden ' })[0]; Check "and what OpenClaw's own check says can be hidden$on" ("$log" -match 'HIDE \S.* \| True True' -and $row -match "\| OpenClaw's check \| Title of something\.new") "$row / $(@($log | Where-Object { $_ -match '  HIDE ' })[0])"
+        $row = @($log | Where-Object { $_ -match '  LATEST ' })[0]; Check "the main window counts them, and says how many the new version closes$on" ($row -match 'LATEST Latest on npm: 2026\.12\.21  -- fixes 2 security holes \| Security \(3\)$') "$row"
         $row = @($log | Where-Object { $_ -match '  NOTES: ' })[0]; Check "a note can be hidden and shown again$on" ($row -match "NOTES: 1 left after hiding one, 3 with it, 'Show It Again', then 2$") "$row"
         }
         $still = @($log | Where-Object { $_ -match '  STILL (\d+)' -and [int]$Matches[1] -ge 10 }); Check "no window stands still for 10 seconds$on" (-not $still) ($still -join ' || ')

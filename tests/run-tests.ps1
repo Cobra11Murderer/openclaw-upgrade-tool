@@ -38,13 +38,14 @@ foreach ($h in $hosts) {
                 $running += [pscustomobject]@{ P = $p; Name = $name; File = $f; At = Get-Date }
             }
             Start-Sleep -Milliseconds 300
-            foreach ($r in @($running | Where-Object { $_.P.HasExited })) {
+            $done = @($running | Where-Object { $_.P.HasExited })   # looked at once: another one can end while these are printed
+            foreach ($r in $done) {
                 $r.P.WaitForExit()
                 Write-Host ("{0}  ({1}, {2:N0} s)" -f $r.Name, $hn, ((Get-Date) - $r.At).TotalSeconds)
                 foreach ($x in $r.File, "$($r.File).err") { if (Test-Path -LiteralPath $x) { $o = Read-Shared $x; if ($o) { Write-Host $o } } }
                 $n++; if ($r.P.ExitCode) { $bad += "$($r.Name) under $hn" }
             }
-            $running = @($running | Where-Object { -not $_.P.HasExited })
+            $running = @($running | Where-Object { $done -notcontains $_ })
         }
     } finally { $env:PSModulePath = $old; $env:TEMP = $env:TMP = $oldTemp }
 }

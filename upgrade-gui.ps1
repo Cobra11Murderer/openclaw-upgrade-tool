@@ -328,7 +328,7 @@ $form.Controls.Add($lblLatest)
 
 $linkWhatsNew = New-Object System.Windows.Forms.LinkLabel
 $linkWhatsNew.Location = New-Object System.Drawing.Point(385, 87)
-$linkWhatsNew.Size = New-Object System.Drawing.Size(150, 20)
+$linkWhatsNew.Size = New-Object System.Drawing.Size(150, 18)
 $linkWhatsNew.TextAlign = "MiddleRight"
 $linkWhatsNew.Text = "What's new?"
 $linkWhatsNew.Visible = $false

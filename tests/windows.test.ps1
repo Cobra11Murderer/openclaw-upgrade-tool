@@ -38,7 +38,7 @@ $testTimer.Add_Tick({
   try {
     if ($tw.Wait-- -gt 0) { return }; $tw.Wait = 0
     if ($tw.At -lt 0) { if (-not $btnDiagnose.Enabled) { return }; if ($tw.New -and $btnUpgrade.Text -notlike '*Install*') { return }; Log "MAIN $($lblGateway.Text) | $($lblCurrent.Text) | $($btnUpgrade.Text) | $(@($btnUpgrade, $btnUpdatePlugins, $btnRunDoctor, $btnRestartGateway, $btnRollback, $btnDiagnose, $btnBackups | ForEach-Object { [int]$_.Enabled }) -join '')"; foreach ($x in @(Get-Misfits $form)) { Log "WINDOW Main window: $x" }; if ($form.Height -gt (Get-ScreenRoom).Height) { Log 'WINDOW Main window: too tall' }; Save-Shot $form 'Main'; Log 'WINDOW Main window: done'; $tw.At = 0; $tw.Since = $null }
-    if ($tw.At -ge $tw.List.Count) { $testTimer.Stop(); Log "LATEST $($lblLatest.Text) | $($linkSecurity.Text)"; Log 'WINDOWS all done'; [Environment]::Exit(0) }
+    if ($tw.At -ge $tw.List.Count) { $testTimer.Stop(); Log "LATEST $($lblLatest.Text) | $($linkSecurity.Text)"; foreach ($x in @(Get-Misfits $form)) { Log "WINDOW Main window: $x" }; Log 'WINDOWS all done'; [Environment]::Exit(0) }
     $name = $tw.List[$tw.At]
     if (-not $tw.Since) { $tw.Since = Get-Date; $tw.Form = $null; $tw.Small = $false; [void]$form.BeginInvoke([Action]{ try { & ([scriptblock]::Create($tw.Do[$tw.At])) } catch { Log "WINDOW $($tw.List[$tw.At]): ERROR $($_.Exception.Message)" } }); $tw.Wait = 2; return }
     $d = @([System.Windows.Forms.Application]::OpenForms | Where-Object { $_ -ne $form -and $_.Visible })[-1]; $sec = ((Get-Date) - $tw.Since).TotalSeconds
